@@ -104,13 +104,13 @@ describe('首次启动生成配置文件', () => {
 
 describe('PG 数据卷策略 (SPEC §11: 数据卷 ~/.coagenthub/pgdata)', () => {
   it('非 Windows 平台 auto → bind，落在 ~/.coagenthub/pgdata', () => {
-    const s = resolvePgStorage('auto', 'linux', { pgdata: '/home/u/.coagenthub/pgdata', volumeName: 'v' });
+    const s = resolvePgStorage('auto', { pgdata: '/home/u/.coagenthub/pgdata', volumeName: 'v' });
     assert.equal(s.mode, 'bind');
     assert.equal(s.source, '/home/u/.coagenthub/pgdata');
   });
 
   it('Windows 平台 auto 同样落 ~/.coagenthub/pgdata（首要平台不该偏离 SPEC）', () => {
-    const s = resolvePgStorage('auto', 'win32', {
+    const s = resolvePgStorage('auto', {
       pgdata: 'C:\\Users\\u\\.coagenthub\\pgdata',
       volumeName: 'v',
     });
@@ -119,8 +119,8 @@ describe('PG 数据卷策略 (SPEC §11: 数据卷 ~/.coagenthub/pgdata)', () =>
   });
 
   it('可显式强制 bind 或 volume，覆盖平台自动判断', () => {
-    assert.equal(resolvePgStorage('bind', 'win32', { pgdata: 'C:\\x', volumeName: 'v' }).mode, 'bind');
-    assert.equal(resolvePgStorage('volume', 'linux', { pgdata: '/x', volumeName: 'v' }).mode, 'volume');
+    assert.equal(resolvePgStorage('bind', { pgdata: 'C:\\x', volumeName: 'v' }).mode, 'bind');
+    assert.equal(resolvePgStorage('volume', { pgdata: '/x', volumeName: 'v' }).mode, 'volume');
   });
 
   it('回退到具名卷时的说明要讲清数据去了哪、怎么找回来', () => {

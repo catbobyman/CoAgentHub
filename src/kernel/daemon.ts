@@ -104,6 +104,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
   ensureConfigFile(config.paths);
 
   let pgContainer: string | null = null;
+  let pgStorage: { mode: 'bind' | 'volume'; source: string } | null = null;
   // 空串必须等同于"没给"：环境变量在 shell / CI / docker-compose 里经常是空值而非未定义，
   // 而 `?? ` 只挡 null/undefined。此前这里用 ?? 取连接串、却用真值判断选分支，
   // 结果是"走 Docker 托管容器，却拿空连接串去连"——pg 退化成连 Unix socket，
@@ -121,6 +122,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       log: (message) => logger.info(message),
     });
     pgContainer = result.containerName;
+    pgStorage = { mode: result.storage.mode, source: result.storage.source };
     logger.info(
       result.created
         ? `PostgreSQL 容器 ${result.containerName} 创建完成`
@@ -148,6 +150,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       postgres: async () => ({
         container: pgContainer,
         url: externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
+        storage: pgStorage,
         ...(pgContainer ? await postgresStatus(pgContainer).catch(() => ({ state: 'unknown' })) : {}),
       }),
     };
@@ -178,6 +181,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       startedAt: new Date().toISOString(),
       pgContainer,
       pgUrl: externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
+      pgStorage,
       logFile: config.paths.daemonLogFile,
     });
 

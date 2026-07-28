@@ -74,6 +74,11 @@ export class WsHub {
   constructor(private readonly options: WsHubOptions) {
     this.wss = new WebSocketServer({ server: options.server, path: options.path ?? '/ws' });
     this.wss.on('connection', (socket) => this.handleConnection(socket));
+    // ws 会把宿主 http server 的 'error' 原样转发到 WebSocketServer 上。这里必须接住：
+    // EventEmitter 的 'error' 无人监听就是进程级未捕获异常——监听端口失败（EADDRINUSE）
+    // 会在 listen 的 Promise 还没来得及 reject 时就把守护进程直接打死，
+    // 用户看到的是 Node 崩溃堆栈而不是"端口被占用"。
+    this.wss.on('error', (error) => this.options.onError?.(error));
     this.unsubscribeFromLog = options.eventLog.subscribe((event) => this.fanout(event));
   }
 

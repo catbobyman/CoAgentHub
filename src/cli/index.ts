@@ -20,7 +20,7 @@ import { Command, CommanderError } from 'commander';
 import { CoagentError, EXIT_OK, EXIT_USAGE } from '../shared/errors.js';
 import { loadConfig, type KernelConfig } from '../shared/config.js';
 import { VERSION } from '../shared/version.js';
-import { printProgress, printResult, runCommand, type OutputOptions } from './output.js';
+import { printProgress, printResult, reportError, runCommand, type OutputOptions } from './output.js';
 import {
   daemonBaseUrl,
   probeDaemon,
@@ -30,6 +30,7 @@ import {
   ensureDaemon,
 } from './daemon-control.js';
 import { createApiClient, type KernelStatus } from './api-client.js';
+import { formatDuration, formatFields, type Field } from './format.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
 
 /** 通用脚本协议选项（SPEC §13）。19 号票补齐 --jsonl / --yes / --wait 等其余项。 */
@@ -61,47 +62,24 @@ function resolveAutoStart(command: Command): boolean {
   return true;
 }
 
-function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${seconds} 秒`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
-  return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分`;
-}
-
-/** 终端显示宽度：CJK 全角字符占两列，用于中英混排的列对齐。 */
-function displayWidth(text: string): number {
-  let width = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    width +=
-      (cp >= 0x1100 && cp <= 0x115f) ||
-      (cp >= 0x2e80 && cp <= 0xa4cf) ||
-      (cp >= 0xac00 && cp <= 0xd7a3) ||
-      (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0xfe30 && cp <= 0xfe6f) ||
-      (cp >= 0xff00 && cp <= 0xff60) ||
-      (cp >= 0xffe0 && cp <= 0xffe6)
-        ? 2
-        : 1;
-  }
-  return width;
-}
-
-/** 键值对齐输出，人类可读视图统一用它，避免各命令各排各的版。 */
-function formatFields(fields: Array<[string, string]>): string {
-  const width = Math.max(...fields.map(([k]) => displayWidth(k)));
-  return fields
-    .map(([k, v]) => `  ${k}${' '.repeat(width - displayWidth(k))}  ${v}`)
-    .join('\n');
-}
-
-function daemonSummaryFields(state: DaemonState, uptimeSec?: number): Array<[string, string]> {
-  const fields: Array<[string, string]> = [
+function daemonSummaryFields(state: DaemonState, uptimeSec?: number): Field[] {
+  const fields: Field[] = [
     ['pid', String(state.pid)],
     ['地址', daemonBaseUrl(state)],
     ['版本', state.version],
   ];
   if (uptimeSec !== undefined) fields.push(['已运行', formatDuration(uptimeSec)]);
   fields.push(['PostgreSQL', state.pgContainer ? `${state.pgUrl}（容器 ${state.pgContainer}）` : state.pgUrl]);
+  // 数据实际落在哪必须显式展示：bind 失败时内核会回退到具名卷，
+  // 此时数据并不在 ~/.coagenthub/pgdata，用户照配置去备份会备到空目录。
+  if (state.pgStorage) {
+    fields.push([
+      '数据位置',
+      state.pgStorage.mode === 'bind'
+        ? state.pgStorage.source
+        : `Docker 具名卷 ${state.pgStorage.source}`,
+    ]);
+  }
   fields.push(['日志', state.logFile]);
   return fields;
 }
@@ -157,6 +135,7 @@ function registerDaemonCommands(program: Command): void {
 
   addScriptOptions(daemon.command('restart'))
     .description('重启守护进程')
+    .option('--timeout <秒>', '等待就绪的上限秒数（默认 600）')
     .action(async (_options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
@@ -189,6 +168,7 @@ function registerDaemonCommands(program: Command): void {
             uptimeSec: probe.health?.uptimeSec ?? null,
             pgContainer: state.pgContainer,
             pgUrl: state.pgUrl,
+            pgStorage: state.pgStorage ?? null,
             logFile: state.logFile,
           },
           () => `守护进程：运行中\n${formatFields(daemonSummaryFields(state, probe.health?.uptimeSec))}`,
@@ -283,7 +263,7 @@ async function startOrReuseDaemon(
 // ---------------------------------------------------------------------------
 
 function renderStatus(status: KernelStatus, state: DaemonState): string {
-  const fields: Array<[string, string]> = [
+  const fields: Field[] = [
     ['pid', String(status.daemon.pid)],
     ['地址', daemonBaseUrl(state)],
     ['版本', status.daemon.version],
@@ -295,6 +275,12 @@ function renderStatus(status: KernelStatus, state: DaemonState): string {
     const pg = status.postgres;
     const detail = pg.container ? `${pg.url}（容器 ${pg.container}，${pg.detail ?? pg.state ?? '状态未知'}）` : pg.url;
     fields.push(['PostgreSQL', detail]);
+    if (pg.storage) {
+      fields.push([
+        '数据位置',
+        pg.storage.mode === 'bind' ? pg.storage.source : `Docker 具名卷 ${pg.storage.source}`,
+      ]);
+    }
   }
   return `CoAgenthub 工作台\n\n守护进程：运行中\n${formatFields(fields)}`;
 }
@@ -352,16 +338,17 @@ export function buildProgram(): Command {
    */
   program.action(async (_options, command: Command) => {
     const out = scriptOptions(command);
-    // 有残留操作数 = 拼错了子命令。不静默当成参数吞掉（SPEC §13：不静默猜测）。
-    const leftover = command.args.filter((arg) => !arg.startsWith('-'));
-    if (leftover.length > 0) {
-      process.stderr.write(
-        `错误：未知命令 "${leftover[0]}"。运行 \`coagent --help\` 查看可用命令。\n`,
-      );
-      process.exitCode = EXIT_USAGE;
-      return;
-    }
     await runCommand(out, async () => {
+      // 有残留操作数 = 拼错了子命令。不静默当成参数吞掉（SPEC §13：不静默猜测）。
+      // 经 runCommand 抛出而不是直接写 stderr，--json 下才拿得到结构化错误信封。
+      const leftover = command.args.filter((arg) => !arg.startsWith('-'));
+      if (leftover.length > 0) {
+        throw new CoagentError(
+          'invalid_request',
+          `未知命令 "${leftover[0]}"。运行 \`coagent --help\` 查看可用命令。`,
+          { details: { command: leftover[0] } },
+        );
+      }
       await printWorkspaceStatus(out, resolveAutoStart(command));
       printProgress('提示：与 Manager 对话的交互入口将在后续版本提供，当前可用 `coagent daemon` 与 `coagent status`。', out);
       return EXIT_OK;

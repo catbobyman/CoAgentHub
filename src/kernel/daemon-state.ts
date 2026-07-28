@@ -17,6 +17,14 @@ export interface DaemonState {
   pgContainer: string | null;
   /** 脱敏的 PG 连接展示串 */
   pgUrl: string;
+  /**
+   * PG 数据实际落在哪。
+   *
+   * 必须落盘而不是每次重算：bind 挂载失败时内核会回退到具名卷，此后数据就不在
+   * ~/.coagenthub/pgdata 了。不记下来的话 status 会一直照 config 宣称 pgdata，
+   * 用户按那个路径备份会备到一个空目录。
+   */
+  pgStorage?: { mode: 'bind' | 'volume'; source: string } | null;
   logFile: string;
 }
 

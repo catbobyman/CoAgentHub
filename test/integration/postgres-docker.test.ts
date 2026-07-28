@@ -224,17 +224,15 @@ describe('真 Docker PostgreSQL 容器托管 (01 票核心验收项)', { skip: f
     }
   });
 
-  it('各平台默认都落 ~/.coagenthub/pgdata (SPEC §11)', () => {
+  it('默认落 ~/.coagenthub/pgdata，不按平台分支 (SPEC §11)', () => {
     // Windows 也不例外：它是首要目标平台，没理由在数据位置上偏离 SPEC。
     // 少数 Docker 后端上 bind 会踩 initdb 的 0700 限制，那条路由 ensurePostgres
-    // 的显式回退兜底（并告知用户），而不是预先对整个平台一刀切。
-    for (const platform of ['linux', 'darwin', 'win32'] as const) {
-      const storage = resolvePgStorage('auto', platform, {
-        pgdata: '/home/u/.coagenthub/pgdata',
-        volumeName: 'v',
-      });
-      assert.equal(storage.mode, 'bind', `${platform} 上 auto 应落宿主 pgdata 目录`);
-      assert.equal(storage.source, '/home/u/.coagenthub/pgdata');
-    }
+    // 的运行时回退兜底（并告知用户），而不是预先对整个平台一刀切。
+    const storage = resolvePgStorage('auto', {
+      pgdata: '/home/u/.coagenthub/pgdata',
+      volumeName: 'v',
+    });
+    assert.equal(storage.mode, 'bind');
+    assert.equal(storage.source, '/home/u/.coagenthub/pgdata');
   });
 });

@@ -24,6 +24,32 @@ export interface ApiServer {
   readonly wsConnectionCount: number;
 }
 
+/** 把监听失败翻译成给人看的中文前置依赖错误。 */
+function translateListenError(
+  error: NodeJS.ErrnoException,
+  host: string,
+  port: number,
+): unknown {
+  if (error.code === 'EADDRINUSE') {
+    return new CoagentError(
+      'precondition_failed',
+      `端口 ${port} 已被占用，内核无法监听 ${host}:${port}。` +
+        `可能是已有一个守护进程在跑（试试 \`coagent daemon status\`），` +
+        `或该端口被别的程序占用——可在 ~/.coagenthub/config.json 里改 port，` +
+        `或设环境变量 COAGENTHUB_PORT。`,
+      { details: { reason: 'port_in_use', host, port } },
+    );
+  }
+  if (error.code === 'EACCES') {
+    return new CoagentError(
+      'precondition_failed',
+      `没有权限监听 ${host}:${port}（该端口可能落在系统保留区间）。请改用其他端口。`,
+      { details: { reason: 'port_forbidden', host, port } },
+    );
+  }
+  return error;
+}
+
 /** 把 async 处理器的 reject 接到 express 错误中间件上（express 4 不自动接 Promise）。 */
 const wrap =
   (handler: (req: Request, res: Response) => Promise<void> | void) =>
@@ -140,9 +166,14 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
     },
     listen: ({ host, port }) =>
       new Promise((resolve, reject) => {
-        httpServer.once('error', reject);
+        // 端口冲突是最可能的非 Docker 首次启动故障（并发 start、或别的程序占了 7317）。
+        // 不翻译的话它会一路冒泡成 internal，用户只看到"内核内部错误"。
+        const onError = (error: NodeJS.ErrnoException): void => {
+          reject(translateListenError(error, host, port));
+        };
+        httpServer.once('error', onError);
         httpServer.listen(port, host, () => {
-          httpServer.removeListener('error', reject);
+          httpServer.removeListener('error', onError);
           const address = httpServer.address() as AddressInfo;
           resolve({ host, port: address.port });
         });

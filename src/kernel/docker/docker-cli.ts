@@ -121,7 +121,11 @@ export function runDocker(
   });
 }
 
-type DockerCommandRunner = (
+/**
+ * docker 调用的注入点：让依赖 Docker 的逻辑可以脱离真 Docker 做单测。
+ * 所有需要注入 docker 的模块共用这一个类型，不要各自再声明同形签名。
+ */
+export type DockerRunner = (
   args: string[],
   options?: RunDockerOptions,
 ) => Promise<RawDockerResult>;
@@ -136,7 +140,7 @@ type DockerCommandRunner = (
  * 另外还要求真的解析出非空版本号，双保险。
  */
 export async function assertDockerAvailable(
-  run: DockerCommandRunner = runDocker,
+  run: DockerRunner = runDocker,
 ): Promise<void> {
   const result = await run(['version', '--format', '{{.Server.Version}}'], {
     timeoutMs: 30_000,
@@ -164,7 +168,7 @@ export async function assertDockerAvailable(
 
 /** 检查 Docker 是否可用，返回布尔而不抛错，用于 status 类只读命令。 */
 export async function isDockerAvailable(
-  run: DockerCommandRunner = runDocker,
+  run: DockerRunner = runDocker,
 ): Promise<boolean> {
   try {
     await assertDockerAvailable(run);

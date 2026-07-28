@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ensureImage,
   isInitdbPermissionFailure,
+  passwordMismatchError,
   type DockerRunner,
 } from '../../src/kernel/docker/postgres.js';
 import { CoagentError } from '../../src/shared/errors.js';
@@ -116,6 +117,34 @@ describe('PostgreSQL 镜像准备 (首次启动的数分钟等待是真实体验
       messages.some((m) => /已等待 \d+ 秒/.test(m)),
       '报活要带已等待时长，用户才能判断是慢还是死',
     );
+  });
+});
+
+describe('容器口令与配置不一致时的诊断', () => {
+  /**
+   * 这是个会把人卡死的组合：口令在 initdb 时烤进数据卷，之后只认那一个。
+   * config.json 被删/重生成、或换了数据目录而容器还在，都会稳定复现，
+   * 而表象只是"连不上"。已在真容器上手工复现并验证过本文案。
+   */
+  it('给出两条明确出路：改回口令，或删容器重来', () => {
+    const error = passwordMismatchError({
+      containerName: 'coagenthub-postgres',
+      image: 'postgres:17-alpine',
+      hostPort: 55432,
+      user: 'coagent',
+      password: 'x',
+      database: 'coagenthub',
+      storage: 'auto',
+      volumeName: 'coagenthub-pgdata',
+      connectionString: '',
+      displayUrl: '',
+    });
+
+    assert.equal(error.code, 'precondition_failed');
+    assert.match(error.message, /口令/);
+    assert.match(error.message, /config\.json/, '要指明改哪个文件');
+    assert.match(error.message, /docker rm -f coagenthub-postgres/, '要给出重来的具体命令');
+    assert.ok(!error.message.includes('x'), '错误文案不得回显口令');
   });
 });
 

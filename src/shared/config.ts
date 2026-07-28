@@ -241,10 +241,10 @@ export interface ResolvedPgStorage {
  * 所以 ensurePostgres 保留了"bind 失败则自动回退具名卷并告知用户"的兜底路径。
  *
  * 用户可用 postgres.storage 强制 bind / volume 覆盖自动判断。
+ * 刻意不再按平台分支：真正决定成败的是运行时能不能建起来，由 ensurePostgres 兜底。
  */
 export function resolvePgStorage(
   mode: PgStorageMode,
-  platform: NodeJS.Platform | string,
   locations: { pgdata: string; volumeName: string },
 ): ResolvedPgStorage {
   const effective: 'bind' | 'volume' = mode === 'auto' ? 'bind' : mode;

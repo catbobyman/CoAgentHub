@@ -61,6 +61,17 @@ export const EXIT_USAGE = 2;
 /** 审批拒绝，15 号票接入 Inbox reject 时使用。 */
 export const EXIT_REJECTED = 5;
 
+/**
+ * 把任意字符串收敛成已登记的错误码，认不出就归 internal。
+ *
+ * 错误码要跨进程边界往返（内核 → REST → CLI、守护进程 → 交接文件 → CLI），
+ * 每个还原点都得判一次"这是不是我们认识的码"。判定规则只能有一处，
+ * 否则各处的白名单迟早不一致。
+ */
+export function toErrorCode(value: unknown): ErrorCode {
+  return typeof value === 'string' && value in ERROR_HTTP_STATUS ? (value as ErrorCode) : 'internal';
+}
+
 export interface CoagentErrorOptions {
   /** 结构化补充信息，会原样出现在 API 错误载荷里 */
   details?: Record<string, unknown>;

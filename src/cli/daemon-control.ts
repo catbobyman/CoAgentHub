@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CoagentError, ERROR_HTTP_STATUS, type ErrorCode } from '../shared/errors.js';
+import { CoagentError, toErrorCode } from '../shared/errors.js';
 import type { KernelConfig } from '../shared/config.js';
 import {
   clearDaemonState,
@@ -80,13 +80,42 @@ export function extractLogMessage(line: string): string | null {
   return match ? (match[1] ?? '').trim() || null : null;
 }
 
-/** 取日志文件里最后一条可读消息，用作"守护进程当前在做什么"。 */
-export function latestLogMessage(logFile: string): string | null {
-  for (const line of readLogTail(logFile, 30).reverse()) {
+/**
+ * 取日志里最后一条可读消息，用作"守护进程当前在做什么"。
+ *
+ * fromByte 是本次启动前的日志长度：日志是追加写、从不轮转，不设这个下界的话，
+ * 第一次心跳会把**上一次运行**的最后一行当成当前步骤转述出去——正好是心跳
+ * 本来要消除的那种困惑。
+ */
+export function latestLogMessage(logFile: string, fromByte = 0): string | null {
+  for (const line of readLogSince(logFile, fromByte).reverse()) {
     const message = extractLogMessage(line);
     if (message !== null) return message;
   }
   return null;
+}
+
+/** 读取日志文件中 fromByte 之后新增的内容，按行返回。 */
+export function readLogSince(logFile: string, fromByte: number): string[] {
+  try {
+    const buffer = fs.readFileSync(logFile);
+    return buffer
+      .subarray(Math.min(fromByte, buffer.length))
+      .toString('utf8')
+      .split(/\r?\n/)
+      .filter((line) => line.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/** 日志文件当前字节数；不存在按 0 计。 */
+function logFileSize(logFile: string): number {
+  try {
+    return fs.statSync(logFile).size;
+  } catch {
+    return 0;
+  }
 }
 
 /** 等待超过这个时长后，文案要主动解释"为什么这么久"。 */
@@ -139,6 +168,8 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
   } catch {
     /* 本来就没有，正常 */
   }
+  // 记下本次启动前的日志长度，心跳只转述这之后的新内容
+  const logOffset = logFileSize(config.paths.daemonLogFile);
   const logFd = fs.openSync(config.paths.daemonLogFile, 'a');
 
   const { entry, isTypeScript } = resolveDaemonEntry();
@@ -182,7 +213,7 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
       onProgress(
         formatStartupProgress(
           Date.now() - startedAt,
-          latestLogMessage(config.paths.daemonLogFile),
+          latestLogMessage(config.paths.daemonLogFile, logOffset),
         ),
       );
     }
@@ -215,8 +246,6 @@ function takeStartupError(config: KernelConfig): StartupErrorFile | null {
   }
 }
 
-const KNOWN_ERROR_CODES = new Set(Object.keys(ERROR_HTTP_STATUS));
-
 /**
  * 守护进程启动失败时，还原它留下的中文错误说明。
  *
@@ -233,11 +262,7 @@ function startupFailure(
 ): CoagentError {
   const structured = takeStartupError(config);
   if (structured?.message) {
-    const code =
-      structured.code !== undefined && KNOWN_ERROR_CODES.has(structured.code)
-        ? (structured.code as ErrorCode)
-        : 'internal';
-    return new CoagentError(code, `守护进程启动失败：${structured.message}`, {
+    return new CoagentError(toErrorCode(structured.code), `守护进程启动失败：${structured.message}`, {
       details: {
         ...(structured.details ?? {}),
         logFile: config.paths.daemonLogFile,

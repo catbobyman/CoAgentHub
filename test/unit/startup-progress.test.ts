@@ -82,4 +82,28 @@ describe('守护进程启动等待期间的进度反馈', () => {
   it('日志文件不存在时返回 null 而不是抛错', () => {
     assert.equal(latestLogMessage(path.join(os.tmpdir(), 'definitely-missing-coagent.log')), null);
   });
+
+  /**
+   * 回归：日志是追加写、从不轮转。不设字节下界的话，本次启动的第一次心跳会把
+   * **上一次运行**的最后一行当成"当前步骤"转述出去——正好是心跳要消除的那种困惑。
+   */
+  it('只转述本次启动之后新增的日志，不会误报上一次运行的最后一步', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-log2-'));
+    const file = path.join(dir, 'daemon.log');
+
+    const previousRun = '2026-07-28T09:00:00.000Z [info] 上一次运行的最后一步\n';
+    fs.writeFileSync(file, previousRun);
+    const offset = fs.statSync(file).size;
+
+    // 本次启动尚未写任何日志：没有"当前步骤"，而不是拿旧的顶上
+    assert.equal(latestLogMessage(file, offset), null);
+
+    fs.appendFileSync(file, '2026-07-28T10:00:00.000Z [info] 本次运行正在拉取镜像\n');
+    assert.equal(latestLogMessage(file, offset), '本次运行正在拉取镜像');
+
+    // 不给下界时仍是"整份日志的最后一条"，兼容 daemon logs 之类的用法
+    assert.equal(latestLogMessage(file), '本次运行正在拉取镜像');
+
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });

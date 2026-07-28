@@ -1,5 +1,4 @@
-import { CoagentError, type ErrorCode } from '../shared/errors.js';
-import { ERROR_HTTP_STATUS } from '../shared/errors.js';
+import { CoagentError, toErrorCode } from '../shared/errors.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
 
 /**
@@ -18,8 +17,6 @@ export interface ApiClient {
   get<T>(path: string): Promise<T>;
   post<T>(path: string, body?: unknown): Promise<T>;
 }
-
-const KNOWN_CODES = new Set(Object.keys(ERROR_HTTP_STATUS));
 
 interface ErrorBody {
   error?: { code?: string; message?: string; details?: Record<string, unknown> };
@@ -61,9 +58,8 @@ export function createApiClient(state: DaemonState, timeoutMs = 30_000): ApiClie
     } catch {
       /* 非 JSON 错误体（理论上不该发生）走下面的兜底 */
     }
-    const code = payload.error?.code;
     throw new CoagentError(
-      code !== undefined && KNOWN_CODES.has(code) ? (code as ErrorCode) : 'internal',
+      toErrorCode(payload.error?.code),
       payload.error?.message ?? `内核返回 HTTP ${response.status}`,
       payload.error?.details !== undefined ? { details: payload.error.details } : {},
     );
@@ -88,6 +84,12 @@ export interface KernelStatus {
   };
   events: { latestSeq: number };
   subscribers: { websocket: number };
-  postgres?: { container: string | null; url: string; state?: string; detail?: string };
+  postgres?: {
+    container: string | null;
+    url: string;
+    state?: string;
+    detail?: string;
+    storage?: { mode: 'bind' | 'volume'; source: string } | null;
+  };
   [key: string]: unknown;
 }

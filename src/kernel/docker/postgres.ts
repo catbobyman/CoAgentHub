@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { runDocker, assertDockerAvailable, type RawDockerResult, type RunDockerOptions } from './docker-cli.js';
+import { runDocker, assertDockerAvailable, type DockerRunner } from './docker-cli.js';
 import {
   resolvePgStorage,
   pgStorageFallbackNotice,
@@ -20,11 +20,7 @@ const READY_TIMEOUT_MS = 90 * 1000;
 /** 拉镜像期间的报活间隔。 */
 const PULL_HEARTBEAT_MS = 15 * 1000;
 
-/** docker 调用的注入点：让镜像/容器逻辑可以脱离真 Docker 做单测。 */
-export type DockerRunner = (
-  args: string[],
-  options?: RunDockerOptions,
-) => Promise<RawDockerResult>;
+export type { DockerRunner };
 
 export function buildMountArg(storage: ResolvedPgStorage): string {
   return `${storage.source}:${CONTAINER_DATA_DIR}`;
@@ -148,7 +144,6 @@ export interface EnsurePostgresOptions {
   postgres: PostgresConfig;
   /** ~/.coagenthub/pgdata，bind 模式的挂载源 */
   pgdataDir: string;
-  platform?: NodeJS.Platform;
   log?: (message: string) => void;
   run?: DockerRunner;
 }
@@ -206,12 +201,11 @@ export async function ensurePostgres(
 ): Promise<EnsurePostgresResult> {
   const { postgres: pg, pgdataDir } = options;
   const log = options.log ?? (() => undefined);
-  const platform = options.platform ?? process.platform;
   const run = options.run ?? runDocker;
 
-  await assertDockerAvailable();
+  await assertDockerAvailable(run);
 
-  const storage = resolvePgStorage(pg.storage, platform, {
+  const storage = resolvePgStorage(pg.storage, {
     pgdata: pgdataDir,
     volumeName: pg.volumeName,
   });
@@ -277,6 +271,29 @@ async function createContainer(
   await waitForReady(pg, { containerName: pg.containerName, run });
 }
 
+/** PostgreSQL 的 invalid_password SQLSTATE。 */
+const PG_INVALID_PASSWORD = '28P01';
+
+/**
+ * 容器口令与配置口令对不上。
+ *
+ * 这是个会把人卡死的组合：口令在 initdb 时被烤进数据卷，之后永远只认那一个。
+ * 只要 config.json 被删/被改（或换了数据目录而容器还在），就会稳定复现，
+ * 且表象只是"连不上"。所以要专门认出它，并给出两条明确的出路。
+ */
+export function passwordMismatchError(pg: PostgresConfig): CoagentError {
+  return new CoagentError(
+    'precondition_failed',
+    `PostgreSQL 容器 ${pg.containerName} 拒绝了当前口令。\n` +
+      `容器的口令在首次初始化时就固定在数据卷里了，而 ~/.coagenthub/config.json 里的口令与之不符` +
+      `（常见于配置文件被删除或重新生成过）。二选一：\n` +
+      `  1. 想保留库里已有数据：把容器初始化时用的口令填回 config.json 的 postgres.password；\n` +
+      `  2. 数据可以不要：\`docker rm -f ${pg.containerName}\` 删掉容器，并清空数据目录后重新启动，` +
+      `内核会用当前配置重新初始化。`,
+    { details: { reason: 'pg_password_mismatch', containerName: pg.containerName } },
+  );
+}
+
 export interface WaitForReadyOptions {
   timeoutMs?: number;
   /** 给了容器名就顺带盯着容器状态：容器挂了就立刻失败，不干等到超时 */
@@ -332,6 +349,10 @@ export async function waitForReady(
     } catch (error) {
       lastError = error;
       await client.end().catch(() => undefined);
+      // 口令不对不会因为多等一会儿就变对：立刻失败并说清怎么修
+      if ((error as { code?: string }).code === PG_INVALID_PASSWORD) {
+        throw passwordMismatchError(pg);
+      }
       await new Promise((r) => setTimeout(r, 1000));
     }
   }
