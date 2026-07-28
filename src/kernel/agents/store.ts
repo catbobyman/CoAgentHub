@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type { Queryable } from '../db/queryable.js';
 import { CoagentError } from '../../shared/errors.js';
 import { newId } from '../../shared/ids.js';
@@ -33,6 +34,17 @@ interface AgentRow {
 const COLUMNS = `id, name, vendor, role, cwd, state, session_id, session_established,
        model, system_prompt, team_id, project_id, resume_attempts, last_error,
        created_at, updated_at`;
+
+/**
+ * MCP 工具面的调用者凭据（SPEC §10）。
+ *
+ * **刻意不放进 {@link AgentRecord}**：AgentRecord 会被 `GET /api/agents/:ref` 原样
+ * 序列化给客户端，凭据跟着一起出现在 `coagent agent list --json` 里毫无必要。
+ * 需要它的只有两处——建 Agent 时写一份、MCP 端点按它反查身份——都在本文件内。
+ */
+function newMcpToken(): string {
+  return randomBytes(24).toString('base64url');
+}
 
 const toIso = (value: Date | string): string =>
   value instanceof Date ? value.toISOString() : new Date(value).toISOString();
@@ -74,8 +86,8 @@ export class AgentStore {
     const { rows } = await this.db.query<AgentRow>(
       `INSERT INTO agents
          (id, name, vendor, role, cwd, state, session_id, session_established,
-          model, system_prompt, team_id, project_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9,$10,$11)
+          model, system_prompt, team_id, project_id, mcp_token)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9,$10,$11,$12)
        RETURNING ${COLUMNS}`,
       [
         newId('agent'),
@@ -89,9 +101,34 @@ export class AgentStore {
         input.systemPrompt ?? null,
         input.teamId ?? null,
         input.projectId ?? null,
+        newMcpToken(),
       ],
     );
     return toRecord(rows[0]!);
+  }
+
+  /** 按 MCP 凭据反查 Agent。认不出返回 null——调用方必须拒绝，不能默认成某个 Agent。 */
+  async findByMcpToken(token: string): Promise<AgentRecord | null> {
+    if (token === '') return null;
+    const { rows } = await this.db.query<AgentRow>(
+      `SELECT ${COLUMNS} FROM agents WHERE mcp_token = $1`,
+      [token],
+    );
+    return rows.length > 0 ? toRecord(rows[0]!) : null;
+  }
+
+  /** 取该 Agent 的 MCP 凭据，用于构造注入给它的 --mcp-config。 */
+  async mcpTokenOf(agentId: string): Promise<string> {
+    const { rows } = await this.db.query<{ mcp_token: string }>(
+      'SELECT mcp_token FROM agents WHERE id = $1',
+      [agentId],
+    );
+    if (rows.length === 0) {
+      throw new CoagentError('agent_not_found', `找不到 Agent "${agentId}"`, {
+        details: { agentId },
+      });
+    }
+    return rows[0]!.mcp_token;
   }
 
   async findById(id: string): Promise<AgentRecord | null> {
@@ -134,6 +171,7 @@ export class AgentStore {
       return `$${params.length}`;
     };
     if (filter.state !== undefined) where.push(`state = ${bind(filter.state)}`);
+    if (filter.role !== undefined) where.push(`role = ${bind(filter.role)}`);
     if (filter.vendor !== undefined) where.push(`vendor = ${bind(filter.vendor)}`);
     if (filter.teamId !== undefined) where.push(`team_id = ${bind(filter.teamId)}`);
     if (filter.projectId !== undefined) where.push(`project_id = ${bind(filter.projectId)}`);

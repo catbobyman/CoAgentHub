@@ -167,7 +167,19 @@ export function toKernelEventInput(agent: AgentRecord, event: NormalizedEvent): 
 export function toInjectedMessageEvent(
   agent: AgentRecord,
   text: string,
-  options: { actor?: string; interrupt?: boolean; idempotencyKey?: string | null } = {},
+  options: {
+    actor?: string;
+    interrupt?: boolean;
+    idempotencyKey?: string | null;
+    /**
+     * 关联到任务/会话线程（SPEC §7：消息只存一份，各视图按字段过滤投影）。
+     *
+     * 派单消息不挂 taskId 的话，它就只出现在 `watch agent:<id>` 里，
+     * 而 `watch task:<id>` —— 也就是人最可能盯着的那个视图 —— 是空的。
+     */
+    taskId?: string | null;
+    conversationId?: string | null;
+  } = {},
 ): AppendEventInput {
   return {
     type: AGENT_EVENT_TYPES.messageUser,
@@ -175,6 +187,8 @@ export function toInjectedMessageEvent(
     agentId: agent.id,
     teamId: agent.teamId,
     projectId: agent.projectId,
+    ...(options.taskId ? { taskId: options.taskId } : {}),
+    ...(options.conversationId ? { conversationId: options.conversationId } : {}),
     payload: { text, interrupt: options.interrupt === true },
     ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
   };

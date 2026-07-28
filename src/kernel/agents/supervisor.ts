@@ -13,6 +13,7 @@ import type {
   PermissionPolicy,
   SessionExit,
 } from '../adapters/types.js';
+import { composeSystemPrompt } from '../prompts/protocol.js';
 import { AgentStore } from './store.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES, toInjectedMessageEvent, toKernelEventInput } from './events.js';
 import type { AgentRecord, CreateAgentInput, ListAgentsFilter } from './types.js';
@@ -52,6 +53,17 @@ export interface AgentSupervisorOptions {
   eventLog: EventLog;
   registry: AdapterRegistry;
   settings: SupervisorSettings;
+  /**
+   * 构造注入给该 Agent 的 MCP 配置（SPEC §10：内核工具面）。
+   *
+   * 做成回调而不是构造参数，是因为端点地址要等 API 真的 listen 之后才知道
+   * （端口可以是 0 = 系统分配）。返回 undefined 表示这个 Agent 不接工具面——
+   * 那意味着它做完活也没法 submit_task，所以只有在内核工具面尚未就绪时才该发生。
+   *
+   * 允许异步：凭据在数据库里，而拉进程本来就是异步路径，没必要为它维护一份
+   * 会与 DB 不同步的进程内缓存。
+   */
+  mcpConfigFor?: (agent: AgentRecord) => Promise<Record<string, unknown> | undefined>;
   onLog?: (message: string) => void;
   onError?: (error: unknown) => void;
 }
@@ -274,7 +286,15 @@ export class AgentSupervisor {
    */
   async send(
     idOrName: string,
-    message: { text: string; interrupt?: boolean; actor?: string; idempotencyKey?: string | null },
+    message: {
+      text: string;
+      interrupt?: boolean;
+      actor?: string;
+      idempotencyKey?: string | null;
+      /** 关联字段：让这条消息同时出现在任务线程/会话线程里（SPEC §7） */
+      taskId?: string | null;
+      conversationId?: string | null;
+    },
   ): Promise<AgentRecord> {
     const agent = await this.store.resolve(idOrName);
 
@@ -306,6 +326,10 @@ export class AgentSupervisor {
           ...(message.actor !== undefined ? { actor: message.actor } : {}),
           ...(message.interrupt !== undefined ? { interrupt: message.interrupt } : {}),
           ...(message.idempotencyKey !== undefined ? { idempotencyKey: message.idempotencyKey } : {}),
+          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+          ...(message.conversationId !== undefined
+            ? { conversationId: message.conversationId }
+            : {}),
         }),
       );
 
@@ -360,6 +384,14 @@ export class AgentSupervisor {
 
     // SPEC §2 约束 4：resume 必须回原 cwd。cwd 一律取 DB 里那一份，
     // 绝不用内核进程的当前目录——那是这条约束最容易被破坏的方式。
+    // SPEC §9.2 三层裁剪：平台协议层（内核出厂内置）+ 身份层（模板作者写的）。
+    // 协议层由内核无条件注入，模板作者删不掉——所有权约定、状态机纪律、
+    // 工具边界都在里面，缺了它 Worker 就不知道该 ack、该写 result.md、该 submit。
+    const systemPrompt = composeSystemPrompt(agent.role, agent.systemPrompt);
+    // 内核工具面（SPEC §10）。适配器按 capabilities.mcpInjection 决定怎么送进去，
+    // 并在 CLI 报告"没连上"时产生错误事件——否则症状会是"Worker 干完活但从不 submit"。
+    const mcpConfig = await this.options.mcpConfigFor?.(agent);
+
     const spec: AgentSpawnSpec = {
       agentId: agent.id,
       cwd: agent.cwd,
@@ -367,7 +399,8 @@ export class AgentSupervisor {
         ? { mode: 'resume', sessionId }
         : { mode: 'new', sessionId },
       permission: this.settings.defaultPermission ?? DEFAULT_PERMISSION,
-      ...(agent.systemPrompt !== null ? { appendSystemPrompt: agent.systemPrompt } : {}),
+      ...(systemPrompt !== null ? { appendSystemPrompt: systemPrompt } : {}),
+      ...(mcpConfig !== undefined ? { mcpConfig } : {}),
       ...(model !== null && model !== undefined ? { model } : {}),
     };
 

@@ -84,6 +84,8 @@ export interface KernelStatus {
   };
   events: { latestSeq: number };
   subscribers: { websocket: number };
+  /** 03 号票起：任务与收件箱摘要，供 `coagent status` 的工作台视图 */
+  tasks?: { total: number; byStatus: Record<string, number>; inbox: number };
   postgres?: {
     container: string | null;
     url: string;

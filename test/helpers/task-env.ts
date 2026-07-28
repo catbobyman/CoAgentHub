@@ -1,0 +1,91 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createTestDb, type TestDb } from './db.js';
+import { removeTempDir } from './tmpdir.js';
+import { EventLog } from '../../src/kernel/events/event-log.js';
+import { AgentStore } from '../../src/kernel/agents/store.js';
+import { TaskService } from '../../src/kernel/tasks/service.js';
+import type { AgentDispatcher, DispatchMessage } from '../../src/kernel/tasks/types.js';
+
+/**
+ * 一套"真 DB + 真文件 + 假投递"的任务域测试环境。
+ *
+ * 唯一被替换的是"把消息投给 Agent"——它的真实现是 AgentSupervisor（02 号票已验），
+ * 在这里换成记录式假实现，好断言"Worker 到底被通知了没有"，也好制造投递失败。
+ * DB、事件日志、任务目录、MCP server 全是真的。
+ */
+export interface TaskTestEnv {
+  testDb: TestDb;
+  eventLog: EventLog;
+  agentStore: AgentStore;
+  taskService: TaskService;
+  tasksRoot: string;
+  /** 投递记录：每次 send 都追加一条 */
+  delivered: Array<{ agentId: string; message: DispatchMessage }>;
+  /** 建一个 Agent 记录并返回它的 id / 名称 / MCP token */
+  createAgent(input?: {
+    name?: string;
+    role?: 'manager' | 'leader' | 'worker';
+  }): Promise<{ id: string; name: string; token: string }>;
+  close(): Promise<void>;
+}
+
+export async function createTaskTestEnv(): Promise<TaskTestEnv> {
+  const testDb = await createTestDb();
+  const eventLog = new EventLog(testDb.db);
+  const agentStore = new AgentStore(testDb.db);
+  const tasksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-tasks-'));
+  const agentCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-agentcwd-'));
+  const delivered: TaskTestEnv['delivered'] = [];
+
+  const dispatcher: AgentDispatcher = {
+    async get(idOrName) {
+      return agentStore.resolve(idOrName);
+    },
+    async list(filter) {
+      return agentStore.list(filter);
+    },
+    async send(idOrName, message) {
+      const agent = await agentStore.resolve(idOrName);
+      delivered.push({ agentId: agent.id, message });
+      return agent;
+    },
+  };
+
+  const taskService = new TaskService({
+    db: testDb.db,
+    eventLog,
+    tasksRoot,
+    agents: dispatcher,
+  });
+
+  let counter = 0;
+
+  return {
+    testDb,
+    eventLog,
+    agentStore,
+    taskService,
+    tasksRoot,
+    delivered,
+    async createAgent(input = {}) {
+      counter += 1;
+      const name = input.name ?? `w${counter}`;
+      const created = await agentStore.create({
+        name,
+        vendor: 'claude-code',
+        cwd: agentCwd,
+        role: input.role ?? 'worker',
+        sessionId: `session-${name}`,
+      });
+      const token = await agentStore.mcpTokenOf(created.id);
+      return { id: created.id, name: created.name, token };
+    },
+    async close() {
+      await testDb.close();
+      removeTempDir(tasksRoot);
+      removeTempDir(agentCwd);
+    },
+  };
+}

@@ -46,6 +46,11 @@ function toEvent(row: EventRow): KernelEvent {
   };
 }
 
+/** 转义 LIKE 前缀里的元字符（`%` `_` `\`），让它只按字面匹配。 */
+export function escapeLikePrefix(prefix: string): string {
+  return prefix.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 export type EventListener = (event: KernelEvent) => void;
 
 /**
@@ -133,6 +138,9 @@ export class EventLog {
     if (filter.agentId !== undefined) where.push(`agent_id = ${bind(filter.agentId)}`);
     if (filter.types !== undefined && filter.types.length > 0)
       where.push(`type = ANY(${bind(filter.types)})`);
+    // LIKE 的元字符必须转义，否则 `notification._` 会当成通配而多捞一批事件
+    if (filter.typePrefix !== undefined && filter.typePrefix !== '')
+      where.push(`type LIKE ${bind(`${escapeLikePrefix(filter.typePrefix)}%`)} ESCAPE '\\'`);
 
     const limit = Math.min(
       Math.max(1, filter.limit ?? EVENT_QUERY_DEFAULT_LIMIT),
@@ -158,7 +166,13 @@ export class EventLog {
     return rows.length > 0 ? toEvent(rows[0]!) : null;
   }
 
-  private async findByIdempotencyKey(key: string): Promise<KernelEvent | null> {
+  /**
+   * 按幂等键取回事件。
+   *
+   * 公开出来是给 MCP 工具面用的（SPEC §10：全员幂等）——工具把上一次的返回值
+   * 存在事件 payload 里，重复调用直接原样回放，副作用一次都不会重做。
+   */
+  async findByIdempotencyKey(key: string): Promise<KernelEvent | null> {
     const { rows } = await this.db.query<EventRow>(
       `SELECT ${SELECT_COLUMNS} FROM events WHERE idempotency_key = $1`,
       [key],

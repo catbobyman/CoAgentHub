@@ -120,4 +120,94 @@ CREATE INDEX agents_state_idx  ON agents (state);
 CREATE INDEX agents_vendor_idx ON agents (vendor);
 `,
   },
+  {
+    version: '003_tasks_conversations',
+    sql: `
+-- Conversation：一等线程对象（SPEC §4）。
+--
+-- 它先于 Task 存在：\`coagent do\` 先建 Conversation，开始执行时才物化 Task
+-- （"随便聊两句不自动生成 Project"同理，也不自动生成 Task）。
+CREATE TABLE conversations (
+  id          TEXT        PRIMARY KEY,
+  title       TEXT        NOT NULL,
+  -- open / closed
+  status      TEXT        NOT NULL DEFAULT 'open',
+  -- human / agent:<id>
+  created_by  TEXT        NOT NULL DEFAULT 'human',
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- SPEC §4 明确要求：Conversation 经**关联表**连接到别的对象，**不用 nullable 外键**。
+-- 理由是一段对话可以同时牵涉多个对象（澄清着聊出两个任务、又升格成项目），
+-- nullable 外键只能表达"最多挂一个"，一旦要挂第二个就得加列或改表。
+CREATE TABLE conversation_links (
+  conversation_id TEXT        NOT NULL,
+  -- project | task | team | agent（SPEC §4）
+  target_type     TEXT        NOT NULL,
+  target_id       TEXT        NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (conversation_id, target_type, target_id)
+);
+
+CREATE INDEX conversation_links_target_idx ON conversation_links (target_type, target_id);
+
+-- 任务状态机入库（SPEC §8.1：状态入库、内容落盘）。
+--
+-- 这里破例建表的理由与 agents 表相同：状态必须**可查询且唯一**。
+-- 内容（spec / plan / progress / result / deliverables）一概不进库——它们是磁盘文件，
+-- Agent 直接读写。这正是根除 AgentTeams meta.json 漂移的那条分界线：
+-- 库里只有 Agent **改不动**的东西，文件里只有 Agent **该自己管**的东西。
+CREATE TABLE tasks (
+  id            TEXT        PRIMARY KEY,
+  title         TEXT        NOT NULL,
+  -- assigned / in_progress / submitted / completed / revision / blocked
+  -- 取值全集与迁移规则在 kernel/tasks/state-machine.ts，刻意不用 CHECK 约束：
+  -- 状态机是有出边规则的，CHECK 只能管住取值，管不住迁移，两处各写一半反而误导。
+  status        TEXT        NOT NULL,
+
+  -- 任务目录绝对路径（SPEC §8.2）。存绝对路径而不是每次由 id 现算：
+  -- 8.4 的 worktree 双联会让部分任务的现场不在默认根下。
+  dir           TEXT        NOT NULL,
+
+  -- 派单方：human / agent:<id>（04 号票起会是 Manager/Leader）
+  delegated_by  TEXT        NOT NULL,
+  assignee_agent_id TEXT,
+
+  team_id       TEXT,
+  project_id    TEXT,
+
+  -- SPEC §5：任务可标"需人工验收"，此时关单前必须人放行（进 Inbox）。
+  -- 03 号票无 Manager，故默认 true。
+  requires_human_acceptance BOOLEAN NOT NULL DEFAULT true,
+
+  -- result.md 解析出来的结构化状态与摘要（SPEC §8.3）。
+  -- 是文件内容的**投影**而非真相源：真相永远是 result.md，这里只为可查询。
+  result_status  TEXT,
+  result_summary TEXT,
+
+  revision_count INTEGER    NOT NULL DEFAULT 0,
+  last_note      TEXT,
+
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX tasks_status_idx   ON tasks (status);
+CREATE INDEX tasks_assignee_idx ON tasks (assignee_agent_id) WHERE assignee_agent_id IS NOT NULL;
+CREATE INDEX tasks_project_idx  ON tasks (project_id)        WHERE project_id IS NOT NULL;
+CREATE INDEX tasks_team_idx     ON tasks (team_id)           WHERE team_id IS NOT NULL;
+
+-- 内核 MCP 工具面的调用者身份（SPEC §10）。
+--
+-- MCP server 是一条 HTTP 端点，全体 Agent 共用；内核必须知道"这次调用是谁发的"，
+-- 否则 ack_task / submit_task 就没法确认调用方是不是该任务的执行者。
+-- token 走 URL 路径段注入到该 Agent 的 --mcp-config 里，一 Agent 一份。
+ALTER TABLE agents ADD COLUMN mcp_token TEXT;
+UPDATE agents SET mcp_token = md5(id || clock_timestamp()::text || random()::text)
+  WHERE mcp_token IS NULL;
+ALTER TABLE agents ALTER COLUMN mcp_token SET NOT NULL;
+CREATE UNIQUE INDEX agents_mcp_token_uidx ON agents (mcp_token);
+`,
+  },
 ];

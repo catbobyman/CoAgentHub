@@ -56,6 +56,8 @@ const eventWindowShape = {
     .string()
     .transform((v) => v.split(',').map((s) => s.trim()).filter(Boolean))
     .optional(),
+  /** 类型前缀，如 `notification.`（Inbox 就是这么投影的，见 kernel/inbox/projection.ts） */
+  typePrefix: z.string().min(1).max(200).optional(),
   limit: numericParam('limit')
     .refine((n) => n >= 1 && n <= EVENT_QUERY_MAX_LIMIT, `limit 需在 1-${EVENT_QUERY_MAX_LIMIT} 之间`)
     .optional(),
@@ -250,3 +252,75 @@ export function parseOrThrow<T extends z.ZodTypeAny>(
     details: { issues },
   });
 }
+
+// ---------------------------------------------------------------------------
+// 任务 / 会话 / 收件箱（03 号票）
+// ---------------------------------------------------------------------------
+
+/**
+ * `coagent do` 的内核入口（SPEC §13、§14）。
+ *
+ * 刻意不叫 `POST /api/tasks`：它做的是「先建 Conversation，执行时才物化 Task」
+ * 这一整条链（SPEC §4），而不是单建一个任务。04 号票把 Manager 澄清插进去时
+ * 仍然是这个入口，请求形状不变。
+ */
+export const startWorkSchema = z.strictObject({
+  /** 原始诉求，原样落进 spec.md 与会话首条消息 */
+  request: z.string().min(1).max(200_000),
+  /** 不给就从 request 的首行推导 */
+  title: z.string().min(1).max(200).nullish(),
+  /** 指定 Worker（id 或名称）；不给则由内核路由并给出理由 */
+  agent: z.string().min(1).max(200).nullish(),
+  teamId: correlationId.nullish(),
+  projectId: correlationId.nullish(),
+  /** 默认 true（SPEC §5：无 Manager 期间任务默认需人工验收） */
+  requiresHumanAcceptance: z.boolean().optional(),
+  actor: z.string().min(1).max(200).optional(),
+});
+
+export const listTasksQuerySchema = z.strictObject({
+  status: z
+    .enum(['assigned', 'in_progress', 'submitted', 'completed', 'revision', 'blocked'])
+    .optional(),
+  assigneeAgentId: correlationId.optional(),
+  teamId: correlationId.optional(),
+  projectId: correlationId.optional(),
+  limit: numericParam('limit')
+    .refine((n) => n >= 1 && n <= 1000, 'limit 需在 1-1000 之间')
+    .optional(),
+});
+
+/** 任务线程：投影维度由路径上的任务 id 决定，故只留时间窗口那部分。 */
+export const taskEventsQuerySchema = z.strictObject(eventWindowShape);
+
+export const createConversationSchema = z.strictObject({
+  title: z.string().min(1).max(200),
+  createdBy: z.string().min(1).max(200).optional(),
+});
+
+export const conversationMessageSchema = z.strictObject({
+  text: z.string().min(1).max(200_000),
+  actor: z.string().min(1).max(200).optional(),
+});
+
+export const inboxQuerySchema = z.strictObject({
+  /** 传 true 连已处理的一并返回 */
+  includeResolved: z.enum(['true', 'false']).transform((v) => v === 'true').optional(),
+  limit: numericParam('limit')
+    .refine((n) => n >= 1 && n <= 1000, 'limit 需在 1-1000 之间')
+    .optional(),
+});
+
+export const inboxApproveSchema = z.strictObject({
+  note: z.string().max(4000).nullish(),
+  /**
+   * 越过"仅 SUCCESS / SUCCESS_WITH_NOTES 算成功"的闸门（SPEC §5：人是最高协调者）。
+   * 默认 false —— 不设这道闸门的话，"仅前两者算成功"就只是一句写在文档里的话。
+   */
+  force: z.boolean().optional(),
+});
+
+export const inboxRejectSchema = z.strictObject({
+  /** 打回理由是必填的：不说为什么的返工只会原样再来一遍 */
+  reason: z.string().min(1).max(20_000),
+});

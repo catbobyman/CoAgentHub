@@ -5,7 +5,11 @@ import type { EventLog } from '../events/event-log.js';
 import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/errors.js';
 import { appendEventSchema, eventQuerySchema, parseOrThrow } from './schemas.js';
 import { registerAgentRoutes } from './agent-routes.js';
+import { registerTaskRoutes } from './task-routes.js';
+import { registerMcpRoutes } from '../mcp/server.js';
 import type { AgentSupervisor } from '../agents/supervisor.js';
+import type { AgentStore } from '../agents/store.js';
+import type { TaskService } from '../tasks/service.js';
 import { WsHub } from './ws.js';
 
 export interface ApiServerOptions {
@@ -13,6 +17,13 @@ export interface ApiServerOptions {
   version: string;
   /** Agent 监督者；给了就挂上 /api/agents 那一组端点（02 号票） */
   supervisor?: AgentSupervisor;
+  /** 任务领域服务；给了就挂上 /api/work、/api/tasks、/api/conversations、/api/inbox（03 号票） */
+  taskService?: TaskService;
+  /**
+   * Agent 记录读写。与 taskService 一起给才会挂上 MCP 端点——
+   * MCP 调用必须能按凭据认出调用方是谁，缺了它工具面就没有身份可依。
+   */
+  agentStore?: AgentStore;
   /** 收到 POST /api/daemon/stop 时调用；由守护进程注入优雅停机逻辑 */
   onStopRequest?: () => void | Promise<void>;
   /** 供 /api/status 汇报的附加信息，后续票（调度器/Agent 池）往这里挂 */
@@ -138,6 +149,17 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
 
   if (options.supervisor !== undefined) {
     registerAgentRoutes(app, { supervisor: options.supervisor, eventLog, wrap });
+  }
+
+  if (options.taskService !== undefined) {
+    registerTaskRoutes(app, { taskService: options.taskService, eventLog, wrap });
+    if (options.agentStore !== undefined) {
+      registerMcpRoutes(app, {
+        taskService: options.taskService,
+        agentStore: options.agentStore,
+        ...(options.onError !== undefined ? { onError: options.onError } : {}),
+      });
+    }
   }
 
   app.post(

@@ -1,0 +1,47 @@
+/**
+ * 任务域的内核事件类型（SPEC §7：新增语义加事件类型，不加表）。
+ *
+ * 命名沿用 `<域>.<对象>.<动作>`。任务线程 = 这些事件按 `task_id` 的投影，
+ * `coagent watch task:<id>` 与 GUI 的 A 型时间流看的是同一批行。
+ */
+export const TASK_EVENT_TYPES = {
+  created: 'task.lifecycle.created',
+  /** 派单完成（原子化四步全成功）。payload 带 assignee 与任务目录 */
+  delegated: 'task.lifecycle.delegated',
+  /** 派单失败并已回滚。刻意入库：回滚把 DB 与目录清干净了，只有这条能说明发生过什么 */
+  delegateFailed: 'task.lifecycle.delegate_failed',
+  /** 每一次状态迁移都产生一条，payload: { from, to, trigger, note } */
+  statusChanged: 'task.status.changed',
+  /** Worker 提交结果，payload 带 result.md 解析出的结构化状态与摘要 */
+  resultSubmitted: 'task.result.submitted',
+  /** 任务线程里的一条消息（Worker 的进度播报、人的插话） */
+  message: 'task.thread.message',
+} as const;
+
+/**
+ * 任务域产生的待办通知（SPEC §4：Inbox 是投影）。
+ *
+ * 一律以 `notification.` 开头——Inbox 按前缀投影，不逐个登记类型。
+ */
+export const NOTIFICATION_TASK_EVENT_TYPES = {
+  /** 需人工验收的任务已提交，等你放行 */
+  reviewRequired: 'notification.task.review_required',
+  /** 任务卡住了，等你解除 */
+  blocked: 'notification.task.blocked',
+} as const;
+
+/** Conversation 域（SPEC §4：一等线程对象）。 */
+export const CONVERSATION_EVENT_TYPES = {
+  created: 'conversation.lifecycle.created',
+  message: 'conversation.thread.message',
+  /** 对话物化成任务的那一刻（SPEC §4：开始执行时物化 Task） */
+  taskMaterialized: 'conversation.lifecycle.task_materialized',
+} as const;
+
+/**
+ * 幂等调用的结果存根。
+ *
+ * 不是业务事件，因此**不挂 taskId**——挂了它就会出现在任务线程里，
+ * 把一条给机器看的记录混进给人看的时间流。任务 id 放在 payload 里，仍可审计。
+ */
+export const IDEMPOTENCY_EVENT_TYPE = 'kernel.idempotency.recorded';

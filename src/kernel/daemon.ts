@@ -10,6 +10,9 @@ import { ensurePostgres, postgresStatus } from './docker/postgres.js';
 import { createApiServer, type ApiServer } from './api/server.js';
 import { createAdapterRegistry } from './adapters/registry.js';
 import { AgentSupervisor } from './agents/supervisor.js';
+import { AgentStore } from './agents/store.js';
+import { TaskService } from './tasks/service.js';
+import { buildMcpConfig } from './mcp/config.js';
 import { writeDaemonState, clearDaemonState } from './daemon-state.js';
 
 export interface StartKernelOptions {
@@ -39,6 +42,8 @@ export interface RunningKernel {
   api: ApiServer;
   /** Agent 进程监督者（SPEC §6）；03 号票的 Worker 循环挂在它上面 */
   supervisor: AgentSupervisor;
+  /** 任务领域服务（SPEC §8）：任务状态机的唯一迁移入口，MCP 工具面与 REST 都落在它上 */
+  taskService: TaskService;
   host: string;
   port: number;
   /** 供 /api/status 汇报的附加信息；后续模块自行注册 */
@@ -162,6 +167,12 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       },
       onLog: (message) => logger.info(message),
     });
+    // 内核工具面的地址要等 API 真的 listen 之后才知道（端口可以是 0 = 系统分配），
+    // 所以先留一个空壳，listen 成功后再填。填之前不会有任何 Agent 被拉起——
+    // 拉 Agent 的唯一入口是 REST，而 REST 还没上线。
+    let mcpBaseUrl: string | null = null;
+    const agentStore = new AgentStore(db);
+
     const supervisor = new AgentSupervisor({
       db,
       eventLog,
@@ -172,11 +183,38 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         defaultPermission: { mode: config.agents.permissionMode },
         defaultModelByVendor: { 'claude-code': config.agents.vendors.claudeCode.model },
       },
+      // 每个 Agent 拿到指向自己那条 URL 的 MCP 配置：端点共用，身份靠 token 区分。
+      mcpConfigFor: async (agent) => {
+        if (mcpBaseUrl === null) {
+          logger.warn(`内核工具面尚未就绪，Agent ${agent.name} 本次未注入 MCP 工具面`);
+          return undefined;
+        }
+        return buildMcpConfig(mcpBaseUrl, await agentStore.mcpTokenOf(agent.id));
+      },
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('Agent 监督者出错', error),
     });
 
+    const taskService = new TaskService({
+      db,
+      eventLog,
+      tasksRoot: config.paths.tasks,
+      agents: supervisor,
+      onLog: (message) => logger.info(message),
+      onError: (error) => logger.error('任务服务出错', error),
+    });
+
     const statusProviders: Record<string, () => unknown | Promise<unknown>> = {
+      tasks: async () => {
+        const all = await taskService.list({ limit: 1000 });
+        const byStatus: Record<string, number> = {};
+        for (const task of all) byStatus[task.status] = (byStatus[task.status] ?? 0) + 1;
+        return {
+          total: all.length,
+          byStatus,
+          inbox: (await taskService.inboxProjection().list({ limit: 1000 })).length,
+        };
+      },
       agents: async () => ({
         ...supervisor.status(),
         vendors: registry.vendors(),
@@ -197,6 +235,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       eventLog,
       version,
       supervisor,
+      taskService,
+      agentStore,
       statusProviders,
       onError: (error) => logger.error('API 内部错误', error),
       onStopRequest: async () => {
@@ -209,6 +249,10 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
 
     const address = await api.listen({ host: config.host, port: config.port });
     logger.info(`内核 API 监听于 http://${address.host}:${address.port}`);
+
+    // 工具面地址现在才确定。此前不可能有 Agent 被拉起——拉 Agent 的唯一入口是
+    // REST，而 REST 到这一行才开始接请求。
+    mcpBaseUrl = `http://${address.host}:${address.port}`;
 
     writeDaemonState(config.paths, {
       pid: process.pid,
@@ -230,6 +274,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       eventLog,
       api,
       supervisor,
+      taskService,
       host: address.host,
       port: address.port,
       statusProviders,

@@ -6,7 +6,7 @@ import type { KernelEvent } from '../kernel/events/types.js';
 import { printProgress, printResult, printStreamItem, runCommand, type OutputOptions } from './output.js';
 import { addScriptOptions, resolveAutoStart, scriptOptions } from './options.js';
 import { renderAgentDetail, renderAgentTable, renderEventLine, type AgentView } from './agent-render.js';
-import { watchEvents } from './watch.js';
+import { watchEvents, type WatchFilter } from './watch.js';
 import type { ApiClient } from './api-client.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
 
@@ -58,8 +58,65 @@ export function resolveAgentRef(raw: string): string {
   return target.id;
 }
 
+/** `coagent watch` 支持的目标类型。19 号票补 team/project 时加在这里。 */
+const WATCHABLE = ['agent', 'task', 'conversation'] as const;
+type WatchableType = (typeof WATCHABLE)[number];
+
+/**
+ * 解析 `coagent watch <目标>`。
+ *
+ * 不带前缀的裸名按 agent 处理（沿用 02 号票的便利别名约定）；带了前缀就必须是
+ * 支持的类型，**写错前缀一律报错**——静默当成别的东西会让人对着一条永远不来
+ * 事件的流干等。
+ */
+export function resolveWatchTarget(raw: string): { type: WatchableType; id: string } {
+  if (!raw.includes(':')) return { type: 'agent', id: raw };
+  const target = parseTargetRef(raw);
+  if (!(WATCHABLE as readonly string[]).includes(target.type)) {
+    throw new CoagentError(
+      'invalid_request',
+      `暂不支持旁听 ${target.type} 目标。当前可用：${WATCHABLE.map((t) => `${t}:<id>`).join(' / ')}。`,
+      { details: { ref: raw, type: target.type } },
+    );
+  }
+  return { type: target.type as WatchableType, id: target.id };
+}
+
 function encodeRef(ref: string): string {
   return encodeURIComponent(ref);
+}
+
+/**
+ * 把目标解析成订阅过滤器，顺带确认它真的存在。
+ *
+ * 过滤器就是 SPEC §7 的投影维度——`watch task:<id>` 与 GUI 的 A 型时间流用的是
+ * 同一个字段过滤同一条流，不是另一份日志。
+ */
+async function describeWatchTarget(
+  client: ApiClient,
+  target: { type: 'agent' | 'task' | 'conversation'; id: string },
+): Promise<{ filter: WatchFilter; label: string }> {
+  switch (target.type) {
+    case 'agent': {
+      const agent = await client.get<AgentView>(`/api/agents/${encodeRef(target.id)}`);
+      return { filter: { agentId: agent.id }, label: `agent:${agent.name}` };
+    }
+    case 'task': {
+      const task = await client.get<{ id: string; title: string }>(
+        `/api/tasks/${encodeRef(target.id)}`,
+      );
+      return { filter: { taskId: task.id }, label: `task:${task.id}（${task.title}）` };
+    }
+    case 'conversation': {
+      const conversation = await client.get<{ id: string; title: string }>(
+        `/api/conversations/${encodeRef(target.id)}`,
+      );
+      return {
+        filter: { conversationId: conversation.id },
+        label: `conversation:${conversation.id}（${conversation.title}）`,
+      };
+    }
+  }
 }
 
 export function registerAgentCommands(program: Command, ctx: AgentCommandContext): void {
@@ -226,7 +283,7 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
 
   addScriptOptions(program.command('watch'))
     .description('实时旁听目标的事件流（Ctrl-C 结束）')
-    .argument('<目标>', '形如 agent:worker-1')
+    .argument('<目标>', '形如 agent:worker-1 / task:tsk_042 / conversation:cnv_007')
     .option('--since <游标>', '从该 seq 之后补投历史；给 0 则从头看起')
     .option('--jsonl', '每行一个 JSON 事件（脚本协议）')
     .option('--max-events <条数>', '收满这么多条就退出，便于脚本化')
@@ -238,9 +295,10 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
         const jsonl = Boolean(opts.jsonl);
         const { client, state } = await connect(out, resolveAutoStart(command));
 
-        // 先解析目标：Agent 不存在时应当立刻报 agent_not_found（退出码 3），
+        // 先解析目标：对象不存在时应当立刻报 not_found（退出码 3），
         // 而不是订阅一条永远不会有事件的流然后干等。
-        const found = await client.get<AgentView>(`/api/agents/${encodeRef(resolveAgentRef(target))}`);
+        const watched = resolveWatchTarget(target);
+        const { filter, label } = await describeWatchTarget(client, watched);
 
         const since = opts.since === undefined ? undefined : Number(opts.since);
         if (since !== undefined && (!Number.isInteger(since) || since < 0)) {
@@ -255,7 +313,7 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
           throw new CoagentError('invalid_request', `--timeout 必须是正数秒数，实得 "${opts.timeout}"`);
         }
 
-        printProgress(`正在监听 agent:${found.name} 的事件流，Ctrl-C 结束…`, out);
+        printProgress(`正在监听 ${label} 的事件流，Ctrl-C 结束…`, out);
 
         const controller = new AbortController();
         const onSigint = (): void => controller.abort();
@@ -264,7 +322,7 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
         try {
           await watchEvents({
             state,
-            filter: { agentId: found.id },
+            filter,
             since,
             maxEvents,
             ...(timeoutSec !== undefined ? { timeoutMs: timeoutSec * 1000 } : {}),

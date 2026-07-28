@@ -54,6 +54,8 @@ export interface CreateAgentInput {
 
 export interface ListAgentsFilter {
   state?: AgentState;
+  /** 按三层角色过滤（SPEC §5）。任务派单要靠它挑出 Worker。 */
+  role?: string;
   vendor?: VendorId;
   teamId?: string;
   projectId?: string;

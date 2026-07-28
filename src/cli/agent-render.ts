@@ -1,6 +1,7 @@
 import { displayWidth, formatFields, type Field } from './format.js';
 import type { KernelEvent } from '../kernel/events/types.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../kernel/agents/events.js';
+import { renderTaskEventLine } from './task-render.js';
 
 /**
  * Agent 与其事件流的人类可读渲染。
@@ -138,6 +139,10 @@ export function renderEventLine(event: KernelEvent): string {
     case NOTIFICATION_EVENT_TYPES.agentFailed:
       return `${head} ⚠ 需要你处理：${str(payload.message)}\n         ${str(payload.hint)}`;
     default:
-      return `${head} ${event.type} ${clip(JSON.stringify(payload), 200)}`;
+      // 任务线程里混着 Agent 域与任务域两类事件（它们带同一个 task_id），
+      // 两套渲染在这里接力，`watch agent:` 与 `watch task:` 才看得到同一份可读输出。
+      return (
+        renderTaskEventLine(event) ?? `${head} ${event.type} ${clip(JSON.stringify(payload), 200)}`
+      );
   }
 }

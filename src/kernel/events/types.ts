@@ -64,6 +64,15 @@ export interface EventQuery {
   /** 排他上界 */
   until?: number;
   types?: string[];
+  /**
+   * 类型前缀过滤，如 `notification.`。
+   *
+   * 存在的理由是 Inbox：SPEC §4 说它是对 `notification.*` 这一族事件的投影，
+   * 而这一族会随各票不断新增（agent 失败、任务待验收、预算告警…）。
+   * 若只有精确 types，Inbox 就得维护一张"当前有哪些通知类型"的清单，
+   * 而漏登记一个类型的后果是那类事件**永远不出现在收件箱里**且毫无报错。
+   */
+  typePrefix?: string;
   teamId?: string;
   projectId?: string;
   taskId?: string;

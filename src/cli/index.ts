@@ -33,6 +33,8 @@ import {
 import { createApiClient, type KernelStatus } from './api-client.js';
 import { formatDuration, formatFields, type Field } from './format.js';
 import { registerAgentCommands } from './agent-commands.js';
+import { registerTaskCommands } from './task-commands.js';
+import { taskStatusLabel } from './task-render.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
 
 function daemonSummaryFields(state: DaemonState, uptimeSec?: number): Field[] {
@@ -304,6 +306,18 @@ function renderStatus(status: KernelStatus, state: DaemonState): string {
     ['事件总数', `${status.events.latestSeq} 条（最新 seq）`],
     ['实时订阅', `${status.subscribers.websocket} 个 WebSocket 连接`],
   ];
+  // 工作台摘要要先说"有没有事等你处理"——收件箱是人在这个平台上的主要入口
+  if (status.tasks) {
+    const tasks = status.tasks;
+    const byStatus = Object.entries(tasks.byStatus ?? {})
+      .map(([key, count]) => `${taskStatusLabel(key)} ${count}`)
+      .join('、');
+    fields.push(['任务', tasks.total === 0 ? '暂无' : `${tasks.total} 个（${byStatus}）`]);
+    fields.push([
+      '收件箱',
+      tasks.inbox === 0 ? '无待处理' : `${tasks.inbox} 条待处理（coagent inbox list）`,
+    ]);
+  }
   if (status.postgres) {
     const pg = status.postgres;
     const detail = pg.container ? `${pg.url}（容器 ${pg.container}，${pg.detail ?? pg.state ?? '状态未知'}）` : pg.url;
@@ -358,6 +372,7 @@ export function buildProgram(): Command {
   registerDaemonCommands(program);
   registerStatusCommand(program);
   registerAgentCommands(program, { connect: connectToKernel });
+  registerTaskCommands(program, { connect: connectToKernel });
 
   /**
    * 裸 `coagent`：工作台摘要（SPEC §13）。
@@ -381,7 +396,8 @@ export function buildProgram(): Command {
       await printWorkspaceStatus(out, resolveAutoStart(command));
       printProgress(
         '提示：与 Manager 对话的交互入口将在后续版本提供。' +
-          '当前可用 `coagent agent create` 注册 CLI Agent，再用 `coagent say` / `coagent watch` 与它协作。',
+          '当前可用 `coagent agent create` 注册 CLI Agent，' +
+          '再用 `coagent do "…"` 派活、`coagent watch task:<id>` 旁听、`coagent inbox` 验收。',
         out,
       );
       return EXIT_OK;

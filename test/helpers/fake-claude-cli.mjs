@@ -28,8 +28,10 @@
  *   ignoreSigterm   收到 SIGTERM 不退（用于验强杀升级）
  *   ignoreStdinEnd  stdin 关闭也不退（用于验优雅终止的超时升级）
  *   mcpStatus       'connected' | 'failed'
+ *   worker          真的走一遍内核 MCP 工具面（见下）
  */
 import fs from 'node:fs';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const behavior = JSON.parse(process.env.COAGENT_FAKE_BEHAVIOR ?? '{}');
@@ -94,6 +96,98 @@ function bumpTurn() {
   return state.turns;
 }
 
+/**
+ * ## worker 行为：真的调内核 MCP 工具，把 03 号票的闭环跑通
+ *
+ * 本机的 `claude` 在无头调用下未登录（`claude auth status` 报 loggedIn:false），
+ * 因此"真 Claude Code Worker 端到端"这条路目前走不通。作为替代，这个假 CLI
+ * 会读内核注入给它的 `--mcp-config`，用**官方 MCP 客户端**连上**真的**内核工具面，
+ * 按平台协议走一遍 ack_task → 写 result.md → send_message → submit_task。
+ *
+ * 这样被验证的是：MCP 配置注入路径、真的 MCP 协议往返、真的任务状态机、
+ * 真的事件流。**唯一没被验证的是"真实模型会不会照着协议提示词这么做"。**
+ *
+ * 行为配置 `worker`：
+ *   mode         'complete'（默认）| 'blocked' | 'ignore'（收到派单什么都不做）
+ *   resultStatus 写进 result.md 的状态，默认 SUCCESS
+ *   summary      写进 result.md 的摘要
+ *   skipAck      跳过 ack_task（用于验"没接单就提交"被内核挡住）
+ */
+async function runWorkerFlow(text) {
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StreamableHTTPClientTransport } = await import(
+    '@modelcontextprotocol/sdk/client/streamableHttp.js'
+  );
+
+  const worker = behavior.worker ?? {};
+  if (worker.mode === 'ignore') return;
+
+  const taskId = /任务 id：(tsk_[A-Za-z0-9]+)/.exec(text)?.[1] ?? null;
+  if (taskId === null) return;
+
+  const config = JSON.parse(fs.readFileSync(mcpConfigFile, 'utf8'));
+  const url = config.mcpServers?.coagenthub?.url;
+  if (!url) throw new Error('注入的 MCP 配置里没有 coagenthub 端点');
+
+  const client = new Client({ name: 'fake-claude-worker', version: '0.0.0' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(url)));
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    const body = (result.content ?? [])
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    return { isError: result.isError === true, text: body };
+  };
+
+  try {
+    if (worker.skipAck !== true) {
+      const acked = await call('ack_task', { taskId });
+      emit(assistantText(`[worker] ack_task → ${acked.isError ? '失败' : '成功'}`));
+    }
+
+    const detail = await call('get_task', { taskId });
+    emit(assistantText(`[worker] get_task → ${detail.isError ? '失败' : '成功'}`));
+    const resultPath = /你的结果：(.+)/.exec(detail.text)?.[1]?.trim();
+    const deliverables = /交付物：(.+)/.exec(detail.text)?.[1]?.trim();
+
+    await call('send_message', { taskId, text: '[worker] 已读需求，开始干活。' });
+
+    if (resultPath) {
+      const status =
+        worker.mode === 'blocked' ? 'BLOCKED' : (worker.resultStatus ?? 'SUCCESS');
+      const summary = worker.summary ?? '假 Worker 已按需求完成，产出在 deliverables/。';
+      if (deliverables && worker.mode !== 'blocked') {
+        fs.writeFileSync(
+          path.join(deliverables, 'report.md'),
+          '# 报告\n\n假 Worker 的产出。\n',
+          'utf8',
+        );
+      }
+      fs.writeFileSync(
+        resultPath,
+        `# 结果\n\n状态：${status}\n\n## 摘要\n\n${summary}\n`,
+        'utf8',
+      );
+    }
+
+    const submitted = await call('submit_task', { taskId });
+    emit(assistantText(`[worker] submit_task → ${submitted.isError ? `失败：${submitted.text}` : '成功'}`));
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+function assistantText(text) {
+  return {
+    type: 'assistant',
+    message: { role: 'assistant', content: [{ type: 'text', text }] },
+    parent_tool_use_id: null,
+    session_id: sessionId,
+    uuid: randomUUID(),
+  };
+}
+
 let initSent = false;
 function sendInitOnce() {
   if (initSent) return;
@@ -116,7 +210,7 @@ function sendInitOnce() {
   });
 }
 
-function handleUserMessage(text) {
+async function handleUserMessage(text) {
   sendInitOnce();
   const turn = bumpTurn();
 
@@ -150,6 +244,14 @@ function handleUserMessage(text) {
     session_id: sessionId,
     uuid: randomUUID(),
   });
+
+  if (behavior.worker && mcpConfigFile) {
+    try {
+      await runWorkerFlow(text);
+    } catch (error) {
+      emit(assistantText(`[worker] 流程异常：${error?.message ?? error}`));
+    }
+  }
 
   if (behavior.emitToolUse) {
     emit({

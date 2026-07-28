@@ -1,0 +1,203 @@
+import { formatFields, displayWidth, type Field } from './format.js';
+import type { KernelEvent } from '../kernel/events/types.js';
+import {
+  CONVERSATION_EVENT_TYPES,
+  NOTIFICATION_TASK_EVENT_TYPES,
+  TASK_EVENT_TYPES,
+} from '../kernel/tasks/events.js';
+import { INBOX_RESOLVED_EVENT_TYPE } from '../kernel/inbox/projection.js';
+
+/**
+ * 任务 / 收件箱的人类可读渲染。
+ *
+ * 与 agent-render.ts 同款理由：`coagent watch task:<id>`（订实时）与
+ * `coagent inbox show`（查详情）看的是同一批事件，渲染必须共用一套，
+ * 否则同一条事件在两个命令下长得不一样，用户会以为是两回事。
+ */
+
+export interface TaskView {
+  id: string;
+  title: string;
+  status: string;
+  dir: string;
+  delegatedBy: string;
+  assigneeAgentId: string | null;
+  requiresHumanAcceptance: boolean;
+  resultStatus: string | null;
+  resultSummary: string | null;
+  revisionCount: number;
+  lastNote: string | null;
+  createdAt: string;
+  updatedAt: string;
+  spec?: string | null;
+  result?: { status: string; summary: string } | null;
+}
+
+export interface InboxItemView {
+  id: string;
+  seq: number;
+  ts: string;
+  type: string;
+  severity: string;
+  title: string;
+  detail: string;
+  hint: string | null;
+  taskId: string | null;
+  agentId: string | null;
+  task?: TaskView | null;
+  result?: { status: string; summary: string } | null;
+}
+
+const TASK_STATUS_LABEL: Record<string, string> = {
+  assigned: '待接单',
+  in_progress: '进行中',
+  submitted: '待验收',
+  completed: '已完成',
+  revision: '待重派',
+  blocked: '已阻塞',
+};
+
+export const taskStatusLabel = (status: string): string =>
+  `${TASK_STATUS_LABEL[status] ?? status}（${status}）`;
+
+const RESULT_LABEL: Record<string, string> = {
+  SUCCESS: '成功',
+  SUCCESS_WITH_NOTES: '成功（有说明）',
+  REVISION_NEEDED: '需返工',
+  BLOCKED: '被阻塞',
+  INTERRUPTED: '被打断',
+};
+
+export const resultStatusLabel = (status: string): string =>
+  `${status}${RESULT_LABEL[status] ? `（${RESULT_LABEL[status]}）` : ''}`;
+
+export function renderTaskDetail(task: TaskView): string {
+  const fields: Field[] = [
+    ['id', task.id],
+    ['标题', task.title],
+    ['状态', taskStatusLabel(task.status)],
+    ['派单方', task.delegatedBy],
+    ['执行者', task.assigneeAgentId ?? '（无）'],
+    ['验收方式', task.requiresHumanAcceptance ? '需人工验收' : '自动验收'],
+    ['任务目录', task.dir],
+  ];
+  if (task.resultStatus) fields.push(['结果状态', resultStatusLabel(task.resultStatus)]);
+  if (task.resultSummary) fields.push(['结果摘要', task.resultSummary]);
+  if (task.revisionCount > 0) fields.push(['返工次数', `${task.revisionCount} 次`]);
+  if (task.lastNote) fields.push(['最近附注', task.lastNote]);
+  fields.push(['创建于', task.createdAt]);
+  return formatFields(fields);
+}
+
+export function renderInboxTable(items: InboxItemView[]): string {
+  if (items.length === 0) {
+    return '收件箱是空的。任务提交后需要你放行时会出现在这里。';
+  }
+  const headers = ['条目 id', '时间', '类型', '标题'];
+  const rows = items.map((item) => [
+    item.id,
+    item.ts.slice(5, 19).replace('T', ' '),
+    inboxTypeLabel(item.type),
+    item.title,
+  ]);
+  const widths = headers.map((header, index) =>
+    Math.max(displayWidth(header), ...rows.map((row) => displayWidth(row[index]!))),
+  );
+  const line = (cells: string[]): string =>
+    cells
+      .map((cell, index) => cell + ' '.repeat(widths[index]! - displayWidth(cell)))
+      .join('  ')
+      .trimEnd();
+  return [
+    line(headers),
+    ...rows.map(line),
+    '',
+    '放行：coagent inbox approve <条目 id 或 task:<任务 id>>',
+    '打回：coagent inbox reject  <条目 id 或 task:<任务 id>> --reason "…"',
+  ].join('\n');
+}
+
+const INBOX_TYPE_LABEL: Record<string, string> = {
+  [NOTIFICATION_TASK_EVENT_TYPES.reviewRequired]: '待验收',
+  [NOTIFICATION_TASK_EVENT_TYPES.blocked]: '任务阻塞',
+  'notification.agent.failed': 'Agent 异常',
+};
+
+export const inboxTypeLabel = (type: string): string => INBOX_TYPE_LABEL[type] ?? type;
+
+export function renderInboxDetail(item: InboxItemView): string {
+  const fields: Field[] = [
+    ['条目 id', item.id],
+    ['类型', inboxTypeLabel(item.type)],
+    ['时间', item.ts],
+    ['标题', item.title],
+  ];
+  if (item.detail) fields.push(['详情', item.detail]);
+  if (item.taskId) fields.push(['任务', item.taskId]);
+  const parts = [formatFields(fields)];
+
+  if (item.task) {
+    parts.push('', '任务详情：', renderTaskDetail(item.task));
+  }
+  if (item.result) {
+    parts.push(
+      '',
+      `Worker 提交的结果（${resultStatusLabel(item.result.status)}）：`,
+      `  ${item.result.summary || '（无摘要）'}`,
+    );
+  }
+  if (item.hint) parts.push('', item.hint);
+  return parts.join('\n');
+}
+
+const clip = (text: string, limit = 400): string =>
+  text.length <= limit ? text : `${text.slice(0, limit)}…`;
+
+const str = (value: unknown): string => (value === undefined || value === null ? '' : String(value));
+
+/**
+ * 任务/会话域的一条事件渲染成一行。
+ *
+ * 返回 null 表示"本渲染器不认识这个类型"，由调用方回落到 Agent 域的渲染——
+ * 任务线程里混着 Agent 的发言与工具调用（它们带同一个 task_id），两套渲染要能接力。
+ */
+export function renderTaskEventLine(event: KernelEvent): string | null {
+  const time = event.ts.slice(11, 19);
+  const head = `[${time}]`;
+  const payload = event.payload;
+
+  switch (event.type) {
+    case TASK_EVENT_TYPES.created:
+      return `${head} 任务已创建：${str(payload.title)}（目录 ${str(payload.dir)}）`;
+    case TASK_EVENT_TYPES.delegated:
+      return `${head} 已派单给 ${str(payload.assigneeName)}${payload.note ? `，附注：${str(payload.note)}` : ''}`;
+    case TASK_EVENT_TYPES.delegateFailed:
+      return `${head} 派单失败并已回滚：${str(payload.reason)}`;
+    case TASK_EVENT_TYPES.statusChanged:
+      return (
+        `${head} 状态 ${taskStatusLabel(str(payload.from))} → ${taskStatusLabel(str(payload.to))}` +
+        `（${str(payload.label)}）${payload.note ? `：${clip(str(payload.note), 200)}` : ''}`
+      );
+    case TASK_EVENT_TYPES.resultSubmitted:
+      return (
+        `${head} 已提交结果：${resultStatusLabel(str(payload.resultStatus))}` +
+        `${payload.summary ? ` —— ${clip(str(payload.summary), 200)}` : ''}`
+      );
+    case TASK_EVENT_TYPES.message:
+      return `${head} 线程消息：${clip(str(payload.text))}`;
+    case NOTIFICATION_TASK_EVENT_TYPES.reviewRequired:
+      return `${head} ⚠ 待你验收：${str(payload.title)}\n         ${str(payload.hint)}`;
+    case NOTIFICATION_TASK_EVENT_TYPES.blocked:
+      return `${head} ⚠ 任务被阻塞：${str(payload.detail)}\n         ${str(payload.hint)}`;
+    case INBOX_RESOLVED_EVENT_TYPE:
+      return `${head} 收件箱条目已处理（${str(payload.action)}）${payload.note ? `：${clip(str(payload.note), 200)}` : ''}`;
+    case CONVERSATION_EVENT_TYPES.created:
+      return `${head} 会话已创建：${str(payload.title)}`;
+    case CONVERSATION_EVENT_TYPES.message:
+      return `${head} 你 → ${clip(str(payload.text))}`;
+    case CONVERSATION_EVENT_TYPES.taskMaterialized:
+      return `${head} 已物化为任务 ${str(payload.taskId)}`;
+    default:
+      return null;
+  }
+}

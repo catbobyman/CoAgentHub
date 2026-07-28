@@ -1,0 +1,112 @@
+import type { Express, Request, Response } from 'express';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/errors.js';
+import { VERSION } from '../../shared/version.js';
+import type { AgentStore } from '../agents/store.js';
+import type { TaskService } from '../tasks/service.js';
+import { MCP_ROUTE_PREFIX, MCP_SERVER_NAME } from './config.js';
+import { registerWorkerTools } from './tools.js';
+
+/**
+ * 内核 MCP server（SPEC §10、§11：MCP server 与 REST/WS 同进程）。
+ *
+ * ## 无状态：一次请求一个 server 实例
+ *
+ * MCP 的 Streamable HTTP 有「有会话」与「无会话」两种模式。这里选无会话：
+ * 内核本身已经把全部状态放在 PostgreSQL 里了（SPEC §6：内核重启后靠 DB 对账恢复），
+ * 再在 MCP 层维护一份内存会话表，就等于多了一份**重启即丢**的状态——
+ * Agent 会在内核重启后拿着一个服务端已经不认识的 session id 反复被拒。
+ * 无会话模式下每次调用自带 token、自证身份，内核重启对 Agent 完全透明。
+ *
+ * 代价是每次请求 new 一个 McpServer（注册四个工具），实测可忽略。
+ *
+ * ## 身份在路径上
+ *
+ * `POST /mcp/<token>`：token 一 Agent 一份，落在它自己的 `--mcp-config` 里。
+ * 认不出 token 一律 401 —— 不能默认成"某个 Agent"，那会让串台变成静默的。
+ */
+
+export interface McpRoutesOptions {
+  taskService: TaskService;
+  agentStore: AgentStore;
+  onError?: (error: unknown) => void;
+}
+
+/** 起一个只服务这一次调用的 MCP server。 */
+async function handleMcpRequest(
+  req: Request,
+  res: Response,
+  options: McpRoutesOptions,
+): Promise<void> {
+  const token = String(req.params.token ?? '');
+  const agent = await options.agentStore.findByMcpToken(token);
+  if (agent === null) {
+    res
+      .status(401)
+      .json(
+        toErrorPayload(
+          new CoagentError(
+            'precondition_failed',
+            '内核工具面拒绝了这次调用：凭据无法对应到任何 Agent。' +
+              '通常是该 Agent 已被删除，或用的是过期的 MCP 配置文件。',
+          ),
+        ),
+      );
+    return;
+  }
+
+  const server = new McpServer(
+    { name: MCP_SERVER_NAME, version: VERSION },
+    {
+      instructions:
+        '这是 CoAgenthub 内核的工具面，也是你改变平台状态的唯一通道。' +
+        '任务状态只能经这些工具迁移——你直接改文件不会改变任务状态。',
+    },
+  );
+  registerWorkerTools(server, { agent, taskService: options.taskService });
+
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  // 连接一旦断开就把这次的 server/transport 收掉，否则每个请求都会漏一份
+  res.on('close', () => {
+    void transport.close().catch(() => undefined);
+    void server.close().catch(() => undefined);
+  });
+
+  await server.connect(transport);
+  await transport.handleRequest(req, res, req.body);
+}
+
+/**
+ * 把 MCP 端点挂到内核的 express 应用上。
+ *
+ * 只接 POST：无会话模式下不需要服务端推流（GET/SSE）也不需要会话销毁（DELETE），
+ * 明确回 405 比留一个半开的端点好——客户端会立刻退回纯 POST 模式。
+ */
+export function registerMcpRoutes(app: Express, options: McpRoutesOptions): void {
+  const route = `${MCP_ROUTE_PREFIX}/:token`;
+
+  app.post(route, (req: Request, res: Response) => {
+    handleMcpRequest(req, res, options).catch((error) => {
+      options.onError?.(error);
+      if (res.headersSent) return;
+      const coagent = toCoagentError(error);
+      res.status(coagent.httpStatus).json(toErrorPayload(coagent));
+    });
+  });
+
+  for (const method of ['get', 'delete'] as const) {
+    app[method](route, (_req: Request, res: Response) => {
+      res
+        .status(405)
+        .json(
+          toErrorPayload(
+            new CoagentError(
+              'invalid_request',
+              '内核 MCP 端点是无会话的，只接受 POST（不提供服务端推流与会话销毁）。',
+            ),
+          ),
+        );
+    });
+  }
+}

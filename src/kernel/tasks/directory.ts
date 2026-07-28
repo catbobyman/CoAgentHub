@@ -1,0 +1,160 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { CoagentError } from '../../shared/errors.js';
+import { parseResultDocument, renderResultTemplate, type ParsedResultDocument } from './result-document.js';
+
+/**
+ * 任务目录协议（SPEC §8.2）。
+ *
+ * ```text
+ * <task-dir>/
+ * ├── spec.md          # 需求/约束/验收标准 —— 派单方所有
+ * ├── input/           # 可选基线输入   —— 派单方所有
+ * ├── plan.md          # 执行计划       —— Worker 所有（协议义务）
+ * ├── progress/        # 过程记录       —— Worker 所有（协议义务）
+ * ├── result.md        # 结构化结果     —— Worker 所有
+ * ├── deliverables/    # 报告类交付物
+ * └── workspace/       # 非编码任务的工作区
+ * ```
+ *
+ * 骨架**一次建全**，不搞"用到再建"：Worker 找不到 progress/ 时会自己挑个位置放，
+ * 每个 Worker 挑的还不一样，于是所有权执法（09 号票的观察者）与离线审读都失去落点。
+ *
+ * 所有权是**约定 + 观察者警告**，不是文件系统权限（SPEC §8.2）：规则写进平台协议层
+ * 提示词（见 kernel/prompts/protocol.ts），越权写只发警告事件、不阻止。
+ */
+
+/** 骨架条目全集。新增条目必须同时更新平台协议层提示词，否则 Worker 不知道它存在。 */
+export const TASK_DIR_ENTRIES = [
+  'spec.md',
+  'input',
+  'plan.md',
+  'progress',
+  'result.md',
+  'deliverables',
+  'workspace',
+] as const;
+
+export interface TaskDirLayout {
+  root: string;
+  spec: string;
+  input: string;
+  plan: string;
+  progress: string;
+  result: string;
+  deliverables: string;
+  workspace: string;
+}
+
+/** 任务目录内各条目的绝对路径。**别处不要再 path.join 拼这些名字。** */
+export function taskDirLayout(dir: string): TaskDirLayout {
+  return {
+    root: dir,
+    spec: path.join(dir, 'spec.md'),
+    input: path.join(dir, 'input'),
+    plan: path.join(dir, 'plan.md'),
+    progress: path.join(dir, 'progress'),
+    result: path.join(dir, 'result.md'),
+    deliverables: path.join(dir, 'deliverables'),
+    workspace: path.join(dir, 'workspace'),
+  };
+}
+
+export interface CreateTaskDirectoryInput {
+  title: string;
+  /** 派单方给的需求正文，原样落进 spec.md 的正文区 */
+  spec: string;
+  /** 谁派的单，写进 spec.md 抬头供离线审读 */
+  delegatedBy?: string;
+  taskId?: string;
+}
+
+function renderSpec(input: CreateTaskDirectoryInput): string {
+  return [
+    `# ${input.title}`,
+    '',
+    '<!-- 本文件由派单方所有（SPEC §8.2）。Worker 不要改它——',
+    '     有异议请用 send_message 说，改需求是派单方的事。 -->',
+    ...(input.taskId ? [`<!-- 任务 id：${input.taskId} -->`] : []),
+    ...(input.delegatedBy ? [`<!-- 派单方：${input.delegatedBy} -->`] : []),
+    '',
+    '## 需求',
+    '',
+    input.spec.trim(),
+    '',
+  ].join('\n');
+}
+
+function renderPlanTemplate(): string {
+  return [
+    '# 执行计划',
+    '',
+    '<!-- 本文件由 Worker 所有（SPEC §8.2），是协议义务：',
+    '     开工前先在这里写下你打算怎么做，过程中随时重写。',
+    '     它同时是崩溃恢复的依据——进程被重启时你要靠它接着干。 -->',
+    '',
+    '- [ ] 步骤一',
+    '',
+  ].join('\n');
+}
+
+/**
+ * 幂等性刻意不做在这里：目录已存在一律报 `conflict`。
+ *
+ * 理由是这个函数只被 delegate 调用，而 delegate 每次都新造一个 task id，
+ * 目录理应不存在。真撞上了说明 id 生成或回滚出了问题——那种时候"友好地复用"
+ * 等于把两个任务的产出混进同一个目录，比直接报错糟糕得多。
+ */
+export function createTaskDirectory(dir: string, input: CreateTaskDirectoryInput): TaskDirLayout {
+  const layout = taskDirLayout(dir);
+  if (fs.existsSync(dir)) {
+    throw new CoagentError('conflict', `任务目录已存在：${dir}`, { details: { dir } });
+  }
+
+  fs.mkdirSync(dir, { recursive: true });
+  for (const sub of [layout.input, layout.progress, layout.deliverables, layout.workspace]) {
+    fs.mkdirSync(sub, { recursive: true });
+  }
+  fs.writeFileSync(layout.spec, renderSpec(input), 'utf8');
+  fs.writeFileSync(layout.plan, renderPlanTemplate(), 'utf8');
+  fs.writeFileSync(layout.result, renderResultTemplate(), 'utf8');
+  return layout;
+}
+
+export function readSpec(dir: string): string {
+  const layout = taskDirLayout(dir);
+  try {
+    return fs.readFileSync(layout.spec, 'utf8');
+  } catch (error) {
+    throw new CoagentError('not_found', `读不到任务需求文件 ${layout.spec}`, {
+      details: { path: layout.spec },
+      cause: error,
+    });
+  }
+}
+
+/**
+ * 读并校验 result.md（SPEC §8.3：内核在 submit_task 时校验结构化状态）。
+ *
+ * 文件不存在与格式不对是两种错，报法也不同——Worker 该收到的是
+ * "去写这个文件"还是"把状态行改对"，这两句话不能混。
+ */
+export function readResultDocument(dir: string): ParsedResultDocument {
+  const layout = taskDirLayout(dir);
+  let text: string;
+  try {
+    text = fs.readFileSync(layout.result, 'utf8');
+  } catch (error) {
+    throw new CoagentError(
+      'not_found',
+      `任务结果文件不存在：${layout.result}。提交前必须先把结果写进 result.md。`,
+      { details: { path: layout.result }, cause: error },
+    );
+  }
+  return parseResultDocument(text);
+}
+
+/** 删除任务目录（delegate 失败回滚用）。不存在视为已删除。 */
+export function removeTaskDirectory(dir: string): void {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
