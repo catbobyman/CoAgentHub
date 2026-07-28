@@ -40,6 +40,9 @@ CREATE TABLE events (
   --   会话     = conversation_id 投影
   --   Agent 流 = agent_id 投影（coagent watch agent:<id>）
   -- 全部可空：内核自身事件（如守护启动）不属于任何团队。
+  --
+  -- 注意：列名用下划线是 Postgres 惯例，仅限这一层；JSON/TS 侧一律小驼峰
+  -- （teamId / projectId / …）。转换只在 event-log.ts 做一次，详见 events/types.ts。
   team_id         TEXT,
   project_id      TEXT,
   task_id         TEXT,

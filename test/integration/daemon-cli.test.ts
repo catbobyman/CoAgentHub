@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startFakePgServer, type FakePgServer } from '../helpers/pg-server.js';
+import { cliEnv } from '../helpers/cli-env.js';
 
 const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 const CLI = path.join(ROOT, 'src', 'cli', 'index.ts');
@@ -30,13 +31,7 @@ function runCli(args: string[], extraEnv: Record<string, string> = {}): Promise<
         cwd: ROOT,
         timeout: 90_000,
         windowsHide: true,
-        env: {
-          ...process.env,
-          COAGENTHUB_HOME: dataRoot,
-          COAGENTHUB_PG_URL: pgServer.url,
-          COAGENTHUB_PORT: '0',
-          NO_COLOR: '1',
-        },
+        env: cliEnv({ dataRoot, pgUrl: pgServer.url, extraEnv: extraEnv }),
         ...{ encoding: 'utf8' as const },
       },
       (error, stdout, stderr) => {

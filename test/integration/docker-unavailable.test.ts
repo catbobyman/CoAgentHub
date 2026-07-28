@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cliEnv } from '../helpers/cli-env.js';
 
 /**
  * 01 票验收项：「Docker 未运行时报清晰的前置依赖错误，而非堆栈」的端到端验证。
@@ -43,15 +44,13 @@ function runCli(args: string[], extraEnv: Record<string, string> = {}): Promise<
         timeout: 120_000,
         windowsHide: true,
         encoding: 'utf8',
-        env: {
-          ...process.env,
-          COAGENTHUB_HOME: dataRoot,
-          COAGENTHUB_PORT: '0',
-          NO_COLOR: '1',
-          // 刻意不设 COAGENTHUB_PG_URL：必须让内核走 Docker 托管路径才测得到前置检查
-          COAGENTHUB_PG_URL: '',
-          ...extraEnv,
-        },
+        // 刻意不给 pgUrl：必须让内核走 Docker 托管路径才测得到前置检查。
+        // 容器名带 coagenthub-test- 前缀，cli-env 的守卫会强制这一点。
+        env: cliEnv({
+          dataRoot,
+          containerName: 'coagenthub-test-nodocker',
+          extraEnv,
+        }),
       },
       (error, stdout, stderr) => {
         const code =
@@ -129,8 +128,6 @@ describe('PostgreSQL 镜像拉取失败时的可操作报错', () => {
     const res = await runCli(['daemon', 'start'], {
       // 127.0.0.1:1 上没有 registry，拉取会立刻以 connection refused 失败
       COAGENTHUB_PG_IMAGE: '127.0.0.1:1/coagenthub-nonexistent:0.0.0',
-      // 用独立容器名，避免与用户/其他测试的容器同名
-      COAGENTHUB_PG_CONTAINER: 'coagenthub-test-pullfail',
     });
 
     if (res.code === 7 && /Docker Desktop 似乎没有运行|未检测到 docker/.test(res.stderr)) {

@@ -114,19 +114,61 @@ function registerDaemonCommands(program: Command): void {
 
   addScriptOptions(daemon.command('stop'))
     .description('停止守护进程（未运行时为无操作）')
+    .option('--stop-db', '同时停止 PostgreSQL 容器（默认保留，下次启动更快）')
     .action(async (_options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const config = loadConfig();
-        const result = await stopDaemon(config);
+        const result = await stopDaemon(config, {
+          stopDatabase: Boolean(command.opts().stopDb),
+        });
+
+        /**
+         * 数据库的去向必须每次都说清楚。
+         *
+         * 默认不停容器是有意的（见 daemon-control.ts 的 stopDatabase 注释），
+         * 但"有意"不等于"可以不告诉用户"——否则 `daemon stop` 之后还有一个
+         * 容器在后台占着内存，用户却以为全停了。
+         */
+        const databaseNote = (): string => {
+          if (result.databaseStopped) return `PostgreSQL 容器 ${result.pgContainer} 已停止。`;
+          if (result.pgContainer) {
+            return (
+              `PostgreSQL 容器 ${result.pgContainer} 仍在运行（保留它是为了下次启动更快，数据也随时可访问）。\n` +
+              `要一并停掉：coagent daemon stop --stop-db`
+            );
+          }
+          return '';
+        };
+
+        const withNote = (head: string): string => {
+          const note = databaseNote();
+          return note ? `${head}\n${note}` : head;
+        };
+
         if (!result.wasRunning) {
           // 幂等：停一个本来就没跑的东西不是错误，给清晰提示即可
-          printResult({ stopped: false, reason: 'not_running' }, () => '守护进程未运行，无需停止。', out);
+          printResult(
+            {
+              stopped: false,
+              reason: 'not_running',
+              pgContainer: result.pgContainer,
+              databaseStopped: result.databaseStopped,
+            },
+            () => withNote('守护进程未运行，无需停止。'),
+            out,
+          );
           return EXIT_OK;
         }
+
         printResult(
-          { stopped: true, pid: result.pid },
-          () => `守护进程已停止（pid ${result.pid}）。`,
+          {
+            stopped: true,
+            pid: result.pid,
+            pgContainer: result.pgContainer,
+            databaseStopped: result.databaseStopped,
+          },
+          () => withNote(`守护进程已停止（pid ${result.pid}）。`),
           out,
         );
         return EXIT_OK;

@@ -4,6 +4,18 @@
  * 这是整个平台的中枢数据结构：所有消息、状态变更、内核观测都是一条 KernelEvent，
  * 只存一份，各视图按关联字段过滤投影。后续票新增语义时应当**加事件类型**，
  * 而不是加表——除非确实需要可查询的当前态（如任务状态机）。
+ *
+ * ## 命名约定（全项目统一，别再纠结）
+ *
+ * - **数据库列名用下划线**：`team_id` / `project_id` / `task_id` / `conversation_id`
+ *   （Postgres 惯例，events 表就是这么建的）。SPEC §7 正文写的正是这一层。
+ * - **JSON / TS 侧一律小驼峰**：`teamId` / `projectId` / …，REST 请求与响应、
+ *   WS 推送载荷、GUI 与 CLI 消费的类型全都是它。
+ * - 两者的转换只发生在 event-log.ts 的 INSERT 与 toEvent() 各一次，别处不要再转。
+ *
+ * API 层对未知字段一律报错而非忽略（见 api/schemas.ts 顶部注释），
+ * 所以把 SPEC 里的下划线写法照搬进 JSON 会立刻收到一条指明正确写法的 400，
+ * 不会静默丢字段。
  */
 export interface KernelEvent {
   /** 单调递增游标，用于订阅补收与 per-Agent 消费游标 */

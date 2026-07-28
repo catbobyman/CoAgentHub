@@ -8,6 +8,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDockerAvailable, runDocker } from '../../src/kernel/docker/docker-cli.js';
+import { cliEnv } from '../helpers/cli-env.js';
 
 /**
  * 01 票的完整端到端验收：真 Docker 上跑一遍用户的首次使用路径。
@@ -58,17 +59,14 @@ function runCli(args: string[]): Promise<CliResult> {
         timeout: 300_000,
         windowsHide: true,
         encoding: 'utf8',
-        env: {
-          ...process.env,
-          COAGENTHUB_HOME: dataRoot,
-          COAGENTHUB_PORT: '0',
-          COAGENTHUB_PG_CONTAINER: CONTAINER,
-          COAGENTHUB_PG_VOLUME: VOLUME,
-          COAGENTHUB_PG_PORT: String(pgPort),
-          NO_COLOR: '1',
-          // 关键：不设 COAGENTHUB_PG_URL，强制走内核托管 Docker 容器的真实路径
-          COAGENTHUB_PG_URL: '',
-        },
+        // 关键：不给 pgUrl，强制走内核托管 Docker 容器的真实路径。
+        // 容器名/卷名的 coagenthub-test- 前缀由 cli-env 的守卫强制。
+        env: cliEnv({
+          dataRoot,
+          containerName: CONTAINER,
+          volumeName: VOLUME,
+          extraEnv: { COAGENTHUB_PG_PORT: String(pgPort) },
+        }),
       },
       (error, stdout, stderr) => {
         const code =
@@ -187,5 +185,54 @@ describe('端到端：真 Docker 上的首次启动与重启 (01 票)', () => {
     assert.equal(status.daemon.status, 'running');
     assert.equal(status.postgres.container, CONTAINER);
     assert.equal(status.postgres.state, 'running');
+  });
+
+  /**
+   * `daemon stop` 默认不停 PostgreSQL 容器（见 daemon-control.ts 的说明：
+   * 保持运行让 restart 免掉一次数据库冷启动）。但**必须说出来**——
+   * 否则用户以为全停了，实际还有一个容器在占内存。
+   */
+  it('daemon stop 默认保留 PG 容器，并明确告知用户它还在跑', async (t) => {
+    if (!dockerReady) return t.skip('Docker 不可用，跳过真容器端到端验证');
+
+    const stopped = await runCli(['daemon', 'stop']);
+    assert.equal(stopped.code, 0);
+
+    const output = stopped.stdout + stopped.stderr;
+    assert.match(output, new RegExp(CONTAINER), '要说出是哪个容器还在跑');
+    assert.match(output, /仍在运行|仍在后台/, '不能让用户以为全停了');
+    assert.match(output, /--stop-db/, '要给出停掉它的办法');
+
+    const state = await runDocker(['inspect', '-f', '{{.State.Running}}', CONTAINER], {
+      allowFailure: true,
+    });
+    assert.equal(state.stdout.trim(), 'true', '默认不该停掉容器');
+  });
+
+  it('daemon stop --stop-db 会真的把 PG 容器也停掉', async (t) => {
+    if (!dockerReady) return t.skip('Docker 不可用，跳过真容器端到端验证');
+
+    await runCli(['daemon', 'start']);
+    const stopped = await runCli(['daemon', 'stop', '--stop-db']);
+    assert.equal(stopped.code, 0);
+    assert.match(stopped.stdout + stopped.stderr, /PostgreSQL 容器.*已停止|已停止.*容器/);
+
+    const state = await runDocker(['inspect', '-f', '{{.State.Running}}', CONTAINER], {
+      allowFailure: true,
+    });
+    assert.equal(state.stdout.trim(), 'false', '--stop-db 应真的停掉容器');
+  });
+
+  it('容器被停掉后仍能重新启动，数据还在', async (t) => {
+    if (!dockerReady) return t.skip('Docker 不可用，跳过真容器端到端验证');
+
+    const restarted = await runCli(['daemon', 'start']);
+    assert.equal(restarted.code, 0, `停掉容器后应还能拉起来：\n${restarted.stderr}`);
+
+    const state = readState();
+    const body: any = await (
+      await fetch(`http://127.0.0.1:${state.port}/api/events?taskId=tsk_e2e`)
+    ).json();
+    assert.equal(body.events.length, 1, '停容器不该丢数据');
   });
 });

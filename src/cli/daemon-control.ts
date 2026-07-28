@@ -10,6 +10,7 @@ import {
   readDaemonState,
   type DaemonState,
 } from '../kernel/daemon-state.js';
+import { stopPostgres } from '../kernel/docker/postgres.js';
 
 export interface DaemonProbe {
   running: boolean;
@@ -314,6 +315,24 @@ export function readLogTail(logFile: string, lines: number): string[] {
 export interface StopDaemonResult {
   wasRunning: boolean;
   pid?: number;
+  /** 内核托管的 PG 容器名；直连外部 PG 或从未启动过时为 null */
+  pgContainer: string | null;
+  /** 本次是否把 PG 容器也停了 */
+  databaseStopped: boolean;
+}
+
+export interface StopDaemonOptions {
+  timeoutMs?: number;
+  /**
+   * 是否连 PostgreSQL 容器一起停。
+   *
+   * 默认 false —— 停守护进程不停数据库，理由有三：
+   *   1. `daemon restart` 是高频操作，每次都停/起数据库要多付一次冷启动；
+   *   2. 容器建时就带 `--restart unless-stopped`，本来就是设计成常驻的；
+   *   3. 数据库还在，用户可以继续用 psql / 备份工具访问自己的数据。
+   * 但这不能是个隐形决定：stop 的输出必须说明容器仍在运行，并给出停它的办法。
+   */
+  stopDatabase?: boolean;
 }
 
 /**
@@ -325,13 +344,25 @@ export interface StopDaemonResult {
  */
 export async function stopDaemon(
   config: KernelConfig,
-  timeoutMs = 15_000,
+  options: StopDaemonOptions = {},
 ): Promise<StopDaemonResult> {
+  const timeoutMs = options.timeoutMs ?? 15_000;
   const probe = await probeDaemon(config);
+  // 容器名从状态文件取：守护进程已经不在时状态文件里仍留着它，
+  // 这样"守护没跑但容器还在"也能被如实汇报
+  const pgContainer = probe.state?.pgContainer ?? null;
+
+  const finish = async (result: Omit<StopDaemonResult, 'databaseStopped'>): Promise<StopDaemonResult> => {
+    if (options.stopDatabase && result.pgContainer) {
+      await stopPostgres(result.pgContainer);
+      return { ...result, databaseStopped: true };
+    }
+    return { ...result, databaseStopped: false };
+  };
 
   if (!probe.running) {
     if (probe.state) clearDaemonState(config.paths);
-    return { wasRunning: false };
+    return finish({ wasRunning: false, pgContainer });
   }
 
   const state = probe.state!;
@@ -345,7 +376,7 @@ export async function stopDaemon(
   while (Date.now() < deadline) {
     if (!isProcessAlive(state.pid)) {
       clearDaemonState(config.paths);
-      return { wasRunning: true, pid: state.pid };
+      return finish({ wasRunning: true, pid: state.pid, pgContainer });
     }
     await new Promise((r) => setTimeout(r, 200));
   }
@@ -357,7 +388,7 @@ export async function stopDaemon(
     /* 可能刚好自己退了 */
   }
   clearDaemonState(config.paths);
-  return { wasRunning: true, pid: state.pid };
+  return finish({ wasRunning: true, pid: state.pid, pgContainer });
 }
 
 /** 确保守护进程在运行；未运行时按需自动拉起（SPEC §13：守护未运行自动拉起）。 */
