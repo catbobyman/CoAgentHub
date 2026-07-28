@@ -1,5 +1,6 @@
 import type { Queryable } from '../db/queryable.js';
 import { newId } from '../../shared/ids.js';
+import { CoagentError } from '../../shared/errors.js';
 import {
   EVENT_QUERY_DEFAULT_LIMIT,
   EVENT_QUERY_MAX_LIMIT,
@@ -66,6 +67,16 @@ export class EventLog {
    * 追加事件。带 idempotencyKey 时同键重复调用返回原事件且不重复广播。
    */
   async append(input: AppendEventInput): Promise<KernelEvent> {
+    return (await this.appendDetailed(input)).event;
+  }
+
+  /**
+   * 同 append，但额外告知本次是新建还是幂等命中。
+   *
+   * REST 层据此区分 201 / 200；MCP 工具层（03 票起）据此决定要不要重复触发副作用
+   * （建目录、唤醒 Agent）——幂等命中时这些副作用必须跳过。
+   */
+  async appendDetailed(input: AppendEventInput): Promise<{ event: KernelEvent; created: boolean }> {
     const id = input.id ?? newId('event');
     const params = [
       id,
@@ -94,13 +105,13 @@ export class EventLog {
     if (rows.length === 0) {
       // 幂等命中：取回既有事件，不广播（否则订阅者会看到重复消息）
       const existing = await this.findByIdempotencyKey(input.idempotencyKey!);
-      if (existing) return existing;
-      throw new Error(`幂等冲突但找不到既有事件：${input.idempotencyKey}`);
+      if (existing) return { event: existing, created: false };
+      throw new CoagentError('internal', `幂等冲突但找不到既有事件：${input.idempotencyKey}`);
     }
 
     const event = toEvent(rows[0]!);
     this.emit(event);
-    return event;
+    return { event, created: true };
   }
 
   /** 按投影条件查询事件。这是所有视图（团队频道、项目活动、任务线程）的唯一读取入口。 */
