@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { CoagentError } from '../../shared/errors.js';
-import { newId } from '../../shared/ids.js';
+import { ID_PREFIX, newId } from '../../shared/ids.js';
 import type { Queryable } from '../db/queryable.js';
 import type { EventLog } from '../events/event-log.js';
 import type { KernelEvent } from '../events/types.js';
@@ -11,7 +11,11 @@ import {
   type ConversationRecord,
 } from '../conversations/store.js';
 import { InboxProjection, type InboxItem } from '../inbox/projection.js';
-import { renderDispatchMessage, renderRevisionMessage } from '../prompts/dispatch.js';
+import {
+  renderDispatchMessage,
+  renderRevisionMessage,
+  renderUnblockMessage,
+} from '../prompts/dispatch.js';
 import {
   createTaskDirectory,
   readResultDocument,
@@ -148,12 +152,17 @@ export class TaskService {
    */
   private async idempotent<T>(
     scope: string,
-    key: string | null | undefined,
-    taskId: string | null,
+    request: TransitionRequest,
     run: () => Promise<T>,
   ): Promise<T> {
+    const key = request.idempotencyKey;
+    const context = { taskId: request.taskId, callerId: request.agentId ?? request.actor };
     if (!key) return run();
-    const fullKey = `${scope}:${key}`;
+    // 键必须带上**调用方与任务**两个维度。只用 `工具名:客户端键` 的话，
+    // 一个 Worker 在下一个任务里复用同一个键（模型极爱用 "1" / "retry"）就会
+    // 拿回上一个任务的结果，而新任务静默停在原状态——这是最难查的一类失败：
+    // 工具报成功、日志里没有错误、只有状态没动。
+    const fullKey = `${scope}:${context.callerId}:${context.taskId ?? '-'}:${key}`;
     const prior = await this.options.eventLog.findByIdempotencyKey(fullKey);
     if (prior !== null) return prior.payload.result as T;
 
@@ -162,7 +171,7 @@ export class TaskService {
       type: IDEMPOTENCY_EVENT_TYPE,
       actor: ACTOR_KERNEL,
       idempotencyKey: fullKey,
-      payload: { scope, taskId, result: result as unknown },
+      payload: { scope, taskId: context.taskId, callerId: context.callerId, result: result as unknown },
     });
     // 竞态：另一个并发调用抢先记下了结果，以它为准，保证两边返回同一份
     return created ? result : (event.payload.result as T);
@@ -178,15 +187,6 @@ export class TaskService {
 
   list(filter: ListTasksFilter = {}): Promise<TaskRecord[]> {
     return this.tasks.list(filter);
-  }
-
-  /** 任务线程：事件按 task_id 的投影（SPEC §7）。 */
-  thread(taskId: string, options: { since?: number; limit?: number } = {}): Promise<KernelEvent[]> {
-    return this.options.eventLog.query({
-      taskId,
-      ...(options.since !== undefined ? { since: options.since } : {}),
-      limit: options.limit ?? 200,
-    });
   }
 
   readSpec(task: TaskRecord): string {
@@ -231,8 +231,13 @@ export class TaskService {
     return conversation;
   }
 
-  /** 往会话线程发一条消息（`coagent do` 的原始诉求就走这里落库）。 */
-  async postConversationMessage(input: {
+  /**
+   * 往会话线程发一条消息（`coagent do` 的原始诉求就走这里落库）。
+   *
+   * 目前只有 {@link TaskService.startWork} 调它，所以保持私有——04 号票接
+   * Manager 澄清（人与 Manager 来回说话）时再放开，那时才有真实的第二个调用方。
+   */
+  private async postConversationMessage(input: {
     conversationId: string;
     text: string;
     actor?: string;
@@ -568,7 +573,7 @@ export class TaskService {
   /** Worker 接单（SPEC §8.3：assigned → in_progress）。 */
   ack(request: TransitionRequest): Promise<TaskRecord> {
     return this.withTaskLock(request.taskId, () =>
-      this.idempotent('ack_task', request.idempotencyKey, request.taskId, async () => {
+      this.idempotent('ack_task', request, async () => {
         const task = await this.tasks.require(request.taskId);
         this.assertAssignee(task, request.agentId, '接单');
         return this.applyTransition(task, 'ack_task', {
@@ -589,7 +594,7 @@ export class TaskService {
    */
   submit(request: TransitionRequest): Promise<SubmitTaskResult> {
     return this.withTaskLock(request.taskId, () =>
-      this.idempotent('submit_task', request.idempotencyKey, request.taskId, async () => {
+      this.idempotent('submit_task', request, async () => {
         const task = await this.tasks.require(request.taskId);
         this.assertAssignee(task, request.agentId, '提交结果');
         assertTransition(task.status, 'submit_task');
@@ -631,7 +636,9 @@ export class TaskService {
             severity: 'warn',
             title: `任务被阻塞：${updated.title}`,
             detail: parsed.summary,
-            hint: `解除阻塞后重新派单：coagent inbox show ${updated.id}`,
+            hint:
+              `看清楚缺什么：coagent inbox show task:${updated.id}；` +
+              `补齐后解除阻塞并重派：coagent inbox reject task:${updated.id} --reason "…"`,
           });
           return {
             task: updated,
@@ -671,7 +678,7 @@ export class TaskService {
    */
   accept(request: TransitionRequest & { force?: boolean }): Promise<TaskRecord> {
     return this.withTaskLock(request.taskId, () =>
-      this.idempotent('accept_result', request.idempotencyKey, request.taskId, async () => {
+      this.idempotent('accept_result', request, async () => {
         const task = await this.tasks.require(request.taskId);
         assertTransition(task.status, 'accept_result');
 
@@ -708,7 +715,7 @@ export class TaskService {
     request: TransitionRequest & { reason: string },
   ): Promise<TaskRecord> {
     return this.withTaskLock(request.taskId, () =>
-      this.idempotent('request_revision', request.idempotencyKey, request.taskId, async () => {
+      this.idempotent('request_revision', request, async () => {
         const task = await this.tasks.require(request.taskId);
         const marked = await this.applyTransition(task, 'request_revision', {
           actor: request.actor,
@@ -720,6 +727,34 @@ export class TaskService {
           actor: request.actor,
           text: renderRevisionMessage(marked, request.reason),
           note: request.reason,
+        });
+      }),
+    );
+  }
+
+  /**
+   * 解除阻塞并重新派单（SPEC §8.3：`blocked --> assigned` 解除后重派）。
+   *
+   * 没有这条路径的话 blocked 就是个死路：任务迁不出去、它挂着的收件箱条目
+   * 永远 resolve 不掉（违 SPEC §4「处理后条目 resolved」），而通知里那句
+   * "解除阻塞后重新派单"会指向一个不存在的操作。
+   */
+  unblock(request: TransitionRequest & { note: string }): Promise<TaskRecord> {
+    return this.withTaskLock(request.taskId, () =>
+      this.idempotent('unblock', request, async () => {
+        const task = await this.tasks.require(request.taskId);
+        if (task.status !== 'blocked') {
+          throw new CoagentError(
+            'invalid_transition',
+            `任务 ${task.id} 当前状态是 ${task.status}，不是阻塞态，无需解除。`,
+            { details: { taskId: task.id, from: task.status, trigger: 'redispatch' } },
+          );
+        }
+        await this.resolveTaskNotifications(task, 'unblocked', request.actor, request.note);
+        return this.redispatch(task, {
+          actor: request.actor,
+          text: renderUnblockMessage(task, request.note),
+          note: request.note,
         });
       }),
     );
@@ -799,14 +834,49 @@ export class TaskService {
     }
   }
 
+  /**
+   * 解析收件箱目标。
+   *
+   * 既收条目 id（evt_…），也收 `task:<任务 id>` / 裸任务 id。
+   *
+   * **这段解析必须在内核，不能放 CLI**：用户手上最可能有的是刚 `coagent do`
+   * 打出来的那个任务 id，而 GUI 的收件箱同样要支持"对这个任务放行"。
+   * 放在 CLI 就意味着 GUI 得把同一段逻辑重写一遍（SPEC §13：CLI 与 GUI
+   * 共享同一套 Kernel API）。
+   */
+  private async resolveInboxItem(ref: string): Promise<InboxItem> {
+    const trimmed = ref.trim();
+    const taskPrefix = `${ID_PREFIX.task}_`;
+    const taskId = trimmed.startsWith('task:')
+      ? trimmed.slice('task:'.length)
+      : trimmed.startsWith(taskPrefix)
+        ? trimmed
+        : null;
+    if (taskId === null) return this.inbox.get(trimmed);
+
+    const pending = await this.inbox.pendingForTask(taskId);
+    if (pending.length === 0) {
+      // 先确认任务本身在不在：找不到任务与"任务在但没有待办"是两回事，
+      // 混成一句话会让人以为自己把任务 id 抄错了。
+      const task = await this.tasks.require(taskId);
+      throw new CoagentError(
+        'not_found',
+        `任务 ${task.id} 当前没有待处理的收件箱条目（它现在是 ${task.status}）。` +
+          '用 `coagent inbox list` 看看现在有什么。',
+        { details: { taskId: task.id, status: task.status } },
+      );
+    }
+    return pending[0]!;
+  }
+
   /** 收件箱放行：submitted → completed。 */
   async approveInboxItem(input: {
-    itemId: string;
+    itemRef: string;
     actor?: string;
     note?: string | null;
     force?: boolean;
   }): Promise<{ item: InboxItem; task: TaskRecord }> {
-    const item = await this.inbox.get(input.itemId);
+    const item = await this.resolveInboxItem(input.itemRef);
     if (item.taskId === null) {
       throw new CoagentError('invalid_request', `收件箱条目 ${item.id} 不是任务验收条目，无法放行`, {
         details: { itemId: item.id, type: item.type },
@@ -821,24 +891,49 @@ export class TaskService {
     return { item, task };
   }
 
-  /** 收件箱打回：submitted → revision → assigned，并把意见投给 Worker。 */
+  /**
+   * 收件箱打回。
+   *
+   * 两种形态：待验收的任务打回是"回炉重做"（submitted → revision → assigned），
+   * 阻塞的任务打回是"解除阻塞重派"（blocked → assigned）。
+   * 对人来说都是"带一句话把它推回去"，所以共用一个入口而不是逼人先分辨状态。
+   */
   async rejectInboxItem(input: {
-    itemId: string;
+    itemRef: string;
     reason: string;
     actor?: string;
   }): Promise<{ item: InboxItem; task: TaskRecord }> {
-    const item = await this.inbox.get(input.itemId);
+    const item = await this.resolveInboxItem(input.itemRef);
     if (item.taskId === null) {
-      throw new CoagentError('invalid_request', `收件箱条目 ${item.id} 不是任务验收条目，无法打回`, {
+      throw new CoagentError('invalid_request', `收件箱条目 ${item.id} 不是任务条目，无法打回`, {
         details: { itemId: item.id, type: item.type },
       });
     }
-    const task = await this.requestRevision({
-      taskId: item.taskId,
-      actor: input.actor ?? ACTOR_HUMAN,
-      reason: input.reason,
-    });
+    const actor = input.actor ?? ACTOR_HUMAN;
+    const current = await this.tasks.require(item.taskId);
+    const task =
+      current.status === 'blocked'
+        ? await this.unblock({ taskId: item.taskId, actor, note: input.reason })
+        : await this.requestRevision({ taskId: item.taskId, actor, reason: input.reason });
     return { item, task };
+  }
+
+  /** 查看单个收件箱条目（同样接受 `task:<id>` 形态）。 */
+  getInboxItem(ref: string): Promise<InboxItem> {
+    return this.resolveInboxItem(ref);
+  }
+
+  /**
+   * 任务与收件箱摘要，供 `coagent status` 的工作台视图。
+   *
+   * 用 SQL 聚合而不是把全部任务拉回来再数：拉回来必然要带 limit，
+   * 于是"任务总数"在超过 limit 之后就会静静地停止增长。
+   */
+  async summary(): Promise<{ total: number; byStatus: Record<string, number>; inbox: number }> {
+    const byStatus = await this.tasks.countByStatus();
+    const total = Object.values(byStatus).reduce((sum, count) => sum + count, 0);
+    const inbox = (await this.inbox.list({ limit: 1000 })).length;
+    return { total, byStatus, inbox };
   }
 }
 

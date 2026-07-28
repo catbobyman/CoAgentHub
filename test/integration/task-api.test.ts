@@ -186,6 +186,63 @@ describe('收件箱是投影 (SPEC §4)', () => {
     assert.ok((await env.eventLog.getById(itemId)) !== null);
   });
 
+  it('收件箱端点接受 task:<id> 形态——解析在内核，CLI 与 GUI 都不必自己找条目', async () => {
+    const created = await call('POST', '/api/work', { request: '写一份 X 调研报告' });
+    const task = created.body.task;
+    await env.taskService.ack({ taskId: task.id, agentId: worker.id, actor: `agent:${worker.id}` });
+    fs.writeFileSync(taskDirLayout(task.dir).result, '状态：SUCCESS\n\n干完了。', 'utf8');
+    await env.taskService.submit({
+      taskId: task.id,
+      agentId: worker.id,
+      actor: `agent:${worker.id}`,
+    });
+
+    const shown = await call('GET', `/api/inbox/${encodeURIComponent(`task:${task.id}`)}`);
+    assert.equal(shown.status, 200);
+    assert.equal(shown.body.taskId, task.id);
+
+    const approved = await call(
+      'POST',
+      `/api/inbox/${encodeURIComponent(`task:${task.id}`)}/approve`,
+      {},
+    );
+    assert.equal(approved.status, 200);
+    assert.equal(approved.body.task.status, 'completed');
+  });
+
+  it('任务没有待办条目时报 not_found，并说清它现在是什么状态', async () => {
+    const created = await call('POST', '/api/work', { request: '写一份 X 调研报告' });
+    const attempt = await call(
+      'POST',
+      `/api/inbox/${encodeURIComponent(`task:${created.body.task.id}`)}/approve`,
+      {},
+    );
+    assert.equal(attempt.status, 404);
+    assert.match(attempt.body.error.message, /assigned/);
+  });
+
+  it('阻塞的任务用 reject 解除阻塞重派，条目随之处理掉', async () => {
+    const created = await call('POST', '/api/work', { request: '给订单服务加限流' });
+    const task = created.body.task;
+    await env.taskService.ack({ taskId: task.id, agentId: worker.id, actor: `agent:${worker.id}` });
+    fs.writeFileSync(taskDirLayout(task.dir).result, '状态：BLOCKED\n\n缺上游文档。', 'utf8');
+    await env.taskService.submit({
+      taskId: task.id,
+      agentId: worker.id,
+      actor: `agent:${worker.id}`,
+    });
+    assert.equal((await call('GET', '/api/inbox')).body.count, 1);
+
+    const reopened = await call(
+      'POST',
+      `/api/inbox/${encodeURIComponent(`task:${task.id}`)}/reject`,
+      { reason: '文档已放进 input/。' },
+    );
+    assert.equal(reopened.status, 200, JSON.stringify(reopened.body));
+    assert.equal(reopened.body.task.status, 'assigned');
+    assert.equal((await call('GET', '/api/inbox')).body.count, 0);
+  });
+
   it('结果不算成功时不给直接放行，加 force 才放行（人是最高协调者）', async () => {
     const created = await call('POST', '/api/work', { request: '写一份 X 调研报告' });
     const task = created.body.task;

@@ -205,16 +205,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     });
 
     const statusProviders: Record<string, () => unknown | Promise<unknown>> = {
-      tasks: async () => {
-        const all = await taskService.list({ limit: 1000 });
-        const byStatus: Record<string, number> = {};
-        for (const task of all) byStatus[task.status] = (byStatus[task.status] ?? 0) + 1;
-        return {
-          total: all.length,
-          byStatus,
-          inbox: (await taskService.inboxProjection().list({ limit: 1000 })).length,
-        };
-      },
+      tasks: () => taskService.summary(),
       agents: async () => ({
         ...supervisor.status(),
         vendors: registry.vendors(),

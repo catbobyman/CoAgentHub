@@ -4,6 +4,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CoagentError, toCoagentError } from '../../shared/errors.js';
 import { actorForAgent } from '../events/types.js';
 import { taskDirLayout } from '../tasks/directory.js';
+import { renderTaskBriefing } from '../prompts/dispatch.js';
 import { RESULT_STATUSES } from '../tasks/result-document.js';
 import type { TaskService } from '../tasks/service.js';
 import type { TaskRecord } from '../tasks/types.js';
@@ -105,23 +106,18 @@ async function resolveTask(ctx: WorkerToolContext, taskId?: string): Promise<Tas
   );
 }
 
+/**
+ * 任务详情。现场描述复用派单消息那一份（{@link renderTaskBriefing}）——
+ * 任务目录协议改动时只有一处要跟着改，Worker 从哪条路径拿到的都是同一份。
+ */
 function describeTask(task: TaskRecord, spec: string | null): string {
-  const layout = taskDirLayout(task.dir);
   return [
-    `任务 id：${task.id}`,
-    `标题：${task.title}`,
     `状态：${task.status}`,
     `验收方式：${task.requiresHumanAcceptance ? '需人工验收' : '自动验收'}`,
     task.revisionCount > 0 ? `已返工次数：${task.revisionCount}` : null,
     task.lastNote ? `最近附注：${task.lastNote}` : null,
     '',
-    `任务目录：${task.dir}`,
-    `  需求（只读）：${layout.spec}`,
-    `  你的计划：${layout.plan}`,
-    `  你的过程记录：${layout.progress}`,
-    `  你的结果：${layout.result}`,
-    `  交付物：${layout.deliverables}`,
-    `  工作区：${layout.workspace}`,
+    renderTaskBriefing(task),
     ...(spec === null ? [] : ['', '--- spec.md ---', spec]),
   ]
     .filter((line): line is string => line !== null)

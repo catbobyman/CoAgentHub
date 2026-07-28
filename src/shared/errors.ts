@@ -18,10 +18,14 @@ export const ERROR_HTTP_STATUS = {
   agent_not_found: 404,
   /** 任务不存在 */
   task_not_found: 404,
+  /** 调用方身份无法确认（内核 MCP 工具面的凭据认不出来） */
+  unauthorized: 401,
   /** 与当前状态冲突（重复创建、并发修改等） */
   conflict: 409,
   /** 状态机非法迁移（§8.3） */
   invalid_transition: 409,
+  /** 端点存在但不接这个 HTTP 方法（如无会话 MCP 端点不接 GET/DELETE） */
+  method_not_allowed: 405,
   /** 前置依赖未满足：Docker 未运行、守护未启动等 */
   precondition_failed: 412,
   /** 厂商额度池冻结，派单类操作被拒（§6） */
@@ -42,6 +46,8 @@ export type ErrorCode = keyof typeof ERROR_HTTP_STATUS;
  */
 export const ERROR_EXIT_CODE: Record<ErrorCode, number> = {
   invalid_request: 2,
+  unauthorized: 2,
+  method_not_allowed: 2,
   not_found: 3,
   agent_not_found: 3,
   task_not_found: 3,

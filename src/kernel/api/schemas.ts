@@ -2,6 +2,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { CoagentError } from '../../shared/errors.js';
 import { EVENT_QUERY_MAX_LIMIT } from '../events/types.js';
+import { TASK_STATUSES } from '../tasks/state-machine.js';
 
 /**
  * ## API 字段命名契约：线上一律 **小驼峰**（teamId / projectId / taskId / conversationId）
@@ -273,15 +274,15 @@ export const startWorkSchema = z.strictObject({
   agent: z.string().min(1).max(200).nullish(),
   teamId: correlationId.nullish(),
   projectId: correlationId.nullish(),
-  /** 默认 true（SPEC §5：无 Manager 期间任务默认需人工验收） */
-  requiresHumanAcceptance: z.boolean().optional(),
   actor: z.string().min(1).max(200).optional(),
 });
+// 刻意不开放 requiresHumanAcceptance：无 Manager 期间关掉人工验收就没有任何
+// 验收方了，任务会永久停在 submitted。等 04 号票的 Manager/Leader 上线再开。
 
 export const listTasksQuerySchema = z.strictObject({
-  status: z
-    .enum(['assigned', 'in_progress', 'submitted', 'completed', 'revision', 'blocked'])
-    .optional(),
+  // 取值全集从状态机那张表来，不在这里手抄一份——抄一份就等于多了一处
+  // "加新状态时必须记得同步"的地方，而漏改的症状是新状态永远查不出来。
+  status: z.enum(TASK_STATUSES).optional(),
   assigneeAgentId: correlationId.optional(),
   teamId: correlationId.optional(),
   projectId: correlationId.optional(),
@@ -293,14 +294,10 @@ export const listTasksQuerySchema = z.strictObject({
 /** 任务线程：投影维度由路径上的任务 id 决定，故只留时间窗口那部分。 */
 export const taskEventsQuerySchema = z.strictObject(eventWindowShape);
 
-export const createConversationSchema = z.strictObject({
-  title: z.string().min(1).max(200),
-  createdBy: z.string().min(1).max(200).optional(),
-});
-
-export const conversationMessageSchema = z.strictObject({
-  text: z.string().min(1).max(200_000),
-  actor: z.string().min(1).max(200).optional(),
+export const listConversationsQuerySchema = z.strictObject({
+  limit: numericParam('limit')
+    .refine((n) => n >= 1 && n <= 1000, 'limit 需在 1-1000 之间')
+    .optional(),
 });
 
 export const inboxQuerySchema = z.strictObject({

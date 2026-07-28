@@ -109,6 +109,17 @@ export function assertTransition(from: TaskStatus, trigger: TaskTrigger): TaskSt
   );
 }
 
+/**
+ * 任务是不是已经"不在 Worker 手上了"。
+ *
+ * `coagent do --wait` 与将来的脚本化等待都用它判定该不该继续等。
+ * 定义放在状态机这里而不是 CLI：它是状态语义的一部分，抄到客户端去的话，
+ * 状态机加了新状态时客户端会静静地一直等下去。
+ */
+export function isSettledStatus(status: string): boolean {
+  return status === 'submitted' || status === 'completed' || status === 'blocked';
+}
+
 /** 把任意字符串收敛成状态，认不出就抛——DB 里出现未知状态属于数据损坏，不该静默。 */
 export function toTaskStatus(value: string): TaskStatus {
   if ((TASK_STATUSES as readonly string[]).includes(value)) return value as TaskStatus;

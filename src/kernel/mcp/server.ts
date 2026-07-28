@@ -42,17 +42,14 @@ async function handleMcpRequest(
   const token = String(req.params.token ?? '');
   const agent = await options.agentStore.findByMcpToken(token);
   if (agent === null) {
-    res
-      .status(401)
-      .json(
-        toErrorPayload(
-          new CoagentError(
-            'precondition_failed',
-            '内核工具面拒绝了这次调用：凭据无法对应到任何 Agent。' +
-              '通常是该 Agent 已被删除，或用的是过期的 MCP 配置文件。',
-          ),
-        ),
-      );
+    // 状态码由 shared/errors.ts 的登记表给出，不在这里手写数字——
+    // 手写会让同一个码在不同端点上映射到不同状态。
+    const error = new CoagentError(
+      'unauthorized',
+      '内核工具面拒绝了这次调用：凭据无法对应到任何 Agent。' +
+        '通常是该 Agent 已被删除，或用的是过期的 MCP 配置文件。',
+    );
+    res.status(error.httpStatus).json(toErrorPayload(error));
     return;
   }
 
@@ -97,16 +94,11 @@ export function registerMcpRoutes(app: Express, options: McpRoutesOptions): void
 
   for (const method of ['get', 'delete'] as const) {
     app[method](route, (_req: Request, res: Response) => {
-      res
-        .status(405)
-        .json(
-          toErrorPayload(
-            new CoagentError(
-              'invalid_request',
-              '内核 MCP 端点是无会话的，只接受 POST（不提供服务端推流与会话销毁）。',
-            ),
-          ),
-        );
+      const error = new CoagentError(
+        'method_not_allowed',
+        '内核 MCP 端点是无会话的，只接受 POST（不提供服务端推流与会话销毁）。',
+      );
+      res.status(error.httpStatus).json(toErrorPayload(error));
     });
   }
 }

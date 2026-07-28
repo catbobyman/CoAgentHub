@@ -11,6 +11,7 @@ import {
   type InboxItemView,
   type TaskView,
 } from './task-render.js';
+import { isSettledStatus } from '../kernel/tasks/state-machine.js';
 import type { ApiClient } from './api-client.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
 
@@ -45,8 +46,6 @@ interface InboxActionResponse {
   task: TaskView;
 }
 
-/** 等待任务离开"还在干"的状态。`--wait` 与脚本化都靠它。 */
-const SETTLED_STATUSES = new Set(['submitted', 'completed', 'blocked']);
 
 async function waitForTask(
   client: ApiClient,
@@ -62,7 +61,7 @@ async function waitForTask(
       lastStatus = task.status;
       printProgress(`任务状态：${taskStatusLabel(task.status)}`, out);
     }
-    if (SETTLED_STATUSES.has(task.status)) return task;
+    if (isSettledStatus(task.status)) return task;
     if (Date.now() >= deadline) {
       throw new CoagentError(
         'timeout',
@@ -72,35 +71,6 @@ async function waitForTask(
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
-}
-
-/**
- * 收件箱目标解析。
- *
- * 既收条目 id（evt_…），也收 `task:<任务 id>` / 裸任务 id —— 用户手上最可能有的
- * 是刚刚 `coagent do` 打出来的那个任务 id，逼他先去 `inbox list` 抄一个条目 id
- * 是纯粹的摩擦。任务形态经一次查询换成条目 id，逻辑仍在内核。
- */
-async function resolveInboxItemId(client: ApiClient, ref: string): Promise<string> {
-  const trimmed = ref.trim();
-  const taskId = trimmed.startsWith('task:')
-    ? trimmed.slice('task:'.length)
-    : trimmed.startsWith('tsk_')
-      ? trimmed
-      : null;
-  if (taskId === null) return trimmed;
-
-  const body = await client.get<InboxListResponse>('/api/inbox?limit=1000');
-  const match = body.items.find((item) => item.taskId === taskId);
-  if (match === undefined) {
-    throw new CoagentError(
-      'not_found',
-      `收件箱里没有任务 ${taskId} 的待办条目。它可能已经被处理过了，或者还没提交。` +
-        '用 `coagent inbox list` 看看现在有什么。',
-      { details: { taskId } },
-    );
-  }
-  return match.id;
 }
 
 export function registerTaskCommands(program: Command, ctx: TaskCommandContext): void {
@@ -202,8 +172,9 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const { client } = await connect(out, resolveAutoStart(command));
-        const itemId = await resolveInboxItemId(client, ref);
-        const item = await client.get<InboxItemView>(`/api/inbox/${encodeURIComponent(itemId)}`);
+        // 条目 id 与 `task:<任务 id>` 两种写法都由内核解析（GUI 也走同一条），
+        // CLI 只负责原样透传
+        const item = await client.get<InboxItemView>(`/api/inbox/${encodeURIComponent(ref)}`);
         printResult(item, () => renderInboxDetail(item), out);
         return EXIT_OK;
       });
@@ -219,9 +190,8 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
       await runCommand(out, async () => {
         const opts = command.opts();
         const { client } = await connect(out, resolveAutoStart(command));
-        const itemId = await resolveInboxItemId(client, ref);
         const result = await client.post<InboxActionResponse>(
-          `/api/inbox/${encodeURIComponent(itemId)}/approve`,
+          `/api/inbox/${encodeURIComponent(ref)}/approve`,
           {
             ...(opts.note ? { note: String(opts.note) } : {}),
             ...(opts.force ? { force: true } : {}),
@@ -241,16 +211,15 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
     });
 
   addScriptOptions(inbox.command('reject'))
-    .description('打回：任务回炉重做，并把意见投给 Worker')
+    .description('打回：待验收的回炉重做，被阻塞的解除阻塞重派；两种都把意见投给 Worker')
     .argument('<条目>', '条目 id，或 task:<任务 id>')
-    .requiredOption('--reason <理由>', '打回理由（必填：不说为什么的返工只会原样再来一遍）')
+    .requiredOption('--reason <理由>', '打回理由 / 解除阻塞的说明（必填：不说为什么的返工只会原样再来一遍）')
     .action(async (ref: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const { client } = await connect(out, resolveAutoStart(command));
-        const itemId = await resolveInboxItemId(client, ref);
         const result = await client.post<InboxActionResponse>(
-          `/api/inbox/${encodeURIComponent(itemId)}/reject`,
+          `/api/inbox/${encodeURIComponent(ref)}/reject`,
           { reason: String(command.opts().reason) },
         );
         printResult(

@@ -47,7 +47,7 @@ function toEvent(row: EventRow): KernelEvent {
 }
 
 /** 转义 LIKE 前缀里的元字符（`%` `_` `\`），让它只按字面匹配。 */
-export function escapeLikePrefix(prefix: string): string {
+function escapeLikePrefix(prefix: string): string {
   return prefix.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 

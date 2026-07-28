@@ -4,11 +4,10 @@ import type { EventLog } from '../events/event-log.js';
 import type { TaskService } from '../tasks/service.js';
 import { readResultDocument } from '../tasks/directory.js';
 import {
-  conversationMessageSchema,
-  createConversationSchema,
   inboxApproveSchema,
   inboxQuerySchema,
   inboxRejectSchema,
+  listConversationsQuerySchema,
   listTasksQuerySchema,
   parseOrThrow,
   startWorkSchema,
@@ -47,9 +46,6 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
         assignee: input.agent ?? null,
         teamId: input.teamId ?? null,
         projectId: input.projectId ?? null,
-        ...(input.requiresHumanAcceptance !== undefined
-          ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
-          : {}),
         ...(input.actor !== undefined ? { actor: input.actor } : {}),
       });
       res.status(201).json(result);
@@ -106,19 +102,19 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
   // 会话（SPEC §4：一等线程对象）
   // -------------------------------------------------------------------------
 
-  app.post(
-    '/api/conversations',
-    wrap(async (req: Request, res: Response) => {
-      const input = parseOrThrow(createConversationSchema, req.body, '会话');
-      const conversation = await taskService.createConversation(input);
-      res.status(201).json(conversation);
-    }),
-  );
-
+  /**
+   * 会话目前**只读**。
+   *
+   * 建会话与往会话里说话都发生在 `POST /api/work` 那条链里（SPEC §4：
+   * 先建 Conversation，开始执行时物化 Task）。独立的会话写入端点要等 04 号票
+   * 的 Manager 澄清环节才有真实调用方——提前开出来只会是一个没人走、
+   * 也没人验的入口。
+   */
   app.get(
     '/api/conversations',
-    wrap(async (_req: Request, res: Response) => {
-      const conversations = await taskService.listConversations();
+    wrap(async (req: Request, res: Response) => {
+      const query = parseOrThrow(listConversationsQuerySchema, req.query, '会话查询');
+      const conversations = await taskService.listConversations(query.limit);
       res.json({ conversations, count: conversations.length });
     }),
   );
@@ -129,19 +125,6 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
       const conversation = await taskService.getConversation(String(req.params.id));
       const links = await taskService.listConversationLinks(conversation.id);
       res.json({ ...conversation, links });
-    }),
-  );
-
-  app.post(
-    '/api/conversations/:id/messages',
-    wrap(async (req: Request, res: Response) => {
-      const input = parseOrThrow(conversationMessageSchema, req.body, '消息');
-      const event = await taskService.postConversationMessage({
-        conversationId: String(req.params.id),
-        text: input.text,
-        ...(input.actor !== undefined ? { actor: input.actor } : {}),
-      });
-      res.status(201).json(event);
     }),
   );
 
@@ -158,10 +141,14 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
     }),
   );
 
+  /**
+   * `:ref` 既可以是条目 id（evt_…），也可以是 `task:<任务 id>`。
+   * 解析在内核（TaskService.getInboxItem），CLI 与 GUI 原样透传即可。
+   */
   app.get(
     '/api/inbox/:id',
     wrap(async (req: Request, res: Response) => {
-      const item = await inbox.get(String(req.params.id));
+      const item = await taskService.getInboxItem(String(req.params.id));
       const task = item.taskId === null ? null : await taskService.get(item.taskId);
       let result: { status: string; summary: string } | null = null;
       if (task !== null) {
@@ -180,7 +167,7 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
     wrap(async (req: Request, res: Response) => {
       const input = parseOrThrow(inboxApproveSchema, req.body ?? {}, '放行');
       const result = await taskService.approveInboxItem({
-        itemId: String(req.params.id),
+        itemRef: String(req.params.id),
         note: input.note ?? null,
         ...(input.force !== undefined ? { force: input.force } : {}),
       });
@@ -193,7 +180,7 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
     wrap(async (req: Request, res: Response) => {
       const input = parseOrThrow(inboxRejectSchema, req.body ?? {}, '打回');
       const result = await taskService.rejectInboxItem({
-        itemId: String(req.params.id),
+        itemRef: String(req.params.id),
         reason: input.reason,
       });
       res.json(result);

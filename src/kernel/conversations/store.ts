@@ -126,22 +126,4 @@ export class ConversationStore {
       targetId: r.target_id,
     }));
   }
-
-  /** 反向查询：某个对象被哪些会话关联。GUI 的"相关对话"用。 */
-  async conversationsFor(
-    targetType: ConversationTargetType,
-    targetId: string,
-  ): Promise<ConversationRecord[]> {
-    const { rows } = await this.db.query<ConversationRow>(
-      `SELECT ${COLUMNS.split(', ')
-        .map((c) => `c.${c}`)
-        .join(', ')}
-       FROM conversations c
-       JOIN conversation_links l ON l.conversation_id = c.id
-       WHERE l.target_type = $1 AND l.target_id = $2
-       ORDER BY c.id DESC`,
-      [targetType, targetId],
-    );
-    return rows.map(toRecord);
-  }
 }

@@ -179,6 +179,21 @@ export class TaskStore {
   }
 
   /**
+   * 按状态计数。
+   *
+   * 存在的理由是"任务总数"必须诚实：靠 list() 拉回来再数的话，一旦任务数超过
+   * limit，总数就会静静地停在 limit 上不动，而这种错没有任何症状。
+   */
+  async countByStatus(): Promise<Record<string, number>> {
+    const { rows } = await this.db.query<{ status: string; count: string | number }>(
+      'SELECT status, COUNT(*) AS count FROM tasks GROUP BY status',
+    );
+    const result: Record<string, number> = {};
+    for (const row of rows) result[row.status] = Number(row.count);
+    return result;
+  }
+
+  /**
    * 物理删除。**仅供 delegate 失败回滚**——正常业务里任务只迁移、不消失。
    * 起这个刺眼的名字就是为了让别处不敢随手调它。
    */

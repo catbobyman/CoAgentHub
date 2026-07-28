@@ -305,6 +305,63 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
     assert.equal(acks.length, 1, '重复的幂等调用不该产生第二条状态变更事件');
   });
 
+  it('幂等键按「工具 + 调用方 + 任务」隔离——换个任务复用同一个键仍然生效', async () => {
+    const first = await delegate();
+    const second = await delegate();
+
+    await service.ack({
+      taskId: first.id,
+      agentId: 'agt_w1',
+      actor: 'agent:agt_w1',
+      idempotencyKey: '1',
+    });
+    // Worker 极可能在下一个任务里复用同一个键（模型爱用 "1" / "retry"）。
+    // 键只按工具名收敛的话，这次调用会拿回上一个任务的结果，
+    // 而这个任务静静地停在 assigned——工具报成功、日志无错、状态没动。
+    const acked = await service.ack({
+      taskId: second.id,
+      agentId: 'agt_w1',
+      actor: 'agent:agt_w1',
+      idempotencyKey: '1',
+    });
+    assert.equal(acked.id, second.id);
+    assert.equal(acked.status, 'in_progress');
+    assert.equal((await service.get(second.id)).status, 'in_progress');
+  });
+
+  it('阻塞不是死路：解除阻塞可重新派单，并通知 Worker（SPEC §8.3 blocked → assigned）', async () => {
+    const task = await delegate();
+    await service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    fs.writeFileSync(taskDirLayout(task.dir).result, '状态：BLOCKED\n\n缺上游文档。', 'utf8');
+    await service.submit({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    assert.equal((await service.get(task.id)).status, 'blocked');
+
+    const reopened = await service.unblock({
+      taskId: task.id,
+      actor: 'human',
+      note: '上游文档已放进 input/，继续吧。',
+    });
+    assert.equal(reopened.status, 'assigned');
+    assert.equal(dispatcher.delivered.length, 2);
+    assert.match(dispatcher.delivered[1]!.text, /上游文档已放进 input/);
+
+    // 它挂着的收件箱条目也该被处理掉（SPEC §4：处理后条目 resolved）
+    const pending = await service.inboxProjection().pendingForTask(task.id);
+    assert.equal(pending.length, 0);
+  });
+
+  it('不是阻塞态的任务不能解除阻塞', async () => {
+    const task = await delegate();
+    await assert.rejects(
+      service.unblock({ taskId: task.id, actor: 'human', note: 'x' }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_transition');
+        return true;
+      },
+    );
+  });
+
   it('别的 Agent 不能替 Worker 接单/提交', async () => {
     dispatcher.agents.push({
       id: 'agt_w2',
