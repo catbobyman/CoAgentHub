@@ -1,0 +1,201 @@
+import pg from 'pg';
+import { ensureConfigFile, type KernelConfig } from '../shared/config.js';
+import { ensureDataDirs } from '../shared/paths.js';
+import { createLogger, type Logger } from '../shared/logger.js';
+import type { Queryable, Transactional } from './db/queryable.js';
+import { runMigrations } from './db/migrate.js';
+import { EventLog } from './events/event-log.js';
+import { KERNEL_EVENT_TYPES } from './events/types.js';
+import { ensurePostgres, postgresStatus } from './docker/postgres.js';
+import { createApiServer, type ApiServer } from './api/server.js';
+import { writeDaemonState, clearDaemonState } from './daemon-state.js';
+
+export interface StartKernelOptions {
+  config: KernelConfig;
+  version: string;
+  logger?: Logger;
+  /**
+   * 直连已有 PostgreSQL 而不由内核托管容器（环境变量 COAGENTHUB_PG_URL）。
+   * 用途：自带 PG 的用户，以及不依赖 Docker 的端到端测试。
+   */
+  externalPostgresUrl?: string | undefined;
+}
+
+/**
+ * 运行中的内核。
+ *
+ * 这个对象就是后续 19 张票的挂载点：调度器、进程监督、per-CLI 适配器、MCP server、
+ * 观察者、worktree 管理都应作为字段挂在这里，由 startKernel 依次初始化、
+ * 由 stop() 逆序关停。它们共享同一个 eventLog 与同一个 db。
+ */
+export interface RunningKernel {
+  config: KernelConfig;
+  version: string;
+  logger: Logger;
+  db: Transactional;
+  eventLog: EventLog;
+  api: ApiServer;
+  host: string;
+  port: number;
+  /** 供 /api/status 汇报的附加信息；后续模块自行注册 */
+  statusProviders: Record<string, () => unknown | Promise<unknown>>;
+  stop: () => Promise<void>;
+}
+
+/** 把 pg.Pool 适配成内核的 Transactional 接口。 */
+function adaptPool(pool: pg.Pool): Transactional {
+  return {
+    query: async (sql, params) => {
+      const res = await pool.query(sql, params as unknown[]);
+      return { rows: res.rows };
+    },
+    transaction: async (fn) => {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const wrapped: Queryable = {
+          query: async (sql, params) => {
+            const res = await client.query(sql, params as unknown[]);
+            return { rows: res.rows };
+          },
+        };
+        const result = await fn(wrapped);
+        await client.query('COMMIT');
+        return result;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+  };
+}
+
+/**
+ * 启动内核守护进程（SPEC §11：单个进程承载全部内核职责）。
+ *
+ * 启动顺序刻意是这个：
+ *   1. 数据目录与配置就位（幂等）
+ *   2. PostgreSQL 就绪（Docker 托管，或直连外部 PG）—— 失败在此处就地报前置依赖错误
+ *   3. 迁移推到最新
+ *   4. 事件日志上线（此后所有事情都可被记录）
+ *   5. API 上线（此后外界可见）
+ *   6. 写 daemon.json（此后 CLI 找得到）
+ * 任何一步失败都不会留下"半启动"状态：已建的资源在 catch 里逆序清理。
+ */
+export async function startKernel(options: StartKernelOptions): Promise<RunningKernel> {
+  const { config, version } = options;
+  const logger = options.logger ?? createLogger({ level: config.logLevel });
+
+  ensureDataDirs(config.paths);
+  ensureConfigFile(config.paths);
+
+  let pgContainer: string | null = null;
+  let connectionString = options.externalPostgresUrl ?? config.postgres.connectionString;
+
+  if (options.externalPostgresUrl) {
+    logger.info(`使用外部 PostgreSQL（COAGENTHUB_PG_URL），跳过 Docker 容器托管`);
+  } else {
+    logger.info('正在确保 PostgreSQL 容器就绪…');
+    const result = await ensurePostgres({
+      postgres: config.postgres,
+      pgdataDir: config.paths.pgdata,
+      log: (message) => logger.info(message),
+    });
+    pgContainer = result.containerName;
+    logger.info(
+      result.created
+        ? `PostgreSQL 容器 ${result.containerName} 创建完成`
+        : `PostgreSQL 容器 ${result.containerName} 就绪`,
+    );
+  }
+
+  const pool = new pg.Pool({ connectionString, max: 10 });
+  const cleanup: Array<() => Promise<void>> = [async () => void (await pool.end())];
+
+  const fail = async (error: unknown): Promise<never> => {
+    for (const fn of cleanup.reverse()) await fn().catch(() => undefined);
+    throw error;
+  };
+
+  try {
+    const db = adaptPool(pool);
+    const migration = await runMigrations(db);
+    if (migration.applied.length > 0) {
+      logger.info(`已应用数据库迁移：${migration.applied.join('、')}`);
+    }
+
+    const eventLog = new EventLog(db, (error) => logger.error('事件订阅者抛错', error));
+    const statusProviders: Record<string, () => unknown | Promise<unknown>> = {
+      postgres: async () => ({
+        container: pgContainer,
+        url: options.externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
+        ...(pgContainer ? await postgresStatus(pgContainer).catch(() => ({ state: 'unknown' })) : {}),
+      }),
+    };
+
+    let stopping = false;
+    let running: RunningKernel;
+
+    const api = createApiServer({
+      eventLog,
+      version,
+      statusProviders,
+      onError: (error) => logger.error('API 内部错误', error),
+      onStopRequest: async () => {
+        if (stopping) return;
+        await running.stop();
+      },
+    });
+    cleanup.push(() => api.close());
+
+    const address = await api.listen({ host: config.host, port: config.port });
+    logger.info(`内核 API 监听于 http://${address.host}:${address.port}`);
+
+    writeDaemonState(config.paths, {
+      pid: process.pid,
+      host: address.host,
+      port: address.port,
+      version,
+      startedAt: new Date().toISOString(),
+      pgContainer,
+      pgUrl: options.externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
+      logFile: config.paths.daemonLogFile,
+    });
+
+    running = {
+      config,
+      version,
+      logger,
+      db,
+      eventLog,
+      api,
+      host: address.host,
+      port: address.port,
+      statusProviders,
+      stop: async () => {
+        if (stopping) return;
+        stopping = true;
+        logger.info('守护进程正在停止…');
+        await eventLog
+          .append({ type: KERNEL_EVENT_TYPES.daemonStopping, payload: { pid: process.pid } })
+          .catch(() => undefined);
+        await api.close().catch((e) => logger.error('关闭 API 失败', e));
+        await pool.end().catch((e) => logger.error('关闭数据库连接池失败', e));
+        clearDaemonState(config.paths);
+        logger.info('守护进程已停止');
+      },
+    };
+
+    await eventLog.append({
+      type: KERNEL_EVENT_TYPES.daemonStarted,
+      payload: { pid: process.pid, version, host: address.host, port: address.port },
+    });
+    logger.info(`CoAgenthub 守护进程已就绪（pid ${process.pid}）`);
+
+    return running;
+  } catch (error) {
+    return fail(error);
+  }
+}
