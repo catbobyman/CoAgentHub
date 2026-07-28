@@ -1,0 +1,33 @@
+# 依赖
+node_modules/
+.pnpm-store/
+
+# 构建产物
+dist/
+build/
+*.tsbuildinfo
+
+# 测试与覆盖率
+coverage/
+.nyc_output/
+
+# 本地运行时产物（内核用户数据默认在 ~/.coagenthub/，此处兜底仓库内误落的情况）
+pgdata/
+*.log
+logs/
+.coagenthub/
+
+# 环境与密钥
+.env
+.env.*
+!.env.example
+
+# 编辑器与系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# per-task worktree 挂载点（§8.4，内核在仓库外管理时此项为兜底）
+.worktrees/
