@@ -29,7 +29,16 @@ async function freePort(): Promise<number> {
 export async function startFakePgServer(): Promise<FakePgServer> {
   const db = await PGlite.create();
   const port = await freePort();
-  const server = new PGLiteSocketServer({ db, port, host: '127.0.0.1' });
+  const server = new PGLiteSocketServer({
+    db,
+    port,
+    host: '127.0.0.1',
+    // 默认只允许 1 条连接，而内核用的是 pg.Pool({max:10})：
+    // /api/events 一次请求就会并发开两条（query + latestSeq），超出的连接被直接
+    // 重置，表现为莫名的 ECONNRESET。给足余量，另外覆盖守护重启瞬间新旧进程
+    // 连接短暂并存的情况。
+    maxConnections: 32,
+  });
   await server.start();
   return {
     port,

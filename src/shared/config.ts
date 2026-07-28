@@ -57,11 +57,25 @@ function readFileOrNull(filePath: string): string | null {
   }
 }
 
-function parsePort(value: string | number | undefined, fallback: number, label: string): number {
+/**
+ * 解析端口号。
+ *
+ * allowEphemeral 时接受 0 = "由系统分配空闲端口"。内核监听端口允许这么用：
+ * 真实端口在 listen 之后写进 daemon.json，CLI/GUI 一律从那里读而不是猜约定端口，
+ * 所以 0 是完全可用的形态（测试并发、以及用户想同时跑多个实例时靠它）。
+ * PostgreSQL 宿主端口不给这个待遇——它要写进连接串，必须是确定值。
+ */
+function parsePort(
+  value: string | number | undefined,
+  fallback: number,
+  label: string,
+  options: { allowEphemeral?: boolean } = {},
+): number {
   if (value === undefined || value === '') return fallback;
   const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isInteger(n) || n < 1 || n > 65535) {
-    throw new CoagentError('invalid_request', `${label} 必须是 1-65535 的整数，实得 "${value}"`, {
+  const min = options.allowEphemeral ? 0 : 1;
+  if (!Number.isInteger(n) || n < min || n > 65535) {
+    throw new CoagentError('invalid_request', `${label} 必须是 ${min}-65535 的整数，实得 "${value}"`, {
       details: { value },
     });
   }
@@ -97,7 +111,9 @@ export function loadConfig(options: LoadConfigOptions = {}): KernelConfig {
   const pgFile = (file.postgres ?? {}) as Record<string, any>;
 
   const host = env.COAGENTHUB_HOST ?? file.host ?? '127.0.0.1';
-  const port = parsePort(env.COAGENTHUB_PORT ?? file.port, DEFAULT_PORT, '内核端口');
+  const port = parsePort(env.COAGENTHUB_PORT ?? file.port, DEFAULT_PORT, '内核端口', {
+    allowEphemeral: true,
+  });
   const pgHostPort = parsePort(
     env.COAGENTHUB_PG_PORT ?? pgFile.hostPort,
     DEFAULT_PG_HOST_PORT,

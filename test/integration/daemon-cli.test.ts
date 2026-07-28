@@ -11,7 +11,8 @@ const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 const CLI = path.join(ROOT, 'src', 'cli', 'index.ts');
 
 let pgServer: FakePgServer;
-let home: string;
+/** COAGENTHUB_HOME = 数据根本身（见 shared/paths.ts），每个用例一个临时根做隔离。 */
+let dataRoot: string;
 
 interface CliResult {
   code: number;
@@ -31,7 +32,7 @@ function runCli(args: string[], extraEnv: Record<string, string> = {}): Promise<
         windowsHide: true,
         env: {
           ...process.env,
-          COAGENTHUB_HOME: home,
+          COAGENTHUB_HOME: dataRoot,
           COAGENTHUB_PG_URL: pgServer.url,
           COAGENTHUB_PORT: '0',
           NO_COLOR: '1',
@@ -60,7 +61,7 @@ after(async () => {
 });
 
 beforeEach(() => {
-  home = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-e2e-'));
+  dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-e2e-'));
 });
 
 /** 每个用例结束都要把守护停掉，避免残留进程占端口。 */
@@ -78,7 +79,7 @@ describe('coagent daemon 生命周期', () => {
       const started = await runCli(['daemon', 'start']);
       assert.equal(started.code, 0, `daemon start 失败：${started.stderr}`);
 
-      const stateFile = path.join(home, '.coagenthub', 'daemon.json');
+      const stateFile = path.join(dataRoot, 'daemon.json');
       assert.ok(fs.existsSync(stateFile), 'daemon.json 应已生成');
       const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
       assert.equal(typeof state.pid, 'number');
@@ -94,7 +95,7 @@ describe('coagent daemon 生命周期', () => {
   it('重复 start 幂等：不报错、不起第二个进程、pid 不变', async () => {
     await withDaemon(async () => {
       await runCli(['daemon', 'start']);
-      const stateFile = path.join(home, '.coagenthub', 'daemon.json');
+      const stateFile = path.join(dataRoot, 'daemon.json');
       const first = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
 
       const second = await runCli(['daemon', 'start']);
@@ -123,7 +124,7 @@ describe('coagent daemon 生命周期', () => {
   it('daemon stop 优雅停机，进程真的退出', async () => {
     await runCli(['daemon', 'start']);
     const state = JSON.parse(
-      fs.readFileSync(path.join(home, '.coagenthub', 'daemon.json'), 'utf8'),
+      fs.readFileSync(path.join(dataRoot, 'daemon.json'), 'utf8'),
     );
     const stopped = await runCli(['daemon', 'stop']);
     assert.equal(stopped.code, 0);
@@ -184,7 +185,7 @@ describe('事件持久性：守护进程重启后事件不丢（真相在 PG）'
   it('重启守护进程后，之前经 REST 追加的事件仍可查', async () => {
     await withDaemon(async () => {
       await runCli(['daemon', 'start']);
-      const stateFile = path.join(home, '.coagenthub', 'daemon.json');
+      const stateFile = path.join(dataRoot, 'daemon.json');
       const before = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
 
       const posted: any = await (

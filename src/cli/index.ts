@@ -1,0 +1,418 @@
+#!/usr/bin/env node
+/**
+ * `coagent` CLI 入口（SPEC §13）。
+ *
+ * 职责边界：CLI 是薄客户端——它只做三件事，
+ *   1. 解析参数、决定输出形态（--json / --quiet）；
+ *   2. 保证守护进程在运行（必要时拉起）；
+ *   3. 调 Kernel REST API，把结果渲染成人类可读或机器可读输出。
+ * 绝不直连数据库、绝不在 CLI 里放业务逻辑——GUI 与 CLI 必须看到同一份真相
+ * （SPEC §13：与 GUI 共享同一套 Kernel API）。
+ *
+ * 后续票（尤其 19 号「CLI 完整命令面」）在这里加命令时请沿用：
+ *   - 每个命令都经 runCommand() 包裹，异常统一转中文错误 + 稳定退出码；
+ *   - 输出一律走 output.ts 的 printResult / printProgress，不要 console.log；
+ *   - 通用脚本选项经 addScriptOptions() 挂载，读取时用 scriptOptions()，
+ *     这样 `coagent --json status` 与 `coagent status --json` 两种写法都成立；
+ *   - 访问内核一律经 api-client.ts，不要裸写 fetch。
+ */
+import { Command, CommanderError } from 'commander';
+import { CoagentError, EXIT_OK, EXIT_USAGE } from '../shared/errors.js';
+import { loadConfig, type KernelConfig } from '../shared/config.js';
+import { VERSION } from '../shared/version.js';
+import { printProgress, printResult, runCommand, type OutputOptions } from './output.js';
+import {
+  daemonBaseUrl,
+  probeDaemon,
+  readLogTail,
+  startDaemon,
+  stopDaemon,
+  ensureDaemon,
+} from './daemon-control.js';
+import { createApiClient, type KernelStatus } from './api-client.js';
+import type { DaemonState } from '../kernel/daemon-state.js';
+
+/** 通用脚本协议选项（SPEC §13）。19 号票补齐 --jsonl / --yes / --wait 等其余项。 */
+function addScriptOptions(command: Command): Command {
+  return command
+    .option('--json', '以 JSON 输出结果到 stdout')
+    .option('--quiet', '压制非必要的人类可读输出');
+}
+
+/** 读取脚本选项：合并父命令的同名选项，两种书写位置都生效。 */
+function scriptOptions(command: Command): OutputOptions {
+  const opts = command.optsWithGlobals();
+  return { json: Boolean(opts.json), quiet: Boolean(opts.quiet) };
+}
+
+/**
+ * 解析 --no-daemon-start（SPEC §13 脚本协议）。
+ *
+ * 不能用 optsWithGlobals：commander 给每个注册了 `--no-x` 的命令都预置了默认 true，
+ * 而 optsWithGlobals 是父覆盖子，会把子命令上显式给的 false 又盖回 true。
+ * 因此按"谁是命令行显式给的谁说了算"逐级找，只认 source === 'cli'。
+ */
+function resolveAutoStart(command: Command): boolean {
+  for (let cmd: Command | null = command; cmd; cmd = cmd.parent) {
+    if (cmd.getOptionValueSource('daemonStart') === 'cli') {
+      return cmd.opts().daemonStart !== false;
+    }
+  }
+  return true;
+}
+
+function formatDuration(seconds: number): string {
+  if (seconds < 60) return `${seconds} 秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分`;
+}
+
+/** 终端显示宽度：CJK 全角字符占两列，用于中英混排的列对齐。 */
+function displayWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    width +=
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6)
+        ? 2
+        : 1;
+  }
+  return width;
+}
+
+/** 键值对齐输出，人类可读视图统一用它，避免各命令各排各的版。 */
+function formatFields(fields: Array<[string, string]>): string {
+  const width = Math.max(...fields.map(([k]) => displayWidth(k)));
+  return fields
+    .map(([k, v]) => `  ${k}${' '.repeat(width - displayWidth(k))}  ${v}`)
+    .join('\n');
+}
+
+function daemonSummaryFields(state: DaemonState, uptimeSec?: number): Array<[string, string]> {
+  const fields: Array<[string, string]> = [
+    ['pid', String(state.pid)],
+    ['地址', daemonBaseUrl(state)],
+    ['版本', state.version],
+  ];
+  if (uptimeSec !== undefined) fields.push(['已运行', formatDuration(uptimeSec)]);
+  fields.push(['PostgreSQL', state.pgContainer ? `${state.pgUrl}（容器 ${state.pgContainer}）` : state.pgUrl]);
+  fields.push(['日志', state.logFile]);
+  return fields;
+}
+
+function notRunningError(): CoagentError {
+  return new CoagentError(
+    'precondition_failed',
+    '守护进程未运行。请执行 `coagent daemon start` 启动它。',
+  );
+}
+
+// ---------------------------------------------------------------------------
+// daemon 子命令
+// ---------------------------------------------------------------------------
+
+function registerDaemonCommands(program: Command): void {
+  const daemon = program
+    .command('daemon')
+    .description('守护进程控制（start / stop / restart / status / logs）');
+
+  addScriptOptions(daemon.command('start'))
+    .description('启动守护进程；已在运行则幂等返回')
+    .option('--timeout <秒>', '等待就绪的上限秒数（首次需拉取 PostgreSQL 镜像，默认 600）')
+    .action(async (_options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const config = loadConfig();
+        const state = await startOrReuseDaemon(config, command.opts().timeout, out);
+        return state.exitCode;
+      });
+    });
+
+  addScriptOptions(daemon.command('stop'))
+    .description('停止守护进程（未运行时为无操作）')
+    .action(async (_options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const config = loadConfig();
+        const result = await stopDaemon(config);
+        if (!result.wasRunning) {
+          // 幂等：停一个本来就没跑的东西不是错误，给清晰提示即可
+          printResult({ stopped: false, reason: 'not_running' }, () => '守护进程未运行，无需停止。', out);
+          return EXIT_OK;
+        }
+        printResult(
+          { stopped: true, pid: result.pid },
+          () => `守护进程已停止（pid ${result.pid}）。`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(daemon.command('restart'))
+    .description('重启守护进程')
+    .action(async (_options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const config = loadConfig();
+        const stopped = await stopDaemon(config);
+        printProgress(stopped.wasRunning ? '已停止旧的守护进程，正在重新启动…' : '守护进程原本未运行，直接启动…', out);
+        const started = await startOrReuseDaemon(config, command.opts().timeout, out, { forceStart: true });
+        return started.exitCode;
+      });
+    });
+
+  addScriptOptions(daemon.command('status'))
+    .description('查看守护进程状态')
+    .action(async (_options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const config = loadConfig();
+        const probe = await probeDaemon(config);
+        if (!probe.running || !probe.state) throw notRunningError();
+
+        const state = probe.state;
+        printResult(
+          {
+            status: 'running',
+            pid: state.pid,
+            host: state.host,
+            port: state.port,
+            version: state.version,
+            startedAt: state.startedAt,
+            uptimeSec: probe.health?.uptimeSec ?? null,
+            pgContainer: state.pgContainer,
+            pgUrl: state.pgUrl,
+            logFile: state.logFile,
+          },
+          () => `守护进程：运行中\n${formatFields(daemonSummaryFields(state, probe.health?.uptimeSec))}`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(daemon.command('logs'))
+    .description('输出守护进程日志尾部')
+    .option('-n, --lines <行数>', '输出最后 N 行', '200')
+    .action(async (_options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const config = loadConfig();
+        const lines = Number(command.opts().lines);
+        if (!Number.isInteger(lines) || lines < 1) {
+          throw new CoagentError('invalid_request', `--lines 必须是正整数，实得 "${command.opts().lines}"`);
+        }
+        const tail = readLogTail(config.paths.daemonLogFile, lines);
+        if (tail.length === 0) {
+          throw new CoagentError(
+            'not_found',
+            `暂无守护进程日志（${config.paths.daemonLogFile}）。守护进程可能从未启动过。`,
+            { details: { logFile: config.paths.daemonLogFile } },
+          );
+        }
+        // 日志是"结果"而非"进度"，按 SPEC §13 走 stdout，便于 `coagent daemon logs | grep`
+        printResult({ logFile: config.paths.daemonLogFile, lines: tail }, () => tail.join('\n'), {
+          ...out,
+          // 日志本身就是用户要的内容，--quiet 不该把它吞掉
+          quiet: false,
+        });
+        return EXIT_OK;
+      });
+    });
+}
+
+/**
+ * 幂等地保证守护进程在运行，并渲染结果。
+ *
+ * `daemon start` 的幂等语义在这里落地：已在运行就原样报告、退出码 0、不碰已有进程
+ * （01 票验收项：重复 start 幂等）。
+ */
+async function startOrReuseDaemon(
+  config: KernelConfig,
+  timeoutOption: string | undefined,
+  out: OutputOptions,
+  options: { forceStart?: boolean } = {},
+): Promise<{ state: DaemonState; exitCode: number }> {
+  if (!options.forceStart) {
+    const probe = await probeDaemon(config);
+    if (probe.running && probe.state) {
+      const state = probe.state;
+      printResult(
+        { started: false, alreadyRunning: true, pid: state.pid, host: state.host, port: state.port },
+        () => `守护进程已在运行（pid ${state.pid}，${daemonBaseUrl(state)}）。`,
+        out,
+      );
+      return { state, exitCode: EXIT_OK };
+    }
+  }
+
+  let timeoutMs: number | undefined;
+  if (timeoutOption !== undefined) {
+    const seconds = Number(timeoutOption);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      throw new CoagentError('invalid_request', `--timeout 必须是正数秒数，实得 "${timeoutOption}"`);
+    }
+    timeoutMs = seconds * 1000;
+  }
+
+  printProgress('正在启动 CoAgenthub 守护进程…', out);
+  const state = await startDaemon({
+    config,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    onProgress: (message) => printProgress(message, out),
+  });
+
+  printResult(
+    { started: true, alreadyRunning: false, pid: state.pid, host: state.host, port: state.port },
+    () =>
+      `守护进程已启动（pid ${state.pid}）。\n${formatFields(daemonSummaryFields(state))}`,
+    out,
+  );
+  return { state, exitCode: EXIT_OK };
+}
+
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
+function renderStatus(status: KernelStatus, state: DaemonState): string {
+  const fields: Array<[string, string]> = [
+    ['pid', String(status.daemon.pid)],
+    ['地址', daemonBaseUrl(state)],
+    ['版本', status.daemon.version],
+    ['已运行', formatDuration(status.daemon.uptimeSec)],
+    ['事件总数', `${status.events.latestSeq} 条（最新 seq）`],
+    ['实时订阅', `${status.subscribers.websocket} 个 WebSocket 连接`],
+  ];
+  if (status.postgres) {
+    const pg = status.postgres;
+    const detail = pg.container ? `${pg.url}（容器 ${pg.container}，${pg.detail ?? pg.state ?? '状态未知'}）` : pg.url;
+    fields.push(['PostgreSQL', detail]);
+  }
+  return `CoAgenthub 工作台\n\n守护进程：运行中\n${formatFields(fields)}`;
+}
+
+function registerStatusCommand(program: Command): void {
+  addScriptOptions(program.command('status'))
+    .description('查看工作台摘要（守护未运行时自动拉起）')
+    .option('--no-daemon-start', '守护进程未运行时不自动拉起，直接报前置依赖错误')
+    .action(async (_options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        await printWorkspaceStatus(out, resolveAutoStart(command));
+        return EXIT_OK;
+      });
+    });
+}
+
+async function printWorkspaceStatus(out: OutputOptions, autoStart: boolean): Promise<void> {
+  const config = loadConfig();
+  const state = await ensureDaemon(config, {
+    autoStart,
+    onProgress: (message) => printProgress(message, out),
+  });
+  const client = createApiClient(state);
+  const status = await client.get<KernelStatus>('/api/status');
+  printResult(status, () => renderStatus(status, state), out);
+}
+
+// ---------------------------------------------------------------------------
+// 顶层
+// ---------------------------------------------------------------------------
+
+export function buildProgram(): Command {
+  const program = new Command();
+
+  program
+    .name('coagent')
+    .description('CoAgenthub —— 单机、单用户的多 Agent 协作平台')
+    .version(VERSION, '-v, --version', '输出版本号')
+    .helpOption('-h, --help', '显示帮助')
+    .addHelpCommand(false)
+    .showSuggestionAfterError(false);
+
+  addScriptOptions(program);
+  program.option('--no-daemon-start', '守护进程未运行时不自动拉起');
+
+  registerDaemonCommands(program);
+  registerStatusCommand(program);
+
+  /**
+   * 裸 `coagent`：工作台摘要（SPEC §13）。
+   *
+   * SPEC 里裸 coagent 还要接着进 Manager 对话，那属于 04 号票之后的能力；
+   * 在此之前先给摘要 + 提示，不假装有对话。
+   */
+  program.action(async (_options, command: Command) => {
+    const out = scriptOptions(command);
+    // 有残留操作数 = 拼错了子命令。不静默当成参数吞掉（SPEC §13：不静默猜测）。
+    const leftover = command.args.filter((arg) => !arg.startsWith('-'));
+    if (leftover.length > 0) {
+      process.stderr.write(
+        `错误：未知命令 "${leftover[0]}"。运行 \`coagent --help\` 查看可用命令。\n`,
+      );
+      process.exitCode = EXIT_USAGE;
+      return;
+    }
+    await runCommand(out, async () => {
+      await printWorkspaceStatus(out, resolveAutoStart(command));
+      printProgress('提示：与 Manager 对话的交互入口将在后续版本提供，当前可用 `coagent daemon` 与 `coagent status`。', out);
+      return EXIT_OK;
+    });
+  });
+
+  return program;
+}
+
+/**
+ * 参数解析失败 / 帮助 / 版本的统一出口。
+ *
+ * commander 默认给未知命令退出码 1，与"运行时失败"混为一谈；这里改回 2
+ * （SPEC §13：用法错误有独立于失败的稳定退出码）。
+ */
+function exitCodeForCommanderError(error: CommanderError): number {
+  if (
+    error.code === 'commander.version' ||
+    error.code === 'commander.help' ||
+    error.code === 'commander.helpDisplayed'
+  ) {
+    return EXIT_OK;
+  }
+  return EXIT_USAGE;
+}
+
+export async function main(argv: string[]): Promise<number> {
+  const program = buildProgram();
+  program.exitOverride();
+  program.configureOutput({
+    writeOut: (str) => process.stdout.write(str),
+    writeErr: (str) => process.stderr.write(str),
+  });
+
+  try {
+    await program.parseAsync(argv, { from: 'user' });
+  } catch (error) {
+    if (error instanceof CommanderError) return exitCodeForCommanderError(error);
+    throw error;
+  }
+  // 命令处理器经 runCommand 把结果写在 process.exitCode 上，这里回收
+  return Number(process.exitCode ?? EXIT_OK);
+}
+
+main(process.argv.slice(2)).then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (error) => {
+    // 兜底：任何漏网异常也只出中文一行，绝不打堆栈
+    process.stderr.write(`错误：${(error as Error)?.message ?? String(error)}\n`);
+    process.exitCode = 1;
+  },
+);
