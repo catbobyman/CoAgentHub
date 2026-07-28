@@ -1,0 +1,122 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import {
+  loadConfig,
+  resolvePgStorage,
+  ensureConfigFile,
+  DEFAULT_PORT,
+  FALLBACK_PG_PASSWORD,
+} from '../../src/shared/config.js';
+import { resolveDataPaths } from '../../src/shared/paths.js';
+
+const HOME = path.resolve('/tmp/fakehome');
+const base = { home: HOME, env: {} as Record<string, string | undefined>, readFile: () => null };
+
+describe('内核配置', () => {
+  it('无配置文件时给出可用默认值，只监听回环地址', () => {
+    const cfg = loadConfig(base);
+    assert.equal(cfg.host, '127.0.0.1', '单机单用户平台不应默认对外监听');
+    assert.equal(cfg.port, DEFAULT_PORT);
+    assert.equal(cfg.postgres.database, 'coagenthub');
+    assert.equal(cfg.postgres.containerName, 'coagenthub-postgres');
+    assert.match(cfg.postgres.image, /^postgres:/);
+    assert.equal(cfg.paths.root, path.join(HOME, '.coagenthub'));
+  });
+
+  it('config.json 覆写默认值，未提供的字段回落默认', () => {
+    const cfg = loadConfig({
+      ...base,
+      readFile: () => JSON.stringify({ port: 9000, postgres: { hostPort: 6000 } }),
+    });
+    assert.equal(cfg.port, 9000);
+    assert.equal(cfg.postgres.hostPort, 6000);
+    assert.equal(cfg.postgres.user, 'coagent', '未覆写字段应保留默认');
+  });
+
+  it('环境变量优先级高于 config.json', () => {
+    const cfg = loadConfig({
+      ...base,
+      env: { COAGENTHUB_PORT: '9999', COAGENTHUB_PG_PORT: '6543' },
+      readFile: () => JSON.stringify({ port: 9000, postgres: { hostPort: 6000 } }),
+    });
+    assert.equal(cfg.port, 9999);
+    assert.equal(cfg.postgres.hostPort, 6543);
+  });
+
+  it('配置文件是坏 JSON 时报结构化错误，指明文件路径', () => {
+    assert.throws(
+      () => loadConfig({ ...base, readFile: () => '{ 这不是 json' }),
+      (err: any) =>
+        err.code === 'invalid_request' && String(err.message).includes('config.json'),
+    );
+  });
+
+  it('端口非法时报错而非静默取 NaN', () => {
+    assert.throws(
+      () => loadConfig({ ...base, env: { COAGENTHUB_PORT: 'abc' } }),
+      (err: any) => err.code === 'invalid_request',
+    );
+  });
+
+  it('暴露拼装好的 PG 连接串，密码不出现在日志友好的展示串里', () => {
+    const cfg = loadConfig(base);
+    assert.match(cfg.postgres.connectionString, /^postgres:\/\/coagent:.*@127\.0\.0\.1:\d+\/coagenthub$/);
+    assert.ok(!cfg.postgres.displayUrl.includes(cfg.postgres.password));
+  });
+});
+
+describe('首次启动生成配置文件', () => {
+  const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-cfg-'));
+
+  it('config.json 不存在时生成之，PG 口令是随机的而非固定兜底值', () => {
+    const root = mkTmp();
+    const paths = resolveDataPaths({ home: root, env: { COAGENTHUB_HOME: root } });
+    fs.mkdirSync(paths.root, { recursive: true });
+
+    ensureConfigFile(paths);
+
+    const written = JSON.parse(fs.readFileSync(paths.configFile, 'utf8'));
+    assert.equal(typeof written.postgres.password, 'string');
+    assert.ok(written.postgres.password.length >= 24, '口令长度应足够');
+    assert.notEqual(written.postgres.password, FALLBACK_PG_PASSWORD);
+
+    const cfg = loadConfig({ home: root, env: { COAGENTHUB_HOME: root } });
+    assert.equal(cfg.postgres.password, written.postgres.password);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('幂等：已存在的配置文件不被覆盖（口令一旦生成就必须稳定，否则连不上已有容器）', () => {
+    const root = mkTmp();
+    const paths = resolveDataPaths({ home: root, env: { COAGENTHUB_HOME: root } });
+    fs.mkdirSync(paths.root, { recursive: true });
+
+    ensureConfigFile(paths);
+    const first = fs.readFileSync(paths.configFile, 'utf8');
+    ensureConfigFile(paths);
+    assert.equal(fs.readFileSync(paths.configFile, 'utf8'), first);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+});
+
+describe('PG 数据卷策略 (SPEC §11: 数据卷 ~/.coagenthub/pgdata)', () => {
+  it('非 Windows 平台 auto → bind，落在 ~/.coagenthub/pgdata', () => {
+    const s = resolvePgStorage('auto', 'linux', { pgdata: '/home/u/.coagenthub/pgdata', volumeName: 'v' });
+    assert.equal(s.mode, 'bind');
+    assert.equal(s.source, '/home/u/.coagenthub/pgdata');
+  });
+
+  it('Windows 平台 auto → 具名卷（NTFS bind 挂载不满足 initdb 的 0700 权限要求）', () => {
+    const s = resolvePgStorage('auto', 'win32', { pgdata: 'C:\\Users\\u\\.coagenthub\\pgdata', volumeName: 'v' });
+    assert.equal(s.mode, 'volume');
+    assert.equal(s.source, 'v');
+    assert.match(s.reason, /Windows|权限/);
+  });
+
+  it('可显式强制 bind 或 volume，覆盖平台自动判断', () => {
+    assert.equal(resolvePgStorage('bind', 'win32', { pgdata: 'C:\\x', volumeName: 'v' }).mode, 'bind');
+    assert.equal(resolvePgStorage('volume', 'linux', { pgdata: '/x', volumeName: 'v' }).mode, 'volume');
+  });
+});
