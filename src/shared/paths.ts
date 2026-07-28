@@ -25,6 +25,8 @@ export interface DataPaths {
   configFile: string;
   /** 守护进程运行时状态（pid / port / 启动时刻） */
   daemonStateFile: string;
+  /** 守护进程启动失败原因的结构化交接文件（见 daemon-entry.ts） */
+  daemonStartErrorFile: string;
   /** 守护进程日志（coagent daemon logs 读取此文件） */
   daemonLogFile: string;
 }
@@ -57,6 +59,7 @@ export function resolveDataPaths(options: ResolveDataPathsOptions = {}): DataPat
     logs: path.join(root, 'logs'),
     configFile: path.join(root, 'config.json'),
     daemonStateFile: path.join(root, 'daemon.json'),
+    daemonStartErrorFile: path.join(root, 'daemon-start-error.json'),
     daemonLogFile: path.join(root, 'logs', 'daemon.log'),
   };
 }

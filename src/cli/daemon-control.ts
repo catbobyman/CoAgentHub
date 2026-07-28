@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CoagentError } from '../shared/errors.js';
+import { CoagentError, ERROR_HTTP_STATUS, type ErrorCode } from '../shared/errors.js';
 import type { KernelConfig } from '../shared/config.js';
 import {
   clearDaemonState,
@@ -71,6 +71,46 @@ function resolveDaemonEntry(): { entry: string; isTypeScript: boolean } {
   throw new CoagentError('internal', '找不到守护进程入口文件 daemon-entry');
 }
 
+/** 守护进程日志行的形状：`<ISO 时间戳> [级别] 消息`（见 shared/logger.ts）。 */
+const LOG_LINE_PATTERN = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+\[(?:debug|info|warn|error)\]\s+(.*)$/;
+
+/** 从一行守护进程日志里取出人类可读的消息；不是日志行则返回 null。 */
+export function extractLogMessage(line: string): string | null {
+  const match = LOG_LINE_PATTERN.exec(line.trim());
+  return match ? (match[1] ?? '').trim() || null : null;
+}
+
+/** 取日志文件里最后一条可读消息，用作"守护进程当前在做什么"。 */
+export function latestLogMessage(logFile: string): string | null {
+  for (const line of readLogTail(logFile, 30).reverse()) {
+    const message = extractLogMessage(line);
+    if (message !== null) return message;
+  }
+  return null;
+}
+
+/** 等待超过这个时长后，文案要主动解释"为什么这么久"。 */
+const SLOW_START_HINT_MS = 30_000;
+
+/**
+ * 启动等待期间的进度文案。
+ *
+ * 存在的理由：首次启动要拉 PostgreSQL 镜像，在配了失效镜像加速器的机器上实测
+ * 可达数分钟。若 CLI 全程静默，用户无法区分"在拉镜像"和"卡死了"，多半会 Ctrl-C。
+ * 因此这里始终给出**已等待多久**（判断是否异常）与**当前在做什么**（转述守护进程
+ * 日志里的最新一步）。
+ */
+export function formatStartupProgress(elapsedMs: number, currentStep: string | null): string {
+  const seconds = Math.round(elapsedMs / 1000);
+  // 日志消息本身常以「…」结尾，直接拼会出现「……已等待」，先削掉
+  const head = (currentStep ?? '守护进程启动中').replace(/[….]+$/, '');
+  const slowHint =
+    elapsedMs >= SLOW_START_HINT_MS
+      ? '（首次启动需要拉取 PostgreSQL 镜像，耗时较长属正常）'
+      : '';
+  return `${head}…已等待 ${seconds} 秒${slowHint}`;
+}
+
 export interface StartDaemonOptions {
   config: KernelConfig;
   /** 等待守护进程就绪的上限；首次要拉 PG 镜像，默认给足 */
@@ -93,6 +133,12 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
   const onProgress = options.onProgress ?? (() => undefined);
 
   fs.mkdirSync(config.paths.logs, { recursive: true });
+  // 清掉上一次的失败交接文件，免得本次成功/失败读到过期原因
+  try {
+    fs.unlinkSync(config.paths.daemonStartErrorFile);
+  } catch {
+    /* 本来就没有，正常 */
+  }
   const logFd = fs.openSync(config.paths.daemonLogFile, 'a');
 
   const { entry, isTypeScript } = resolveDaemonEntry();
@@ -111,8 +157,10 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
   });
   child.unref();
 
-  const deadline = Date.now() + timeoutMs;
-  let announced = false;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  // 前 2 秒不吭声（正常启动就这么快，没必要刷屏），之后每 5 秒报一次活
+  let nextHeartbeat = startedAt + 2000;
 
   while (Date.now() < deadline) {
     // 子进程提前退出 = 启动失败，去日志里取出中文原因给用户，而不是干等超时
@@ -127,9 +175,16 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
       return probe.state;
     }
 
-    if (!announced && Date.now() - (deadline - timeoutMs) > 3000) {
-      announced = true;
-      onProgress('守护进程启动中（首次运行需要拉取 PostgreSQL 镜像，可能需要几分钟）…');
+    // 心跳：转述守护进程日志里的当前步骤 + 已等待时长。拉镜像那几分钟全靠它，
+    // 否则用户面对的是完全静默的终端。
+    if (Date.now() >= nextHeartbeat) {
+      nextHeartbeat = Date.now() + 5000;
+      onProgress(
+        formatStartupProgress(
+          Date.now() - startedAt,
+          latestLogMessage(config.paths.daemonLogFile),
+        ),
+      );
     }
     await new Promise((r) => setTimeout(r, 300));
   }
@@ -142,25 +197,55 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
   );
 }
 
+interface StartupErrorFile {
+  code?: string;
+  message?: string;
+  details?: Record<string, unknown> | null;
+}
+
+/** 读取并清除守护进程留下的结构化失败原因。读完即删，避免下次启动误读旧的。 */
+function takeStartupError(config: KernelConfig): StartupErrorFile | null {
+  const file = config.paths.daemonStartErrorFile;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as StartupErrorFile;
+    fs.unlinkSync(file);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+const KNOWN_ERROR_CODES = new Set(Object.keys(ERROR_HTTP_STATUS));
+
 /**
- * 守护进程启动失败时，从日志尾部提取最后一条中文错误说明。
+ * 守护进程启动失败时，还原它留下的中文错误说明。
  *
- * 目的：把"Docker 没起"这类前置依赖问题原样转述给用户，而不是让 CLI 只说
- * "子进程退出码 7"，更不是把 Node 堆栈甩出来。
+ * 目的：把"Docker 没起""镜像拉不动"这类前置依赖问题原样转述给用户，而不是让 CLI
+ * 只说"子进程退出码 7"，更不是把 Node 堆栈甩出来。
+ *
+ * 首选读结构化交接文件（daemon-entry.ts 写的），它保住了完整的多行文案与原始 code；
+ * 文件缺失时才回落到扫日志——注意日志回落必须把该条消息的后续行一并带上，
+ * 否则多行建议只会剩第一句。
  */
 function startupFailure(
   config: KernelConfig,
   exitInfo: { code: number | null; signal: string | null },
 ): CoagentError {
-  const tail = readLogTail(config.paths.daemonLogFile, 40);
-  const errorLine = [...tail]
-    .reverse()
-    .find((line) => line.includes('[error]') && line.includes('守护进程启动失败'));
+  const structured = takeStartupError(config);
+  if (structured?.message) {
+    const code =
+      structured.code !== undefined && KNOWN_ERROR_CODES.has(structured.code)
+        ? (structured.code as ErrorCode)
+        : 'internal';
+    return new CoagentError(code, `守护进程启动失败：${structured.message}`, {
+      details: {
+        ...(structured.details ?? {}),
+        logFile: config.paths.daemonLogFile,
+      },
+    });
+  }
 
-  const reason = errorLine
-    ? errorLine.slice(errorLine.indexOf('守护进程启动失败')).replace('守护进程启动失败：', '')
-    : null;
-
+  const reason = readStartupReasonFromLog(config.paths.daemonLogFile);
   // 退出码 7 = precondition_failed（见 shared/errors.ts）
   const code = exitInfo.code === 7 ? 'precondition_failed' : 'internal';
   return new CoagentError(
@@ -170,6 +255,25 @@ function startupFailure(
       : `守护进程启动失败（退出码 ${exitInfo.code ?? exitInfo.signal}）。详见日志：${config.paths.daemonLogFile}`,
     { details: { exitCode: exitInfo.code, logFile: config.paths.daemonLogFile } },
   );
+}
+
+/** 从日志里捞启动失败原因，含该条消息换行续写的后续行。 */
+export function readStartupReasonFromLog(logFile: string): string | null {
+  const tail = readLogTail(logFile, 60);
+  const index = tail.findLastIndex(
+    (line) => line.includes('[error]') && line.includes('守护进程启动失败'),
+  );
+  if (index < 0) return null;
+
+  const first = tail[index]!;
+  const head = first.slice(first.indexOf('守护进程启动失败')).replace('守护进程启动失败：', '');
+  // 后续行只要还不是新的日志行，就属于同一条多行消息
+  const continuation: string[] = [];
+  for (let i = index + 1; i < tail.length; i++) {
+    if (extractLogMessage(tail[i]!) !== null) break;
+    continuation.push(tail[i]!);
+  }
+  return [head, ...continuation].join('\n');
 }
 
 export function readLogTail(logFile: string, lines: number): string[] {

@@ -42,6 +42,18 @@ export interface RunningKernel {
   stop: () => Promise<void>;
 }
 
+/**
+ * 归一化"直连外部 PostgreSQL"的连接串：空串 / 纯空白一律视为未提供。
+ *
+ * 环境变量常以空串形态出现（`COAGENTHUB_PG_URL=` 或测试里显式置空），
+ * 而 `??` 挡不住空串。不归一化就会出现"选了 Docker 托管分支、却拿空串去连"的
+ * 撕裂状态，报出与真实原因无关的错误。
+ */
+export function normalizeExternalPgUrl(value: string | undefined | null): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 /** 把 pg.Pool 适配成内核的 Transactional 接口。 */
 function adaptPool(pool: pg.Pool): Transactional {
   return {
@@ -92,9 +104,14 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
   ensureConfigFile(config.paths);
 
   let pgContainer: string | null = null;
-  let connectionString = options.externalPostgresUrl ?? config.postgres.connectionString;
+  // 空串必须等同于"没给"：环境变量在 shell / CI / docker-compose 里经常是空值而非未定义，
+  // 而 `?? ` 只挡 null/undefined。此前这里用 ?? 取连接串、却用真值判断选分支，
+  // 结果是"走 Docker 托管容器，却拿空连接串去连"——pg 退化成连 Unix socket，
+  // 在 Windows 上报 EACCES，且错误信息与真实原因毫无关系。
+  const externalPostgresUrl = normalizeExternalPgUrl(options.externalPostgresUrl);
+  const connectionString = externalPostgresUrl ?? config.postgres.connectionString;
 
-  if (options.externalPostgresUrl) {
+  if (externalPostgresUrl) {
     logger.info(`使用外部 PostgreSQL（COAGENTHUB_PG_URL），跳过 Docker 容器托管`);
   } else {
     logger.info('正在确保 PostgreSQL 容器就绪…');
@@ -130,7 +147,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     const statusProviders: Record<string, () => unknown | Promise<unknown>> = {
       postgres: async () => ({
         container: pgContainer,
-        url: options.externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
+        url: externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
         ...(pgContainer ? await postgresStatus(pgContainer).catch(() => ({ state: 'unknown' })) : {}),
       }),
     };
@@ -160,7 +177,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       version,
       startedAt: new Date().toISOString(),
       pgContainer,
-      pgUrl: options.externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
+      pgUrl: externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
       logFile: config.paths.daemonLogFile,
     });
 

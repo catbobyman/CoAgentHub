@@ -6,6 +6,7 @@ import os from 'node:os';
 import {
   loadConfig,
   resolvePgStorage,
+  pgStorageFallbackNotice,
   ensureConfigFile,
   DEFAULT_PORT,
   FALLBACK_PG_PASSWORD,
@@ -108,15 +109,24 @@ describe('PG 数据卷策略 (SPEC §11: 数据卷 ~/.coagenthub/pgdata)', () =>
     assert.equal(s.source, '/home/u/.coagenthub/pgdata');
   });
 
-  it('Windows 平台 auto → 具名卷（NTFS bind 挂载不满足 initdb 的 0700 权限要求）', () => {
-    const s = resolvePgStorage('auto', 'win32', { pgdata: 'C:\\Users\\u\\.coagenthub\\pgdata', volumeName: 'v' });
-    assert.equal(s.mode, 'volume');
-    assert.equal(s.source, 'v');
-    assert.match(s.reason, /Windows|权限/);
+  it('Windows 平台 auto 同样落 ~/.coagenthub/pgdata（首要平台不该偏离 SPEC）', () => {
+    const s = resolvePgStorage('auto', 'win32', {
+      pgdata: 'C:\\Users\\u\\.coagenthub\\pgdata',
+      volumeName: 'v',
+    });
+    assert.equal(s.mode, 'bind', 'SPEC §11 与 01 票都要求数据卷落在 ~/.coagenthub/pgdata');
+    assert.equal(s.source, 'C:\\Users\\u\\.coagenthub\\pgdata');
   });
 
   it('可显式强制 bind 或 volume，覆盖平台自动判断', () => {
     assert.equal(resolvePgStorage('bind', 'win32', { pgdata: 'C:\\x', volumeName: 'v' }).mode, 'bind');
     assert.equal(resolvePgStorage('volume', 'linux', { pgdata: '/x', volumeName: 'v' }).mode, 'volume');
+  });
+
+  it('回退到具名卷时的说明要讲清数据去了哪、怎么找回来', () => {
+    const notice = pgStorageFallbackNotice('C:\\Users\\u\\.coagenthub\\pgdata', 'coagenthub-pgdata');
+    assert.match(notice, /coagenthub-pgdata/);
+    assert.match(notice, /docker volume inspect/, '要给用户一条能定位数据的命令');
+    assert.match(notice, /权限/);
   });
 });

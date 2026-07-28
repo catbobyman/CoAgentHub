@@ -1,7 +1,42 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { CoagentError } from '../../src/shared/errors.js';
-import { classifyDockerFailure } from '../../src/kernel/docker/docker-cli.js';
+import {
+  assertDockerAvailable,
+  classifyDockerFailure,
+  isDockerAvailable,
+} from '../../src/kernel/docker/docker-cli.js';
+
+describe('Docker 可用性前置检查', () => {
+  /**
+   * 回归：`docker info` 在守护进程连不上时**退出码仍是 0**（只把错误打到 stderr，
+   * ServerVersion 为空）。用它做前置检查等于没做——失败会拖到后面某条 docker 命令
+   * 才偶然暴露，错误文案也就跑偏了。检查必须以"真的问到了服务端版本"为准。
+   */
+  it('退出码 0 但拿不到服务端版本时，仍判定为 Docker 不可用', async () => {
+    const run = async () => ({
+      stdout: '\n',
+      stderr: 'error during connect: dial tcp 127.0.0.1:1: connectex: refused',
+      exitCode: 0,
+    });
+
+    await assert.rejects(
+      () => assertDockerAvailable(run),
+      (error: CoagentError) => {
+        assert.equal(error.code, 'precondition_failed');
+        assert.match(error.message, /Docker/);
+        return true;
+      },
+    );
+    assert.equal(await isDockerAvailable(run), false);
+  });
+
+  it('拿到服务端版本才算可用', async () => {
+    const run = async () => ({ stdout: '27.4.0\n', stderr: '', exitCode: 0 });
+    await assertDockerAvailable(run);
+    assert.equal(await isDockerAvailable(run), true);
+  });
+});
 
 describe('Docker 前置依赖错误归类 (01 票：报清晰错误而非堆栈)', () => {
   it('Docker CLI 不存在 → precondition_failed，提示去装 Docker Desktop', () => {

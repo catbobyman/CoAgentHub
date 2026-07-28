@@ -5,14 +5,17 @@
  * 重定向到 ~/.coagenthub/logs/daemon.log。不要在这里往 stdout 打结构化数据——
  * 这个进程的输出全是日志。
  */
-import { loadConfig } from '../shared/config.js';
+import fs from 'node:fs';
+import { bootstrapConfig, loadConfig } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
 import { toCoagentError } from '../shared/errors.js';
 import { startKernel } from './daemon.js';
 import { VERSION } from '../shared/version.js';
 
 async function main(): Promise<void> {
-  const config = loadConfig();
+  // 必须用 bootstrapConfig：口令要先落盘再拿去建容器，否则容器会被兜底口令初始化，
+  // 之后就再也连不上了（见 shared/config.ts 的注释）。
+  const config = bootstrapConfig();
   const logger = createLogger({ level: config.logLevel });
 
   logger.info(`CoAgenthub 守护进程启动中（版本 ${VERSION}，pid ${process.pid}）`);
@@ -52,6 +55,36 @@ async function main(): Promise<void> {
   });
 }
 
+/**
+ * 把启动失败原因结构化地交接给 CLI。
+ *
+ * 为什么不让 CLI 去解析日志：错误文案可以是多行的（比如拉镜像失败要列几条处置
+ * 建议），按行 grep 日志只会截到第一行，用户看到半句话。写一个小 JSON 文件
+ * 既保住完整文案，也保住 code —— CLI 据此给出稳定退出码，不必靠猜。
+ */
+function writeStartupError(error: ReturnType<typeof toCoagentError>): void {
+  try {
+    const paths = loadConfig().paths;
+    fs.mkdirSync(paths.root, { recursive: true });
+    fs.writeFileSync(
+      paths.daemonStartErrorFile,
+      JSON.stringify(
+        {
+          code: error.code,
+          message: error.message,
+          details: error.details ?? null,
+          pid: process.pid,
+          ts: new Date().toISOString(),
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+  } catch {
+    // 交接文件写不出来也不能盖掉真正的启动错误；CLI 会回落到读日志
+  }
+}
+
 main().catch((error) => {
   const coagentError = toCoagentError(error);
   const logger = createLogger();
@@ -60,5 +93,6 @@ main().catch((error) => {
   if (coagentError.code === 'internal') {
     logger.error('内部错误详情', error);
   }
+  writeStartupError(coagentError);
   process.exit(coagentError.exitCode);
 });

@@ -2,13 +2,20 @@ import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import { CoagentError } from './errors.js';
-import { resolveDataPaths, type DataPaths } from './paths.js';
+import { resolveDataPaths, ensureDataDirs, type DataPaths } from './paths.js';
 
 /** 内核默认监听端口。改动会破坏已有 CLI/GUI 书签，只在 major 版本改。 */
 export const DEFAULT_PORT = 7317;
 /** PostgreSQL 容器映射到宿主机的端口（避开本机可能已有的 5432）。 */
 export const DEFAULT_PG_HOST_PORT = 55432;
-export const DEFAULT_PG_IMAGE = 'postgres:16-alpine';
+/**
+ * PostgreSQL 镜像。
+ *
+ * 固定到具体大版本而不是 `postgres:alpine`：镜像 tag 漂移会让某天的 `docker pull`
+ * 悄悄换掉大版本，而 PG 数据目录跨大版本不兼容——用户的数据卷会直接起不来。
+ * 升级大版本必须是一次显式变更并配 pg_upgrade 方案。
+ */
+export const DEFAULT_PG_IMAGE = 'postgres:17-alpine';
 export const DEFAULT_PG_CONTAINER = 'coagenthub-postgres';
 export const DEFAULT_PG_VOLUME = 'coagenthub-pgdata';
 /** 仅在配置文件尚未生成时使用；ensureConfigFile 会立刻用随机口令替换它。 */
@@ -179,8 +186,8 @@ export function ensureConfigFile(paths: DataPaths): void {
       user: 'coagent',
       password: randomBytes(18).toString('base64url'),
       database: 'coagenthub',
-      // auto: Linux/macOS 用 ~/.coagenthub/pgdata，Windows 用 Docker 具名卷，
-      // 原因见 resolvePgStorage 注释。可改为 "bind" / "volume" 强制。
+      // auto: 各平台一律落 ~/.coagenthub/pgdata（见 resolvePgStorage）。
+      // 可改为 "bind" / "volume" 强制。
       storage: 'auto',
     },
   };
@@ -190,6 +197,27 @@ export function ensureConfigFile(paths: DataPaths): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }
+}
+
+/**
+ * 引导并加载配置：先把数据目录与 config.json 建好，再读。
+ *
+ * **顺序是有意义的，不要改回去。** PG 口令在容器 initdb 时被烤进数据卷，此后永远
+ * 只能用同一个口令连接。如果先 loadConfig（此时 config.json 尚不存在，口令取
+ * FALLBACK_PG_PASSWORD）再生成配置文件，容器就会被兜底口令初始化，而之后每次启动
+ * 都读盘上的随机口令去连——第二次 `coagent daemon start` 起就永远连不上。
+ *
+ * 凡是要拿 postgres.password 去建/连容器的调用方，一律用这个函数而不是 loadConfig。
+ */
+export function bootstrapConfig(options: LoadConfigOptions = {}): KernelConfig {
+  const env = options.env ?? process.env;
+  const home = options.home ?? os.homedir();
+  const paths = resolveDataPaths({ home, env });
+
+  ensureDataDirs(paths);
+  ensureConfigFile(paths);
+
+  return loadConfig(options);
 }
 
 export interface ResolvedPgStorage {
@@ -203,20 +231,23 @@ export interface ResolvedPgStorage {
 /**
  * 决定 PG 数据卷落在哪。
  *
- * SPEC §11 写的是"数据卷 ~/.coagenthub/pgdata"，在 Linux/macOS 上照做即可。
- * 但 Windows 上把 NTFS 目录 bind 挂进 Linux 容器，走的是 Docker Desktop 的
- * 9p/drvfs 转换层：文件权限恒为 0777 且 chmod 无效，而 initdb 强制要求数据目录
- * 权限为 0700，直接失败（"data directory has group or world access"）。
- * Windows 是首要目标平台，因此 auto 在 win32 上选 Docker 具名卷。
- * 用户可用 postgres.storage 强制覆盖。
+ * SPEC §11 与 01 票都明确要求"数据卷 ~/.coagenthub/pgdata"，因此 auto 一律选 bind，
+ * **含 Windows**——用户的数据要在他自己看得见、备份得了的地方。
+ *
+ * 关于 Windows 的历史顾虑：把 NTFS 目录 bind 挂进 Linux 容器曾因权限转换层导致
+ * initdb 失败（要求数据目录 0700，而挂载点恒为 0777）。这一点在当前 Docker Desktop
+ * 的 WSL2 后端上已不成立——实测 initdb 正常完成、数据文件确实落在宿主目录、
+ * 容器重启后数据完好。但仍有后端组合（如旧的 Hyper-V + CIFS）会踩到，
+ * 所以 ensurePostgres 保留了"bind 失败则自动回退具名卷并告知用户"的兜底路径。
+ *
+ * 用户可用 postgres.storage 强制 bind / volume 覆盖自动判断。
  */
 export function resolvePgStorage(
   mode: PgStorageMode,
   platform: NodeJS.Platform | string,
   locations: { pgdata: string; volumeName: string },
 ): ResolvedPgStorage {
-  const effective: 'bind' | 'volume' =
-    mode === 'auto' ? (platform === 'win32' ? 'volume' : 'bind') : mode;
+  const effective: 'bind' | 'volume' = mode === 'auto' ? 'bind' : mode;
 
   if (effective === 'bind') {
     return {
@@ -229,10 +260,17 @@ export function resolvePgStorage(
     mode: 'volume',
     source: locations.volumeName,
     reason:
-      platform === 'win32' && mode === 'auto'
-        ? `PostgreSQL 数据落在 Docker 具名卷 ${locations.volumeName}` +
-          `（Windows 上 NTFS 目录 bind 挂载无法满足 initdb 的 0700 权限要求；` +
-          `如需强制使用 ${locations.pgdata}，在 config.json 设 postgres.storage = "bind"）`
-        : `PostgreSQL 数据落在 Docker 具名卷 ${locations.volumeName}`,
+      `PostgreSQL 数据落在 Docker 具名卷 ${locations.volumeName}` +
+      `（如需改回宿主目录 ${locations.pgdata}，在 config.json 设 postgres.storage = "bind"）`,
   };
+}
+
+/** bind 挂载失败回退到具名卷时的说明文案，供日志与 CLI 转述。 */
+export function pgStorageFallbackNotice(pgdata: string, volumeName: string): string {
+  return (
+    `宿主目录 ${pgdata} 的 bind 挂载无法满足 PostgreSQL 初始化对数据目录权限（0700）的要求，` +
+    `已自动改用 Docker 具名卷 ${volumeName} 存放数据。` +
+    `这通常出现在非 WSL2 的 Docker Desktop 后端上；` +
+    `数据可用 \`docker volume inspect ${volumeName}\` 定位，功能不受影响。`
+  );
 }

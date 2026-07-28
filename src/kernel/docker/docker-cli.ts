@@ -121,18 +121,53 @@ export function runDocker(
   });
 }
 
+type DockerCommandRunner = (
+  args: string[],
+  options?: RunDockerOptions,
+) => Promise<RawDockerResult>;
+
 /**
  * 前置依赖检查：Docker CLI 存在且守护进程可达。
  * 守护进程启动时第一个调用它，失败即中止并把中文原因打给用户。
+ *
+ * 用 `docker version` 而不是 `docker info`：后者在守护进程连不上时**退出码仍为 0**，
+ * 只把 "error during connect" 打到 stderr 并把 ServerVersion 留空——拿它当前置检查
+ * 等于没检查，故障会拖到后续某条 docker 命令才偶然暴露，用户看到的错误也就答非所问。
+ * 另外还要求真的解析出非空版本号，双保险。
  */
-export async function assertDockerAvailable(): Promise<void> {
-  await runDocker(['info', '--format', '{{.ServerVersion}}'], { timeoutMs: 30_000 });
+export async function assertDockerAvailable(
+  run: DockerCommandRunner = runDocker,
+): Promise<void> {
+  const result = await run(['version', '--format', '{{.Server.Version}}'], {
+    timeoutMs: 30_000,
+    allowFailure: true,
+  });
+
+  if (result.exitCode !== 0) {
+    throw classifyDockerFailure({
+      kind: 'exit',
+      code: result.exitCode,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    });
+  }
+  if (result.stdout.trim() === '') {
+    throw classifyDockerFailure({
+      kind: 'exit',
+      code: 1,
+      stdout: result.stdout,
+      // 有些版本这种情况下 stderr 也是空的，补一句让归类逻辑能落到"连不上"分支
+      stderr: result.stderr.trim() === '' ? 'cannot connect to the docker daemon' : result.stderr,
+    });
+  }
 }
 
 /** 检查 Docker 是否可用，返回布尔而不抛错，用于 status 类只读命令。 */
-export async function isDockerAvailable(): Promise<boolean> {
+export async function isDockerAvailable(
+  run: DockerCommandRunner = runDocker,
+): Promise<boolean> {
   try {
-    await assertDockerAvailable();
+    await assertDockerAvailable(run);
     return true;
   } catch {
     return false;
