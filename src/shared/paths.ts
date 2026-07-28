@@ -19,6 +19,13 @@ export interface DataPaths {
   tasks: string;
   /** git worktree 挂载点根（SPEC §8.4） */
   worktrees: string;
+  /**
+   * 适配器的临时文件（注入给 CLI 的提示词、MCP 配置）。
+   *
+   * 之所以要落盘而不是塞进命令行：Windows 上 npm 垫片要经 cmd.exe，
+   * argv 里的元字符没法安全转义（见 kernel/adapters/spawn.ts）。
+   */
+  agentScratch: string;
   /** 日志目录 */
   logs: string;
   /** 主配置文件 */
@@ -56,6 +63,7 @@ export function resolveDataPaths(options: ResolveDataPathsOptions = {}): DataPat
     teams: path.join(root, 'teams'),
     tasks: path.join(root, 'tasks'),
     worktrees: path.join(root, 'worktrees'),
+    agentScratch: path.join(root, 'agent-scratch'),
     logs: path.join(root, 'logs'),
     configFile: path.join(root, 'config.json'),
     daemonStateFile: path.join(root, 'daemon.json'),
@@ -72,6 +80,7 @@ export function ensureDataDirs(paths: DataPaths): void {
     paths.teams,
     paths.tasks,
     paths.worktrees,
+    paths.agentScratch,
     paths.logs,
   ]) {
     fs.mkdirSync(dir, { recursive: true });

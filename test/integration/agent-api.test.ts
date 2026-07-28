@@ -1,0 +1,213 @@
+import { describe, it, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createTestDb, type TestDb } from '../helpers/db.js';
+import { removeTempDir } from '../helpers/tmpdir.js';
+import { EventLog } from '../../src/kernel/events/event-log.js';
+import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
+import { AgentSupervisor } from '../../src/kernel/agents/supervisor.js';
+import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
+
+/**
+ * `/api/agents` 的契约：字段命名（小驼峰）与严格校验。
+ *
+ * 与 01 号票的 api-strictness 同一条纪律，理由也一样：一个被静默忽略的过滤参数
+ * 会让投影退化成全量返回，看起来一切正常却把别的对象的数据混进来。
+ * Agent 这组端点尤其要紧——`state` 拼错就会把已停用的 Agent 也列出来派工。
+ */
+
+const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
+const FAKE_CLI = path.join(ROOT, 'test', 'helpers', 'fake-claude-cli.mjs');
+
+let harness: TestDb;
+let server: ApiServer;
+let supervisor: AgentSupervisor;
+let base: string;
+let workDir: string;
+let scratchDir: string;
+
+before(async () => {
+  harness = await createTestDb();
+  workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-api-cwd-'));
+  scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-api-scratch-'));
+
+  const eventLog = new EventLog(harness.db);
+  supervisor = new AgentSupervisor({
+    db: harness.db,
+    eventLog,
+    registry: createAdapterRegistry({
+      scratchDir,
+      claudeCode: {
+        command: process.execPath,
+        commandArgs: [FAKE_CLI],
+        env: { ...process.env, COAGENT_FAKE_BEHAVIOR: '{}' },
+      },
+    }),
+    settings: { maxResumeRetries: 1, resumeBackoffMs: 20 },
+  });
+  server = createApiServer({ eventLog, version: '0.1.0-test', supervisor });
+  const { port } = await server.listen({ host: '127.0.0.1', port: 0 });
+  base = `http://127.0.0.1:${port}`;
+});
+
+after(async () => {
+  await supervisor?.stopAll().catch(() => undefined);
+  await server?.close();
+  await harness?.close();
+  removeTempDir(workDir);
+  removeTempDir(scratchDir);
+});
+
+beforeEach(async () => {
+  await supervisor.stopAll().catch(() => undefined);
+  await harness.db.query('TRUNCATE agents');
+  await harness.db.query('TRUNCATE events RESTART IDENTITY');
+});
+
+const post = (path: string, body?: unknown) =>
+  fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+
+const json = async (res: Response | Promise<Response>): Promise<any> => (await res).json();
+
+async function createAgent(name = 'w1', overrides: Record<string, unknown> = {}) {
+  return post('/api/agents', { name, vendor: 'claude-code', cwd: workDir, ...overrides });
+}
+
+describe('/api/agents 写入端的严格校验', () => {
+  it('创建成功返回 201 与小驼峰字段', async () => {
+    const res = await createAgent();
+    assert.equal(res.status, 201);
+    const body: any = await res.json();
+    assert.match(body.id, /^agt_/);
+    assert.equal(body.sessionEstablished, false);
+    assert.ok('resumeAttempts' in body, '字段名一律小驼峰');
+    assert.ok(!('session_id' in body), '线上 JSON 不该出现下划线字段名');
+  });
+
+  it('下划线写法被拒并直接给出正确的小驼峰写法', async () => {
+    const body = await json(
+      post('/api/agents', { name: 'x', vendor: 'claude-code', cwd: workDir, team_id: 'tem_1' }),
+    );
+    assert.equal(body.error.code, 'invalid_request');
+    assert.match(body.error.message, /teamId/);
+  });
+
+  it('未知字段被拒而不是静默忽略', async () => {
+    const res = await createAgent('y', { sandbox: true });
+    assert.equal(res.status, 400);
+    const body: any = await res.json();
+    assert.match(body.error.message, /未知字段.*sandbox/);
+  });
+
+  it('未实现的厂商被显式拒绝，不静默回退到 Claude Code', async () => {
+    // 静默回退最坏：用户以为自己在跑 Codex Worker，实际在烧 Claude 的额度
+    const res = await createAgent('z', { vendor: 'codex' });
+    assert.equal(res.status, 400);
+    const body: any = await res.json();
+    assert.match(body.error.message, /暂不支持|claude-code/);
+  });
+
+  it('厂商值不在枚举里时报参数错误', async () => {
+    const res = await createAgent('z2', { vendor: 'gpt-cli' });
+    assert.equal(res.status, 400);
+  });
+
+  it('工作目录不存在时报前置依赖错误（会话按目录作用域）', async () => {
+    const res = await createAgent('z3', { cwd: path.join(workDir, '并不存在') });
+    assert.equal(res.status, 412);
+    const body: any = await res.json();
+    assert.match(body.error.message, /工作目录不存在/);
+  });
+
+  it('重名报 409 conflict', async () => {
+    await createAgent('dup');
+    const res = await createAgent('dup');
+    assert.equal(res.status, 409);
+    assert.equal(((await res.json()) as any).error.code, 'conflict');
+  });
+});
+
+describe('/api/agents 查询端的严格校验', () => {
+  it('未知查询参数被拒（拼错的过滤器会让投影退化成全量）', async () => {
+    const res = await fetch(`${base}/api/agents?status=active`);
+    assert.equal(res.status, 400);
+    const body: any = await res.json();
+    assert.match(body.error.message, /未知字段.*status/);
+  });
+
+  it('state 取值不在枚举里时报错', async () => {
+    const res = await fetch(`${base}/api/agents?state=running`);
+    assert.equal(res.status, 400);
+  });
+
+  it('按 state 过滤生效', async () => {
+    await createAgent('a1');
+    await createAgent('a2', { autoStart: false });
+    const active = await json(fetch(`${base}/api/agents?state=active`));
+    const sleeping = await json(fetch(`${base}/api/agents?state=sleeping`));
+    assert.deepEqual(
+      active.agents.map((a: any) => a.name),
+      ['a1'],
+    );
+    assert.deepEqual(
+      sleeping.agents.map((a: any) => a.name),
+      ['a2'],
+    );
+  });
+
+  it('找不到的 Agent 返回 404 与专用错误码 agent_not_found', async () => {
+    const res = await fetch(`${base}/api/agents/agt_nope`);
+    assert.equal(res.status, 404);
+    assert.equal(((await res.json()) as any).error.code, 'agent_not_found');
+  });
+
+  it('logs 是事件日志按 agentId 的投影，且沿用同一套查询参数校验', async () => {
+    const created: any = await (await createAgent('logsub')).json();
+    const bad = await fetch(`${base}/api/agents/logsub/logs?agentId=${created.id}`);
+    assert.equal(bad.status, 400, 'agentId 由路径决定，不该再从查询串接受');
+
+    const body = await json(fetch(`${base}/api/agents/logsub/logs?limit=10`));
+    assert.equal(body.agentId, created.id);
+    assert.ok(
+      body.events.every((e: any) => e.agentId === created.id),
+      '投影必须只含这个 Agent 的事件',
+    );
+  });
+});
+
+describe('/api/agents 消息端', () => {
+  it('空消息被拒', async () => {
+    await createAgent('m1');
+    const res = await post('/api/agents/m1/messages', { text: '' });
+    assert.equal(res.status, 400);
+  });
+
+  it('未知字段被拒', async () => {
+    await createAgent('m2');
+    const res = await post('/api/agents/m2/messages', { text: 'hi', priority: 'high' });
+    assert.equal(res.status, 400);
+    assert.match(((await res.json()) as any).error.message, /未知字段.*priority/);
+  });
+
+  it('投递成功返回 202', async () => {
+    await createAgent('m3');
+    const res = await post('/api/agents/m3/messages', { text: '你好' });
+    assert.equal(res.status, 202);
+    assert.equal(((await res.json()) as any).accepted, true);
+  });
+
+  it('无参端点也拒绝多余请求体字段', async () => {
+    await createAgent('m4');
+    const res = await post('/api/agents/m4/sleep', { force: true });
+    assert.equal(res.status, 400);
+    // 与其他端点同一句式：无参端点也走 zod strict，提示措辞全站一致
+    assert.match(((await res.json()) as any).error.message, /未知字段.*force/);
+  });
+});

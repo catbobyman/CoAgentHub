@@ -8,6 +8,8 @@ import { EventLog } from './events/event-log.js';
 import { KERNEL_EVENT_TYPES } from './events/types.js';
 import { ensurePostgres, postgresStatus } from './docker/postgres.js';
 import { createApiServer, type ApiServer } from './api/server.js';
+import { createAdapterRegistry } from './adapters/registry.js';
+import { AgentSupervisor } from './agents/supervisor.js';
 import { writeDaemonState, clearDaemonState } from './daemon-state.js';
 
 export interface StartKernelOptions {
@@ -35,6 +37,8 @@ export interface RunningKernel {
   db: Transactional;
   eventLog: EventLog;
   api: ApiServer;
+  /** Agent 进程监督者（SPEC §6）；03 号票的 Worker 循环挂在它上面 */
+  supervisor: AgentSupervisor;
   host: string;
   port: number;
   /** 供 /api/status 汇报的附加信息；后续模块自行注册 */
@@ -146,7 +150,38 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     }
 
     const eventLog = new EventLog(db, (error) => logger.error('事件订阅者抛错', error));
+
+    // per-CLI 适配器与进程监督者（SPEC §6）。三家 CLI 的差异全被 registry 吸收，
+    // 内核这一层只认厂商中立的会话与归一化事件。
+    const registry = createAdapterRegistry({
+      scratchDir: config.paths.agentScratch,
+      claudeCode: {
+        command: config.agents.vendors.claudeCode.command,
+        commandArgs: config.agents.vendors.claudeCode.commandArgs,
+        settingSources: config.agents.vendors.claudeCode.settingSources,
+      },
+      onLog: (message) => logger.info(message),
+    });
+    const supervisor = new AgentSupervisor({
+      db,
+      eventLog,
+      registry,
+      settings: {
+        maxResumeRetries: config.agents.maxResumeRetries,
+        resumeBackoffMs: config.agents.resumeBackoffMs,
+        defaultPermission: { mode: config.agents.permissionMode },
+        defaultModelByVendor: { 'claude-code': config.agents.vendors.claudeCode.model },
+      },
+      onLog: (message) => logger.info(message),
+      onError: (error) => logger.error('Agent 监督者出错', error),
+    });
+
     const statusProviders: Record<string, () => unknown | Promise<unknown>> = {
+      agents: async () => ({
+        ...supervisor.status(),
+        vendors: registry.vendors(),
+        total: (await supervisor.list()).length,
+      }),
       postgres: async () => ({
         container: pgContainer,
         url: externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
@@ -161,6 +196,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     const api = createApiServer({
       eventLog,
       version,
+      supervisor,
       statusProviders,
       onError: (error) => logger.error('API 内部错误', error),
       onStopRequest: async () => {
@@ -169,6 +205,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       },
     });
     cleanup.push(() => api.close());
+    cleanup.push(() => supervisor.stopAll());
 
     const address = await api.listen({ host: config.host, port: config.port });
     logger.info(`内核 API 监听于 http://${address.host}:${address.port}`);
@@ -192,6 +229,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       db,
       eventLog,
       api,
+      supervisor,
       host: address.host,
       port: address.port,
       statusProviders,
@@ -203,6 +241,9 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
           .append({ type: KERNEL_EVENT_TYPES.daemonStopping, payload: { pid: process.pid } })
           .catch(() => undefined);
         await api.close().catch((e) => logger.error('关闭 API 失败', e));
+        // Agent 子进程必须在关连接池之前停干净：留下的 CLI 进程会变成孤儿，
+        // 而且监督者还在往库里写事件——顺序反了停机会挂住。
+        await supervisor.stopAll().catch((e) => logger.error('停止 Agent 进程失败', e));
         await pool.end().catch((e) => logger.error('关闭数据库连接池失败', e));
         clearDaemonState(config.paths);
         logger.info('守护进程已停止');

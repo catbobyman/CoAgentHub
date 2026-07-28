@@ -1,0 +1,284 @@
+import path from 'node:path';
+import type { Command } from 'commander';
+import { CoagentError, EXIT_OK } from '../shared/errors.js';
+import { parseTargetRef } from '../shared/ids.js';
+import type { KernelEvent } from '../kernel/events/types.js';
+import { printProgress, printResult, printStreamItem, runCommand, type OutputOptions } from './output.js';
+import { addScriptOptions, resolveAutoStart, scriptOptions } from './options.js';
+import { renderAgentDetail, renderAgentTable, renderEventLine, type AgentView } from './agent-render.js';
+import { watchEvents } from './watch.js';
+import type { ApiClient } from './api-client.js';
+import type { DaemonState } from '../kernel/daemon-state.js';
+
+/**
+ * `coagent agent …` / `say` / `watch` 的命令面（SPEC §13）。
+ *
+ * 沿用 01 号票的 CLI 纪律：每个命令经 runCommand 包裹、输出一律走 output.ts、
+ * 访问内核一律经 api-client。这里不含任何业务逻辑——判断都在内核里，
+ * CLI 只做参数解析与渲染。
+ */
+
+export interface AgentCommandContext {
+  /** 保证守护进程在跑，并给出访问内核的客户端与守护状态。 */
+  connect: (
+    out: OutputOptions,
+    autoStart: boolean,
+  ) => Promise<{ client: ApiClient; state: DaemonState }>;
+}
+
+interface AgentListResponse {
+  agents: AgentView[];
+  count: number;
+}
+
+interface AgentLogsResponse {
+  agentId: string;
+  events: KernelEvent[];
+  count: number;
+}
+
+/**
+ * 解析 `agent:<id 或名称>` 目标。
+ *
+ * 也接受不带前缀的裸名称——`coagent say agent:foo` 与 `coagent agent show foo`
+ * 两种写法在同一个 CLI 里共存，强求前缀只会让人反复试错。
+ * 但**前缀写错了必须报错**（如 `task:foo` 传给 say agent 的位置），
+ * 那是拼错而不是简写，静默当成名称会让人以为消息发出去了。
+ */
+export function resolveAgentRef(raw: string): string {
+  if (!raw.includes(':')) return raw;
+  const target = parseTargetRef(raw);
+  if (target.type !== 'agent') {
+    throw new CoagentError(
+      'invalid_request',
+      `这里只接受 agent 目标，实得 "${raw}"。其他对象类型的 say/watch 由后续版本提供。`,
+      { details: { ref: raw, type: target.type } },
+    );
+  }
+  return target.id;
+}
+
+function encodeRef(ref: string): string {
+  return encodeURIComponent(ref);
+}
+
+export function registerAgentCommands(program: Command, ctx: AgentCommandContext): void {
+  const { connect } = ctx;
+
+  const agent = program.command('agent').description('Agent 管理（create / list / show / logs / sleep / wake）');
+
+  addScriptOptions(agent.command('create'))
+    .description('注册一个 CLI Agent 并拉起常驻进程')
+    .argument('<名称>', '便利别名，可用于 `coagent say agent:<名称>`')
+    .option('--vendor <厂商>', 'CLI 厂商：claude-code', 'claude-code')
+    .option('--cwd <目录>', 'Agent 的工作目录；会话按此目录作用域，resume 必回这里', '.')
+    .option('--role <角色>', 'manager / leader / worker', 'worker')
+    .option('--model <模型>', '指定模型，默认用 CLI 自己的默认')
+    .option('--prompt <提示词>', '追加到 CLI 默认系统提示词之后的身份提示词')
+    .option('--no-start', '只登记不拉起进程（建成休眠态，来消息时再唤醒）')
+    .action(async (name: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const opts = command.opts();
+        const { client } = await connect(out, resolveAutoStart(command));
+        printProgress(`正在拉起 ${opts.vendor} Agent「${name}」…`, out);
+
+        const created = await client.post<AgentView>('/api/agents', {
+          name,
+          vendor: opts.vendor,
+          // 相对路径在这里就地解析成绝对路径：cwd 要落库供日后 resume 用
+          // （SPEC §2 约束 4），存相对路径的话内核换个工作目录就找不着了。
+          cwd: path.resolve(String(opts.cwd)),
+          role: opts.role,
+          ...(opts.model ? { model: opts.model } : {}),
+          ...(opts.prompt ? { systemPrompt: opts.prompt } : {}),
+          autoStart: opts.start !== false,
+        });
+
+        printResult(
+          created,
+          () =>
+            `Agent 已创建。\n${renderAgentDetail(created)}\n\n` +
+            `跟它说话：coagent say agent:${created.name} "..."\n` +
+            `旁听它干活：coagent watch agent:${created.name}`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(agent.command('list'))
+    .description('列出全部 Agent')
+    .option('--state <状态>', '按状态过滤：active / sleeping / disabled / error')
+    .option('--vendor <厂商>', '按 CLI 厂商过滤')
+    .action(async (_options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const opts = command.opts();
+        const { client } = await connect(out, resolveAutoStart(command));
+        const params = new URLSearchParams();
+        if (opts.state) params.set('state', String(opts.state));
+        if (opts.vendor) params.set('vendor', String(opts.vendor));
+        const query = params.toString();
+        const body = await client.get<AgentListResponse>(`/api/agents${query ? `?${query}` : ''}`);
+        printResult(body, () => renderAgentTable(body.agents), out);
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(agent.command('show'))
+    .description('查看单个 Agent 的详情')
+    .argument('<Agent>', 'id 或名称')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const { client } = await connect(out, resolveAutoStart(command));
+        const found = await client.get<AgentView>(`/api/agents/${encodeRef(resolveAgentRef(ref))}`);
+        printResult(found, () => renderAgentDetail(found), out);
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(agent.command('logs'))
+    .description('输出该 Agent 的事件流历史')
+    .argument('<Agent>', 'id 或名称')
+    .option('-n, --lines <条数>', '最多输出多少条事件', '50')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const limit = Number(command.opts().lines);
+        if (!Number.isInteger(limit) || limit < 1) {
+          throw new CoagentError('invalid_request', `--lines 必须是正整数，实得 "${command.opts().lines}"`);
+        }
+        const { client } = await connect(out, resolveAutoStart(command));
+        const body = await client.get<AgentLogsResponse>(
+          `/api/agents/${encodeRef(resolveAgentRef(ref))}/logs?limit=${limit}&order=desc`,
+        );
+        // 服务端按 desc 取最近 N 条，展示时翻回时间顺序（和 `daemon logs` 一样从旧到新读）
+        const events = [...body.events].reverse();
+        printResult(
+          { ...body, events },
+          () =>
+            events.length === 0
+              ? '该 Agent 还没有事件。'
+              : events.map(renderEventLine).join('\n'),
+          { ...out, quiet: false },
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(agent.command('sleep'))
+    .description('优雅休眠：停掉进程但保留会话，来消息时自动唤醒')
+    .argument('<Agent>', 'id 或名称')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const { client } = await connect(out, resolveAutoStart(command));
+        const updated = await client.post<AgentView>(
+          `/api/agents/${encodeRef(resolveAgentRef(ref))}/sleep`,
+        );
+        printResult(updated, () => `Agent「${updated.name}」已休眠，会话已存档，来消息会自动唤醒。`, out);
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(agent.command('wake'))
+    .description('唤醒 Agent 并 resume 原会话；异常态的 Agent 也从这里恢复')
+    .argument('<Agent>', 'id 或名称')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const { client } = await connect(out, resolveAutoStart(command));
+        const updated = await client.post<AgentView>(
+          `/api/agents/${encodeRef(resolveAgentRef(ref))}/wake`,
+        );
+        printResult(updated, () => `Agent「${updated.name}」已唤醒。\n${renderAgentDetail(updated)}`, out);
+        return EXIT_OK;
+      });
+    });
+
+  // -------------------------------------------------------------------------
+  // say / watch
+  // -------------------------------------------------------------------------
+
+  addScriptOptions(program.command('say'))
+    .description('给目标发一条消息（当前支持 agent:<id 或名称>）')
+    .argument('<目标>', '形如 agent:worker-1')
+    .argument('<消息>', '消息正文')
+    .option('--interrupt', '立即打断当前回合（默认排队，回合结束后注入）')
+    .action(async (target: string, text: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const { client } = await connect(out, resolveAutoStart(command));
+        const result = await client.post<{ agentId: string; state: string }>(
+          `/api/agents/${encodeRef(resolveAgentRef(target))}/messages`,
+          { text, ...(command.opts().interrupt ? { interrupt: true } : {}) },
+        );
+        printResult(
+          result,
+          () => `消息已投递给 ${target}。用 \`coagent watch ${target}\` 看它怎么回。`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(program.command('watch'))
+    .description('实时旁听目标的事件流（Ctrl-C 结束）')
+    .argument('<目标>', '形如 agent:worker-1')
+    .option('--since <游标>', '从该 seq 之后补投历史；给 0 则从头看起')
+    .option('--jsonl', '每行一个 JSON 事件（脚本协议）')
+    .option('--max-events <条数>', '收满这么多条就退出，便于脚本化')
+    .option('--timeout <秒>', '最多监听这么久后退出')
+    .action(async (target: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const opts = command.opts();
+        const jsonl = Boolean(opts.jsonl);
+        const { client, state } = await connect(out, resolveAutoStart(command));
+
+        // 先解析目标：Agent 不存在时应当立刻报 agent_not_found（退出码 3），
+        // 而不是订阅一条永远不会有事件的流然后干等。
+        const found = await client.get<AgentView>(`/api/agents/${encodeRef(resolveAgentRef(target))}`);
+
+        const since = opts.since === undefined ? undefined : Number(opts.since);
+        if (since !== undefined && (!Number.isInteger(since) || since < 0)) {
+          throw new CoagentError('invalid_request', `--since 必须是非负整数，实得 "${opts.since}"`);
+        }
+        const maxEvents = opts.maxEvents === undefined ? undefined : Number(opts.maxEvents);
+        if (maxEvents !== undefined && (!Number.isInteger(maxEvents) || maxEvents < 1)) {
+          throw new CoagentError('invalid_request', `--max-events 必须是正整数，实得 "${opts.maxEvents}"`);
+        }
+        const timeoutSec = opts.timeout === undefined ? undefined : Number(opts.timeout);
+        if (timeoutSec !== undefined && (!Number.isFinite(timeoutSec) || timeoutSec <= 0)) {
+          throw new CoagentError('invalid_request', `--timeout 必须是正数秒数，实得 "${opts.timeout}"`);
+        }
+
+        printProgress(`正在监听 agent:${found.name} 的事件流，Ctrl-C 结束…`, out);
+
+        const controller = new AbortController();
+        const onSigint = (): void => controller.abort();
+        process.once('SIGINT', onSigint);
+
+        try {
+          await watchEvents({
+            state,
+            filter: { agentId: found.id },
+            since,
+            maxEvents,
+            ...(timeoutSec !== undefined ? { timeoutMs: timeoutSec * 1000 } : {}),
+            signal: controller.signal,
+            onEvent: (event) => {
+              // 事件是"结果"，走 stdout（SPEC §13），这样 `coagent watch … --jsonl | jq` 成立
+              if (jsonl || out.json) process.stdout.write(JSON.stringify(event) + '\n');
+              else process.stdout.write(renderEventLine(event) + '\n');
+            },
+          });
+        } finally {
+          process.removeListener('SIGINT', onSigint);
+        }
+        return EXIT_OK;
+      });
+    });
+}

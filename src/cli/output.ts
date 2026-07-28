@@ -23,6 +23,17 @@ export function printResult(data: unknown, human: () => string, options: OutputO
   process.stdout.write(human() + '\n');
 }
 
+/**
+ * 流式结果里的一条（`watch` 的事件、`logs` 的一行）。
+ *
+ * 与 printResult 的差别只在 `--quiet`：**流式结果不被 quiet 压制**。
+ * 理由与 `daemon logs` 一样——这些行本身就是用户要的东西，压掉它命令就什么也不做了；
+ * `--quiet` 的含义是"少说废话"，不是"别干活"。JSON 形态优先，便于 `| jq`。
+ */
+export function printStreamItem(data: unknown, human: () => string, options: OutputOptions): void {
+  process.stdout.write((options.json ? JSON.stringify(data) : human()) + '\n');
+}
+
 /** 进度/提示信息，永远走 stderr。 */
 export function printProgress(message: string, options: OutputOptions = {}): void {
   if (options.quiet || options.json) return;

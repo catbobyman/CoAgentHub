@@ -68,4 +68,56 @@ CREATE INDEX events_type_seq_idx         ON events (type, seq);
 CREATE INDEX events_ts_idx               ON events (ts);
 `,
   },
+  {
+    version: '002_agents',
+    sql: `
+-- Agent 注册表（SPEC §6：生命周期三态 + 会话存档）。
+--
+-- 为什么这里破例建表而不是只加事件类型：Agent 有**必须可查询的当前态**
+-- （现在是不是活的、会话 id 是哪个、工作目录在哪），内核每次唤醒/续接都要读它，
+-- 而从事件流里折叠出当前态既慢又容易与真相分叉。这与任务状态机是同一类破例。
+-- 状态**变更**仍然全部产生事件，事件日志依旧是变更历史的单点真相。
+CREATE TABLE agents (
+  id            TEXT        PRIMARY KEY,
+  -- 名称是便利别名（SPEC §13：名称仅作便利别名），唯一以免 say agent:<name> 有歧义
+  name          TEXT        NOT NULL UNIQUE,
+  -- CLI 厂商：claude-code / codex / kimi。刻意用 TEXT，12/14 号票接入不需要迁移。
+  vendor        TEXT        NOT NULL,
+  -- manager / leader / worker（SPEC §5 三层）。02 号票只用 worker，04/06 号票铺开。
+  role          TEXT        NOT NULL DEFAULT 'worker',
+
+  -- **SPEC §2 约束 4：会话按项目目录作用域，resume 必须回原 cwd。**
+  -- 所以工作目录是持久化字段而不是每次现算——它是恢复上下文的必要条件之一。
+  cwd           TEXT        NOT NULL,
+
+  -- active / sleeping / disabled（SPEC §6 三态）+ error。
+  -- error 是"监督重试耗尽"的终态：无进程且不自动唤醒，须人工处理。
+  -- 它在语义上是 Sleeping 的一个需人工介入的变体；10 号票补全三态时可决定是否折叠。
+  state         TEXT        NOT NULL DEFAULT 'sleeping',
+
+  -- CLI 侧的会话 id。由内核**先定死再拉进程**（见 adapters/types.ts SessionStart 注释）：
+  -- Claude Code 的 system/init 晚于首条消息才发，靠回报取 id 会在早期崩溃时丢掉续接能力。
+  session_id    TEXT,
+  -- 该会话是否已被 CLI 真正建立过。决定下次是 --resume 还是以此 id 开新会话。
+  session_established BOOLEAN NOT NULL DEFAULT false,
+
+  model         TEXT,
+  system_prompt TEXT,
+
+  -- 关联字段，与 events 表同名同义，便于把 Agent 的事件投影到团队/项目视图
+  team_id       TEXT,
+  project_id    TEXT,
+
+  -- 连续 resume 重试次数；回合成功即清零，超过上限则置 error（SPEC §6 监督）
+  resume_attempts INTEGER   NOT NULL DEFAULT 0,
+  last_error    TEXT,
+
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX agents_state_idx  ON agents (state);
+CREATE INDEX agents_vendor_idx ON agents (vendor);
+`,
+  },
 ];

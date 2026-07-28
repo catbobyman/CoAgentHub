@@ -1,0 +1,181 @@
+import type { NormalizedEvent, NormalizedEventKind } from '../adapters/types.js';
+import type { AppendEventInput } from '../events/types.js';
+import { actorForAgent, ACTOR_HUMAN, ACTOR_KERNEL } from '../events/types.js';
+import type { AgentRecord } from './types.js';
+
+/**
+ * Agent 域的内核事件类型（SPEC §7：新增语义加事件类型，而不是加表）。
+ *
+ * 命名遵守 `<域>.<对象>.<动作>`。三家 CLI 的输出在 adapters 层已经归一化成
+ * 厂商中立的 {@link NormalizedEvent}，到这里再统一翻译成事件类型——
+ * **因此 12/14 号票的 Codex/Kimi 适配器完全不需要认识这个文件**，
+ * 它们只要产出正确的 NormalizedEvent，事件就自动与 Claude 的同构。
+ */
+export const AGENT_EVENT_TYPES = {
+  created: 'agent.lifecycle.created',
+  stateChanged: 'agent.lifecycle.state_changed',
+
+  processStarted: 'agent.process.started',
+  processExited: 'agent.process.exited',
+  /** 崩溃后续接原会话（SPEC §6 有限次 resume 重试） */
+  processResumed: 'agent.process.resumed',
+  /** 重试耗尽，不再自动拉起 */
+  processFailed: 'agent.process.failed',
+
+  /** CLI 侧会话已建立，session id 确认 */
+  sessionStarted: 'agent.session.started',
+
+  /** 注入给 Agent 的消息（人或别的 Agent 说的） */
+  messageUser: 'agent.message.user',
+  messageText: 'agent.message.text',
+  messageThinking: 'agent.message.thinking',
+
+  toolInvoked: 'agent.tool.invoked',
+  toolResult: 'agent.tool.result',
+
+  turnEnded: 'agent.turn.ended',
+
+  /** 额度受限（SPEC §2 约束 2 的一等故障态，11 号票据此冻结厂商池） */
+  quotaLimited: 'agent.quota.limited',
+  /** CLI 报出的错误（认证失败、MCP 没连上…），不等于进程崩溃 */
+  error: 'agent.error',
+  /** 没认出来的输出行——CLI 升级的早期预警信号，刻意入库而不是丢弃 */
+  streamUnrecognized: 'agent.stream.unrecognized',
+} as const;
+
+/**
+ * 需要人处理的通知（SPEC §4：Inbox 是投影）。
+ *
+ * Inbox 不是一张表，而是对 `notification.*` 这一族事件的投影。
+ * 03/15 号票补 Inbox 时按前缀订阅即可，不必逐个登记类型。
+ */
+export const NOTIFICATION_EVENT_TYPES = {
+  agentFailed: 'notification.agent.failed',
+} as const;
+
+/** 归一化事件 → 内核事件类型。三家共用这一张表，事件同构就落在这里。 */
+const KIND_TO_TYPE: Record<NormalizedEventKind, string> = {
+  session: AGENT_EVENT_TYPES.sessionStarted,
+  text: AGENT_EVENT_TYPES.messageText,
+  thinking: AGENT_EVENT_TYPES.messageThinking,
+  tool_use: AGENT_EVENT_TYPES.toolInvoked,
+  tool_result: AGENT_EVENT_TYPES.toolResult,
+  turn_end: AGENT_EVENT_TYPES.turnEnded,
+  rate_limit: AGENT_EVENT_TYPES.quotaLimited,
+  error: AGENT_EVENT_TYPES.error,
+  unrecognized: AGENT_EVENT_TYPES.streamUnrecognized,
+};
+
+/**
+ * 把一条归一化事件翻译成待写入事件日志的记录。
+ *
+ * 关联字段（agentId / teamId / projectId）在这里一次性挂上——SPEC §7 的
+ * "消息只存一份，各视图按字段过滤投影"全靠它们，漏了就等于事件落库却
+ * 在任何视图里都看不见（`coagent watch agent:<id>` 首当其冲）。
+ *
+ * `vendor` 一律进 payload：额度冻结是按厂商分池的（SPEC §6），
+ * 11 号票要能只凭事件就知道该冻哪个池。
+ */
+export function toKernelEventInput(agent: AgentRecord, event: NormalizedEvent): AppendEventInput {
+  const base = {
+    type: KIND_TO_TYPE[event.kind],
+    // Agent 说的话、做的事，actor 就是它自己（SPEC §7：actor = agent:<id>）
+    actor: actorForAgent(agent.id),
+    agentId: agent.id,
+    teamId: agent.teamId,
+    projectId: agent.projectId,
+  };
+
+  switch (event.kind) {
+    case 'session':
+      return {
+        ...base,
+        actor: ACTOR_KERNEL,
+        payload: {
+          vendor: agent.vendor,
+          sessionId: event.sessionId,
+          model: event.model,
+          cwd: event.cwd,
+          tools: event.tools,
+          mcpServers: event.mcpServers,
+        },
+      };
+    case 'text':
+    case 'thinking':
+      return { ...base, payload: { text: event.text, parentToolUseId: event.parentToolUseId } };
+    case 'tool_use':
+      return {
+        ...base,
+        payload: {
+          toolUseId: event.toolUseId,
+          name: event.name,
+          input: event.input,
+          parentToolUseId: event.parentToolUseId,
+        },
+      };
+    case 'tool_result':
+      return {
+        ...base,
+        payload: {
+          toolUseId: event.toolUseId,
+          isError: event.isError,
+          preview: event.preview,
+          parentToolUseId: event.parentToolUseId,
+        },
+      };
+    case 'turn_end':
+      return {
+        ...base,
+        payload: {
+          ok: event.ok,
+          text: event.text,
+          costUsd: event.costUsd,
+          durationMs: event.durationMs,
+          numTurns: event.numTurns,
+          reason: event.reason,
+        },
+      };
+    case 'rate_limit':
+      return {
+        ...base,
+        actor: ACTOR_KERNEL,
+        payload: {
+          vendor: agent.vendor,
+          reason: event.reason,
+          exhausted: event.exhausted,
+          resetAtEpochSec: event.resetAtEpochSec,
+          retryAfterMs: event.retryAfterMs,
+          detail: event.detail,
+        },
+      };
+    case 'error':
+      return {
+        ...base,
+        actor: ACTOR_KERNEL,
+        payload: { vendor: agent.vendor, message: event.message, detail: event.detail },
+      };
+    case 'unrecognized':
+      return {
+        ...base,
+        actor: ACTOR_KERNEL,
+        payload: { vendor: agent.vendor, raw: event.raw },
+      };
+  }
+}
+
+/** 人（或别的 Agent）注入给 Agent 的消息事件。 */
+export function toInjectedMessageEvent(
+  agent: AgentRecord,
+  text: string,
+  options: { actor?: string; interrupt?: boolean; idempotencyKey?: string | null } = {},
+): AppendEventInput {
+  return {
+    type: AGENT_EVENT_TYPES.messageUser,
+    actor: options.actor ?? ACTOR_HUMAN,
+    agentId: agent.id,
+    teamId: agent.teamId,
+    projectId: agent.projectId,
+    payload: { text, interrupt: options.interrupt === true },
+    ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+  };
+}

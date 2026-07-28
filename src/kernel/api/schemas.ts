@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { z } from 'zod';
 import { CoagentError } from '../../shared/errors.js';
 import { EVENT_QUERY_MAX_LIMIT } from '../events/types.js';
@@ -41,14 +42,15 @@ const numericParam = (label: string) =>
     .regex(/^\d+$/, `${label} 必须是非负整数`)
     .transform(Number);
 
-export const eventQuerySchema = z.strictObject({
+/**
+ * 事件查询里与"投影到哪个对象"无关的那部分：游标、类型、条数、顺序。
+ *
+ * 单独拆出来是因为按对象投影的端点（如 `/api/agents/:ref/logs`）要用同一套语义，
+ * 抄一遍迟早会分叉——两边的 limit 上限不一致这种事没人会立刻发现。
+ */
+const eventWindowShape = {
   since: numericParam('since').optional(),
   until: numericParam('until').optional(),
-  teamId: correlationId.optional(),
-  projectId: correlationId.optional(),
-  taskId: correlationId.optional(),
-  conversationId: correlationId.optional(),
-  agentId: correlationId.optional(),
   /** 逗号分隔的事件类型列表 */
   types: z
     .string()
@@ -58,6 +60,72 @@ export const eventQuerySchema = z.strictObject({
     .refine((n) => n >= 1 && n <= EVENT_QUERY_MAX_LIMIT, `limit 需在 1-${EVENT_QUERY_MAX_LIMIT} 之间`)
     .optional(),
   order: z.enum(['asc', 'desc']).optional(),
+};
+
+export const eventQuerySchema = z.strictObject({
+  ...eventWindowShape,
+  teamId: correlationId.optional(),
+  projectId: correlationId.optional(),
+  taskId: correlationId.optional(),
+  conversationId: correlationId.optional(),
+  agentId: correlationId.optional(),
+});
+
+// ---------------------------------------------------------------------------
+// Agent（02 号票）
+// ---------------------------------------------------------------------------
+
+/** 已实现的 CLI 厂商。12/14 号票接 Codex/Kimi 时在这里补，adapters/registry.ts 同步登记。 */
+const vendorSchema = z.enum(['claude-code', 'codex', 'kimi']);
+
+export const createAgentSchema = z.strictObject({
+  /** 名称是便利别名（SPEC §13），要唯一，可用于 `coagent say agent:<name>` */
+  name: z.string().min(1).max(100),
+  vendor: vendorSchema,
+  /**
+   * SPEC §2 约束 4：会话按项目目录作用域，resume 必须回这里。
+   *
+   * **必须是绝对路径。** 相对路径会按守护进程的当前目录解析，而守护进程的
+   * cwd 与调用者毫无关系——CLI 侧已经就地 resolve 过了，但 GUI / curl 直接调
+   * 就会把一个错误的目录永久写进库，之后每次 resume 都回错地方且不报错。
+   */
+  cwd: z
+    .string()
+    .min(1)
+    .max(4096)
+    .refine((value) => path.isAbsolute(value), 'cwd 必须是绝对路径（会话按项目目录作用域，相对路径会解析到守护进程的目录）'),
+  role: z.enum(['manager', 'leader', 'worker']).optional(),
+  model: z.string().min(1).max(200).nullish(),
+  systemPrompt: z.string().max(200_000).nullish(),
+  teamId: correlationId.nullish(),
+  projectId: correlationId.nullish(),
+  /** 默认 true：建完就把常驻进程拉起来 */
+  autoStart: z.boolean().optional(),
+});
+
+export const listAgentsQuerySchema = z.strictObject({
+  state: z.enum(['active', 'sleeping', 'disabled', 'error']).optional(),
+  vendor: vendorSchema.optional(),
+  teamId: correlationId.optional(),
+  projectId: correlationId.optional(),
+});
+
+/** Agent 日志：投影维度由路径上的 :ref 决定，故这里只留时间窗口那部分。 */
+export const agentLogsQuerySchema = z.strictObject(eventWindowShape);
+
+/** 无参端点的请求体：一个多余字段都不许有。 */
+export const emptyBodySchema = z.strictObject({});
+
+export const agentMessageSchema = z.strictObject({
+  text: z.string().min(1).max(1_000_000),
+  /**
+   * 立即打断当前回合（SPEC §6：人可打断，Agent 间永不互相打断）。
+   * 厂商不支持时内核显式报错，不静默降级成排队。
+   */
+  interrupt: z.boolean().optional(),
+  /** 谁说的：human / agent:<id>。默认 human。 */
+  actor: z.string().min(1).max(200).optional(),
+  idempotencyKey: z.string().min(1).max(200).nullish(),
 });
 
 /** WS 客户端 → 服务端的消息。 */

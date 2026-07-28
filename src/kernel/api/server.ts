@@ -4,11 +4,15 @@ import type { AddressInfo } from 'node:net';
 import type { EventLog } from '../events/event-log.js';
 import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/errors.js';
 import { appendEventSchema, eventQuerySchema, parseOrThrow } from './schemas.js';
+import { registerAgentRoutes } from './agent-routes.js';
+import type { AgentSupervisor } from '../agents/supervisor.js';
 import { WsHub } from './ws.js';
 
 export interface ApiServerOptions {
   eventLog: EventLog;
   version: string;
+  /** Agent 监督者；给了就挂上 /api/agents 那一组端点（02 号票） */
+  supervisor?: AgentSupervisor;
   /** 收到 POST /api/daemon/stop 时调用；由守护进程注入优雅停机逻辑 */
   onStopRequest?: () => void | Promise<void>;
   /** 供 /api/status 汇报的附加信息，后续票（调度器/Agent 池）往这里挂 */
@@ -131,6 +135,10 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
       res.json({ events, latestSeq, count: events.length });
     }),
   );
+
+  if (options.supervisor !== undefined) {
+    registerAgentRoutes(app, { supervisor: options.supervisor, eventLog, wrap });
+  }
 
   app.post(
     '/api/daemon/stop',

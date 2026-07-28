@@ -40,10 +40,49 @@ export interface PostgresConfig {
   displayUrl: string;
 }
 
+/** 单家 CLI 的调起配置。12/14 号票为 Codex/Kimi 各加一份同形状的。 */
+export interface VendorCliConfig {
+  /** 可执行文件名或完整路径 */
+  command: string;
+  /** 前置参数。留给"实际命令是 `node xxx.js`"这类装法，正常安装用不到。 */
+  commandArgs: string[];
+  /** 默认模型；null = 用 CLI 自己的默认 */
+  model: string | null;
+  /**
+   * 显式声明加载哪些设置来源。
+   *
+   * SPEC §2 约束 6：Claude Code 的 `--bare` 将成为 `-p` 的默认行为，届时设置、
+   * MCP、hooks 都不再自动发现。显式传参是唯一不受这次翻转影响的做法。
+   */
+  settingSources: string;
+}
+
+export interface AgentsConfig {
+  /**
+   * 进程意外退出后最多自动 resume 几次（SPEC §6：有限次重试，仍失败则通知人）。
+   * 设 0 表示不自动重试，崩了就直接标异常。
+   */
+  maxResumeRetries: number;
+  /** 重试退避基数（毫秒），第 n 次等 n × 该值。 */
+  resumeBackoffMs: number;
+  /**
+   * 默认静态审批策略。
+   *
+   * 默认 accept-edits 而不是 bypass：Worker 要能自己写文件才干得成活，
+   * 但"全放行"意味着任意 shell 命令无审批执行，不该是零配置默认值。
+   * 逐操作审批（仅 Claude Code 支持，SPEC §2 约束 5）由 15 号票接入。
+   */
+  permissionMode: 'default' | 'accept-edits' | 'plan' | 'bypass';
+  vendors: {
+    claudeCode: VendorCliConfig;
+  };
+}
+
 export interface KernelConfig {
   host: string;
   port: number;
   postgres: PostgresConfig;
+  agents: AgentsConfig;
   logLevel: LogLevel;
   paths: DataPaths;
 }
@@ -87,6 +126,85 @@ function parsePort(
     });
   }
   return n;
+}
+
+/** 解析非负整数配置项，给出的值不合法就明确报错而不是悄悄取默认值。 */
+function parseCount(value: string | number | undefined, fallback: number, label: string): number {
+  if (value === undefined || value === '') return fallback;
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new CoagentError('invalid_request', `${label} 必须是非负整数，实得 "${value}"`, {
+      details: { value },
+    });
+  }
+  return n;
+}
+
+const PERMISSION_MODES = ['default', 'accept-edits', 'plan', 'bypass'] as const;
+
+/**
+ * Agent 相关配置（SPEC §6）。
+ *
+ * 全部有默认值——守护进程必须在零配置下就能拉起一个 Claude Code Agent，
+ * "先写配置文件才能用"是被明确否决的形态。
+ */
+function loadAgentsConfig(
+  file: Record<string, any>,
+  env: Record<string, string | undefined>,
+): AgentsConfig {
+  const vendors = (file.vendors ?? {}) as Record<string, any>;
+  const claude = (vendors.claudeCode ?? {}) as Record<string, any>;
+
+  const permissionMode = (env.COAGENTHUB_AGENT_PERMISSION_MODE ??
+    file.permissionMode ??
+    'accept-edits') as AgentsConfig['permissionMode'];
+  if (!PERMISSION_MODES.includes(permissionMode)) {
+    throw new CoagentError(
+      'invalid_request',
+      `agents.permissionMode 只能是 ${PERMISSION_MODES.join(' / ')}，实得 "${permissionMode}"`,
+    );
+  }
+
+  // 前置参数用 JSON 数组表达而不是空格分隔：路径里有空格是常态，
+  // 空格分隔会在 "C:\Program Files\..." 上直接劈错。
+  let commandArgs: string[] = Array.isArray(claude.commandArgs) ? claude.commandArgs : [];
+  const rawArgs = env.COAGENTHUB_CLAUDE_COMMAND_ARGS;
+  if (rawArgs !== undefined && rawArgs.trim() !== '') {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (!Array.isArray(parsed)) throw new Error('不是数组');
+      commandArgs = parsed.map(String);
+    } catch (error) {
+      throw new CoagentError(
+        'invalid_request',
+        `COAGENTHUB_CLAUDE_COMMAND_ARGS 必须是 JSON 字符串数组，例如 ["--foo"]，实得 ${rawArgs}`,
+        { cause: error },
+      );
+    }
+  }
+
+  return {
+    maxResumeRetries: parseCount(
+      env.COAGENTHUB_AGENT_MAX_RESUME_RETRIES ?? file.maxResumeRetries,
+      3,
+      'agents.maxResumeRetries',
+    ),
+    resumeBackoffMs: parseCount(
+      env.COAGENTHUB_AGENT_RESUME_BACKOFF_MS ?? file.resumeBackoffMs,
+      1000,
+      'agents.resumeBackoffMs',
+    ),
+    permissionMode,
+    vendors: {
+      claudeCode: {
+        command: env.COAGENTHUB_CLAUDE_COMMAND ?? claude.command ?? 'claude',
+        commandArgs,
+        model: env.COAGENTHUB_CLAUDE_MODEL ?? claude.model ?? null,
+        settingSources:
+          env.COAGENTHUB_CLAUDE_SETTING_SOURCES ?? claude.settingSources ?? 'user,project,local',
+      },
+    },
+  };
 }
 
 /**
@@ -149,6 +267,7 @@ export function loadConfig(options: LoadConfigOptions = {}): KernelConfig {
     port,
     logLevel,
     paths,
+    agents: loadAgentsConfig(file.agents ?? {}, env),
     postgres: {
       containerName,
       image: env.COAGENTHUB_PG_IMAGE ?? pgFile.image ?? DEFAULT_PG_IMAGE,

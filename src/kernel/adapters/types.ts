@@ -1,0 +1,340 @@
+/**
+ * per-CLI 适配器接口（SPEC §2 约束 3、4、5、6；§6 Agent 生命周期）。
+ *
+ * ## 这个接口是为三家 CLI 设计的，不是为 Claude Code 一家
+ *
+ * Claude Code、Codex CLI、Kimi CLI 的能力**不对等**，且差距是结构性的：
+ *
+ * | 能力 | Claude Code | Codex | Kimi |
+ * |---|---|---|---|
+ * | 逐操作审批回调 | 有（`--permission-prompt-tool`） | 无，仅静态策略 | 无，仅 yolo/afk 两极 |
+ * | OS 级沙箱 | 有 | 有，但 Windows 缺位 | 完全没有 |
+ * | 额度耗尽可编程感知 | 有（stream-json 事件） | 靠退出码/输出探测 | 未查明 |
+ * | 常驻交互进程 | stream-json 双向流稳定 | 待 12 号票实测 | 待 14 号票实测 |
+ *
+ * 所以接口的第一原则是：**能力必须可声明为"没有"，上层照着 capabilities 分支，
+ * 而不是假定人人都有再去 catch 异常**。见 {@link AdapterCapabilities}。
+ *
+ * 第二原则是：**"退化为按需 spawn+resume"是一等公民而非补丁**。SPEC §6 明确允许
+ * 交互模式不健壮的 CLI 退化，且要求"对上层透明"。因此 {@link AgentSession} 的语义
+ * 被刻意定义成"一段可以收发消息的会话"，而不是"一个进程"——常驻实现里它背后是
+ * 一个长活进程，一次性实现里它背后是每回合新起的进程，上层写的代码完全一样。
+ * 见 {@link ProcessModel}。
+ *
+ * 第三原则是：**适配器只产出归一化事件，不认识事件日志**。适配器的输出是
+ * {@link NormalizedEvent}（厂商中立），由 kernel/agents/events.ts 翻译成内核事件类型
+ * 写进日志。12/14 号票的作者因此完全不需要读事件日志的代码。
+ */
+
+// ---------------------------------------------------------------------------
+// 能力声明
+// ---------------------------------------------------------------------------
+
+/**
+ * 进程形态（SPEC §6）。
+ *
+ * - `resident`：常驻交互进程。一个进程贯穿多个回合，消息经 stdin 即时注入。
+ *   响应快，但要求该 CLI 的双向流式输入足够健壮。
+ * - `oneshot`：按需 spawn + resume。每收到一条消息起一个新进程带 `--resume` 跑完退出。
+ *   慢一些，但对交互模式不健壮的 CLI 是唯一可靠形态。
+ *
+ * 两者对上层**完全透明**：调度器只管 `session.send()`，不知道背后有没有活进程。
+ * 唯一的可观察差异是 `session.pid` 在 oneshot 的回合间隙为 null。
+ */
+export type ProcessModel = 'resident' | 'oneshot';
+
+/**
+ * 会话恢复能力（SPEC §2 约束 4）。
+ *
+ * - `session-id`：能按 id 精确恢复（三家目前都是这一档）。
+ * - `last-in-cwd`：只能恢复"该目录下最近一次"（如仅有 `--continue`）。
+ * - `none`：无法恢复，唤醒等于开新会话，上下文只能靠任务目录文件重建。
+ */
+export type ResumeMode = 'session-id' | 'last-in-cwd' | 'none';
+
+/** 沙箱能力。`unavailable-on-platform` 专门表达 Codex 在 Windows 上的处境。 */
+export type SandboxSupport = 'os-level' | 'unavailable-on-platform' | 'none';
+
+/**
+ * 额度耗尽的可感知方式（SPEC §2 约束 2：额度耗尽是一等故障态）。
+ *
+ * 只有 Claude Code 能在事件流里直接读到 `rate_limit`；其余两家 11 号票只能退到
+ * 退出码/输出探测，甚至完全测不出来。写死成"人人都有 rate_limit 事件"会让
+ * 冻结机制在另两家上静默失效。
+ */
+export type RateLimitSignal = 'events' | 'exit-code' | 'none';
+
+/** MCP 工具注入方式（内核工具面靠它送进 Agent，见 SPEC §10）。 */
+export type McpInjection = 'config-flag' | 'config-file' | 'none';
+
+/**
+ * 一家 CLI 的能力矩阵。
+ *
+ * **上层必须先查这里再决定怎么用 Agent**，例如：
+ * - 15 号票的逐操作审批：`perOperationApproval === false` 时不许假装能审批，
+ *   要么退到静态策略要么明确拒绝该团队配置；
+ * - 11 号票的额度冻结：`rateLimitSignal === 'none'` 时冻结只能靠人工或超时兜底；
+ * - 14 号票的 Kimi：`sandbox === 'none'` 时编码任务必须强制走 worktree。
+ */
+export interface AdapterCapabilities {
+  processModel: ProcessModel;
+  resume: ResumeMode;
+  /**
+   * 会话是否按工作目录作用域。
+   *
+   * Claude Code 为 true（SPEC §2 约束 4：resume 必须回原 cwd）——适配器与监督者
+   * 都必须用建 Agent 时记下的 cwd 拉起进程，绝不能用内核进程的当前目录。
+   */
+  sessionScopedToCwd: boolean;
+  /** 运行中逐操作审批回调（SPEC §2 约束 5：只有 Claude Code 有）。 */
+  perOperationApproval: boolean;
+  /** 回合中途打断（15 号票的 `--interrupt` 依赖它）。 */
+  interrupt: boolean;
+  sandbox: SandboxSupport;
+  rateLimitSignal: RateLimitSignal;
+  mcpInjection: McpInjection;
+  /** 事件流里能否区分子代理消息（Claude 的 parent_tool_use_id）。 */
+  subagentAttribution: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// 归一化事件：三家的输出在此同构
+// ---------------------------------------------------------------------------
+
+/**
+ * 厂商中立的事件种类。
+ *
+ * 新增种类的门槛应当很高：三家都能产出、或至少能明确表达"我这家没有"，
+ * 否则会退化成"每家一套"，归一化就白做了。种类到内核事件类型的映射在
+ * kernel/agents/events.ts。
+ */
+export type NormalizedEventKind =
+  | 'session'
+  | 'text'
+  | 'thinking'
+  | 'tool_use'
+  | 'tool_result'
+  | 'turn_end'
+  | 'rate_limit'
+  | 'error'
+  | 'unrecognized';
+
+/** 子代理归属：顶层回合为 null；子代理产生的消息带其父工具调用 id。 */
+export type ParentToolUseId = string | null;
+
+export type NormalizedEvent =
+  /** 会话已建立/已确认 id。监督者据此持久化 sessionId，供日后 resume。 */
+  | {
+      kind: 'session';
+      sessionId: string;
+      model: string | null;
+      /** CLI 自报的工作目录，用于校验"resume 真的回了原 cwd" */
+      cwd: string | null;
+      tools: string[];
+      mcpServers: string[];
+    }
+  | { kind: 'text'; text: string; parentToolUseId: ParentToolUseId }
+  | { kind: 'thinking'; text: string; parentToolUseId: ParentToolUseId }
+  | {
+      kind: 'tool_use';
+      toolUseId: string;
+      name: string;
+      input: Record<string, unknown>;
+      parentToolUseId: ParentToolUseId;
+    }
+  | {
+      kind: 'tool_result';
+      toolUseId: string;
+      isError: boolean;
+      /** 截断后的结果摘要——工具结果可能有几十 MB，事件日志不该整份吞下 */
+      preview: string;
+      parentToolUseId: ParentToolUseId;
+    }
+  /** 一个回合结束。ok=false 表示这一轮以错误告终（区别于进程崩溃）。 */
+  | {
+      kind: 'turn_end';
+      ok: boolean;
+      /** 该回合的最终文本，没有则 null */
+      text: string | null;
+      sessionId: string | null;
+      costUsd: number | null;
+      durationMs: number | null;
+      numTurns: number | null;
+      /** 厂商原样的结束原因（Claude 的 result.subtype），仅供展示与排错 */
+      reason: string | null;
+    }
+  /**
+   * 额度受限（SPEC §2 约束 2）。11 号票据此把该厂商池置冻结态。
+   *
+   * `resetAtEpochSec` 有值时说明能算出解冻时刻；为 null 时上层只能退避重试。
+   */
+  | {
+      kind: 'rate_limit';
+      /** 厂商给出的分类：rate_limit / overloaded / billing_error … */
+      reason: string;
+      resetAtEpochSec: number | null;
+      retryAfterMs: number | null;
+      /** true = 已确认耗尽（该停派）；false = 仅是一次可重试的退避 */
+      exhausted: boolean;
+      detail: string;
+    }
+  /** CLI 报出的错误（不是进程崩溃，进程崩溃由监督者产出）。 */
+  | { kind: 'error'; message: string; detail: string | null }
+  /**
+   * 没认出来的输出行。
+   *
+   * **刻意不丢弃**：CLI 升级会加新事件类型（SPEC §2 约束 6 的版本陷阱），
+   * 静默吞掉等于把"平台看不懂新版本"这件事藏起来。落进事件日志后，
+   * 一条 `SELECT ... WHERE type='agent.stream.unrecognized'` 就能发现该升级适配器了。
+   */
+  | { kind: 'unrecognized'; raw: string };
+
+/** 适配器把归一化事件交给内核的出口。同步调用，实现方不得阻塞。 */
+export type NormalizedEventSink = (event: NormalizedEvent) => void;
+
+// ---------------------------------------------------------------------------
+// 会话
+// ---------------------------------------------------------------------------
+
+/** 审批策略。跨三家的最小公约数是静态策略；逐操作回调只有 Claude Code 支持。 */
+export interface PermissionPolicy {
+  /**
+   * 静态模式。三家语义不同，由各适配器翻译成自家 flag：
+   * - `default`：按 CLI 自身默认（交互式会卡住，仅用于人陪着的场景）
+   * - `accept-edits`：自动接受文件编辑
+   * - `plan`：只读规划
+   * - `bypass`：全放行（危险，Kimi 的 yolo 等价物）
+   */
+  mode: 'default' | 'accept-edits' | 'plan' | 'bypass';
+  allowedTools?: string[];
+  disallowedTools?: string[];
+  /**
+   * 逐操作审批工具（MCP 工具名）。仅当 capabilities.perOperationApproval 为 true 时有效；
+   * 适配器在不支持时必须**显式忽略并报告**，不许假装生效（15 号票接入）。
+   */
+  approvalTool?: string;
+}
+
+/**
+ * 开新会话 还是 续原会话。
+ *
+ * 刻意做成判别联合而不是 `sessionId: string | null` + `resume: boolean` 两个字段：
+ * 后者能拼出 `{ resume: true, sessionId: null }` 这种非法组合，而三家适配器
+ * 各自校验一遍迟早会漏。这里让非法状态压根写不出来。
+ *
+ * `new` 允许带 sessionId —— 由内核先把 id 定死再拉进程。这不是可有可无的优化：
+ * Claude Code 的 `system/init`（会话 id 的来源）要等第一条消息之后才发，
+ * 进程若在此之前崩掉，靠回报拿 id 的做法就永远拿不到，续接直接断线。
+ */
+export type SessionStart =
+  | { mode: 'new'; sessionId?: string | undefined }
+  | { mode: 'resume'; sessionId: string };
+
+/** 拉起一段 Agent 会话所需的全部信息。 */
+export interface AgentSpawnSpec {
+  agentId: string;
+  /**
+   * 工作目录。**SPEC §2 约束 4：resume 必须回这里**，因此它是持久化字段而非
+   * 每次现算的值——监督者从 DB 读回来原样传入。
+   */
+  cwd: string;
+  session: SessionStart;
+  /** 平台协议层 + 身份层提示词（SPEC §9.2），追加在 CLI 默认系统提示词之后。 */
+  appendSystemPrompt?: string | undefined;
+  model?: string | undefined;
+  permission: PermissionPolicy;
+  /** MCP 配置（内核工具面）。适配器按 capabilities.mcpInjection 决定怎么送进去。 */
+  mcpConfig?: Record<string, unknown> | undefined;
+  /** 附加环境变量，与内核进程环境合并。 */
+  env?: Record<string, string> | undefined;
+}
+
+/** 注入给 Agent 的一条消息。 */
+export interface AgentInboundMessage {
+  text: string;
+  /**
+   * 立即打断当前回合（SPEC §6：人可打断，Agent 间永不互相打断）。
+   * capabilities.interrupt 为 false 时适配器必须抛 `precondition_failed`，不许静默降级。
+   */
+  interrupt?: boolean;
+}
+
+export interface SessionExit {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  /** true = 内核主动停的（休眠/停机），false = 意外退出，监督者要走 resume 重试。 */
+  intentional: boolean;
+  /** stderr 尾巴，用于把失败原因写进事件日志 */
+  stderrTail: string;
+}
+
+/**
+ * ## 给 oneshot 适配器实现者的关键约定（12/14 号票请读这段）
+ *
+ * `exited` 兑现的语义是「**这段会话结束了**」，不是「某个进程退出了」。
+ *
+ * oneshot 形态下每个回合都会起一个新进程、跑完就退——那是**正常的回合结束**，
+ * 此时绝不能兑现 `exited`。监督者把 `exited` 兑现（且 `intentional === false`）
+ * 一律理解为"崩了，该 resume 重试"，于是每个正常回合结束都会触发一次重试，
+ * 直接把重试上限烧穿、把 Agent 标成异常。
+ *
+ * oneshot 实现应当：
+ * - 回合内进程正常退出（退出码 0，且拿到了终结事件）→ 只产出 `turn_end`，`exited` 保持挂起；
+ * - 回合内进程异常退出（非 0，或没等到终结事件）→ 兑现 `exited`，`intentional: false`；
+ * - `stop()` 被调用 → 兑现 `exited`，`intentional: true`；
+ * - 回合间隙 `pid` 为 null 是合法的，上层不得假设它一直有值。
+ *
+ * **可运行的参考实现 + 契约测试**：`test/integration/oneshot-adapter-contract.test.ts`。
+ * 那里有一个完整的 oneshot 适配器跑在真正的监督者上，上面四条各有一个用例钉住。
+ * 12/14 号票照着它写即可。
+ */
+
+/**
+ * 一段活着的 Agent 会话。
+ *
+ * 注意它是"会话"不是"进程"：oneshot 形态的适配器在回合间隙没有进程，但会话仍然
+ * 有效、仍然可以 send。上层不得假设 `pid` 一直有值。
+ */
+export interface AgentSession {
+  readonly agentId: string;
+  readonly vendor: VendorId;
+  /** 常驻形态下是子进程 pid；oneshot 形态在回合间隙为 null。 */
+  readonly pid: number | null;
+  /** 已知的会话 id（session 事件到达后才有值）。 */
+  readonly sessionId: string | null;
+  /** 注入一条消息。 */
+  send(message: AgentInboundMessage): Promise<void>;
+  /**
+   * 优雅终止（SPEC §6 休眠路径）。先关 stdin 让 CLI 自然收尾，超时再升级到信号。
+   * 解决后 `exited` 兑现且 `intentional === true`。
+   */
+  stop(options?: { timeoutMs?: number }): Promise<SessionExit>;
+  /** 会话终止的兑现。**意外退出也会兑现**，监督者靠它触发 resume 重试。 */
+  readonly exited: Promise<SessionExit>;
+}
+
+// ---------------------------------------------------------------------------
+// 适配器
+// ---------------------------------------------------------------------------
+
+/** 已登记的 CLI 厂商。新增一家必须同时在 registry.ts 登记实现。 */
+export type VendorId = 'claude-code' | 'codex' | 'kimi';
+
+export interface AdapterProbe {
+  available: boolean;
+  version: string | null;
+  /** 不可用时给人看的中文原因（未安装、未登录、版本过低…） */
+  reason: string | null;
+}
+
+export interface CliAdapter {
+  readonly vendor: VendorId;
+  readonly capabilities: AdapterCapabilities;
+  /**
+   * 探测 CLI 是否可用。**不得触发任何模型调用**——订阅额度按账号共享且耗尽是
+   * 一等故障态（SPEC §2 约束 2），探测烧额度是不可接受的。只查版本号一类免费信息。
+   */
+  probe(): Promise<AdapterProbe>;
+  /** 拉起会话。resident 形态会真的起进程；oneshot 形态可能只是记下状态。 */
+  start(spec: AgentSpawnSpec, sink: NormalizedEventSink): Promise<AgentSession>;
+}

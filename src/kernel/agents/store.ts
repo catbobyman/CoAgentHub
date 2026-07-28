@@ -1,0 +1,186 @@
+import type { Queryable } from '../db/queryable.js';
+import { CoagentError } from '../../shared/errors.js';
+import { newId } from '../../shared/ids.js';
+import type { AgentRecord, AgentState, CreateAgentInput, ListAgentsFilter } from './types.js';
+import type { VendorId } from '../adapters/types.js';
+
+/**
+ * agents 表的读写。
+ *
+ * 与 event-log.ts 同款纪律：**列名下划线 ↔ 字段名小驼峰的转换只在这一个文件里做**，
+ * 别处一律只见小驼峰。
+ */
+
+interface AgentRow {
+  id: string;
+  name: string;
+  vendor: string;
+  role: string;
+  cwd: string;
+  state: string;
+  session_id: string | null;
+  session_established: boolean;
+  model: string | null;
+  system_prompt: string | null;
+  team_id: string | null;
+  project_id: string | null;
+  resume_attempts: number | string;
+  last_error: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+const COLUMNS = `id, name, vendor, role, cwd, state, session_id, session_established,
+       model, system_prompt, team_id, project_id, resume_attempts, last_error,
+       created_at, updated_at`;
+
+const toIso = (value: Date | string): string =>
+  value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+
+function toRecord(row: AgentRow): AgentRecord {
+  return {
+    id: row.id,
+    name: row.name,
+    vendor: row.vendor as VendorId,
+    role: row.role as AgentRecord['role'],
+    cwd: row.cwd,
+    state: row.state as AgentState,
+    sessionId: row.session_id,
+    sessionEstablished: row.session_established === true,
+    model: row.model,
+    systemPrompt: row.system_prompt,
+    teamId: row.team_id,
+    projectId: row.project_id,
+    resumeAttempts: Number(row.resume_attempts),
+    lastError: row.last_error,
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  };
+}
+
+export class AgentStore {
+  constructor(private readonly db: Queryable) {}
+
+  async create(input: CreateAgentInput & { sessionId: string }): Promise<AgentRecord> {
+    const existing = await this.findByName(input.name);
+    if (existing !== null) {
+      throw new CoagentError(
+        'conflict',
+        `已存在名为 "${input.name}" 的 Agent（${existing.id}）。名称要唯一，否则 agent:<name> 有歧义。`,
+        { details: { name: input.name, agentId: existing.id } },
+      );
+    }
+
+    const { rows } = await this.db.query<AgentRow>(
+      `INSERT INTO agents
+         (id, name, vendor, role, cwd, state, session_id, session_established,
+          model, system_prompt, team_id, project_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9,$10,$11)
+       RETURNING ${COLUMNS}`,
+      [
+        newId('agent'),
+        input.name,
+        input.vendor,
+        input.role ?? 'worker',
+        input.cwd,
+        'sleeping',
+        input.sessionId,
+        input.model ?? null,
+        input.systemPrompt ?? null,
+        input.teamId ?? null,
+        input.projectId ?? null,
+      ],
+    );
+    return toRecord(rows[0]!);
+  }
+
+  async findById(id: string): Promise<AgentRecord | null> {
+    const { rows } = await this.db.query<AgentRow>(
+      `SELECT ${COLUMNS} FROM agents WHERE id = $1`,
+      [id],
+    );
+    return rows.length > 0 ? toRecord(rows[0]!) : null;
+  }
+
+  async findByName(name: string): Promise<AgentRecord | null> {
+    const { rows } = await this.db.query<AgentRow>(
+      `SELECT ${COLUMNS} FROM agents WHERE name = $1`,
+      [name],
+    );
+    return rows.length > 0 ? toRecord(rows[0]!) : null;
+  }
+
+  /**
+   * 按 id 或名称解析（SPEC §13：名称仅作便利别名）。
+   *
+   * 先按 id 再按名称，找不到抛 `agent_not_found`——SPEC §10 点名要求的专用码，
+   * CLI 据此得到退出码 3。
+   */
+  async resolve(idOrName: string): Promise<AgentRecord> {
+    const found = (await this.findById(idOrName)) ?? (await this.findByName(idOrName));
+    if (found === null) {
+      throw new CoagentError('agent_not_found', `找不到 Agent "${idOrName}"（按 id 与名称都查过了）`, {
+        details: { ref: idOrName },
+      });
+    }
+    return found;
+  }
+
+  async list(filter: ListAgentsFilter = {}): Promise<AgentRecord[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    const bind = (value: unknown): string => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+    if (filter.state !== undefined) where.push(`state = ${bind(filter.state)}`);
+    if (filter.vendor !== undefined) where.push(`vendor = ${bind(filter.vendor)}`);
+    if (filter.teamId !== undefined) where.push(`team_id = ${bind(filter.teamId)}`);
+    if (filter.projectId !== undefined) where.push(`project_id = ${bind(filter.projectId)}`);
+
+    const { rows } = await this.db.query<AgentRow>(
+      `SELECT ${COLUMNS} FROM agents
+       ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+       ORDER BY id ASC`,
+      params,
+    );
+    return rows.map(toRecord);
+  }
+
+  /** 局部更新。只写传进来的字段，updated_at 自动推进。 */
+  async update(
+    id: string,
+    patch: Partial<
+      Pick<
+        AgentRecord,
+        'state' | 'sessionId' | 'sessionEstablished' | 'resumeAttempts' | 'lastError' | 'model'
+      >
+    >,
+  ): Promise<AgentRecord> {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    const bind = (value: unknown): string => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+
+    if (patch.state !== undefined) sets.push(`state = ${bind(patch.state)}`);
+    if (patch.sessionId !== undefined) sets.push(`session_id = ${bind(patch.sessionId)}`);
+    if (patch.sessionEstablished !== undefined)
+      sets.push(`session_established = ${bind(patch.sessionEstablished)}`);
+    if (patch.resumeAttempts !== undefined)
+      sets.push(`resume_attempts = ${bind(patch.resumeAttempts)}`);
+    if (patch.lastError !== undefined) sets.push(`last_error = ${bind(patch.lastError)}`);
+    if (patch.model !== undefined) sets.push(`model = ${bind(patch.model)}`);
+    sets.push('updated_at = now()');
+
+    const { rows } = await this.db.query<AgentRow>(
+      `UPDATE agents SET ${sets.join(', ')} WHERE id = ${bind(id)} RETURNING ${COLUMNS}`,
+      params,
+    );
+    if (rows.length === 0) {
+      throw new CoagentError('agent_not_found', `找不到 Agent "${id}"`, { details: { agentId: id } });
+    }
+    return toRecord(rows[0]!);
+  }
+}

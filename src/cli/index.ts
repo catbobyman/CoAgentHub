@@ -20,7 +20,8 @@ import { Command, CommanderError } from 'commander';
 import { CoagentError, EXIT_OK, EXIT_USAGE } from '../shared/errors.js';
 import { loadConfig, type KernelConfig } from '../shared/config.js';
 import { VERSION } from '../shared/version.js';
-import { printProgress, printResult, reportError, runCommand, type OutputOptions } from './output.js';
+import { printProgress, printResult, runCommand, type OutputOptions } from './output.js';
+import { addScriptOptions, resolveAutoStart, scriptOptions } from './options.js';
 import {
   daemonBaseUrl,
   probeDaemon,
@@ -31,36 +32,8 @@ import {
 } from './daemon-control.js';
 import { createApiClient, type KernelStatus } from './api-client.js';
 import { formatDuration, formatFields, type Field } from './format.js';
+import { registerAgentCommands } from './agent-commands.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
-
-/** 通用脚本协议选项（SPEC §13）。19 号票补齐 --jsonl / --yes / --wait 等其余项。 */
-function addScriptOptions(command: Command): Command {
-  return command
-    .option('--json', '以 JSON 输出结果到 stdout')
-    .option('--quiet', '压制非必要的人类可读输出');
-}
-
-/** 读取脚本选项：合并父命令的同名选项，两种书写位置都生效。 */
-function scriptOptions(command: Command): OutputOptions {
-  const opts = command.optsWithGlobals();
-  return { json: Boolean(opts.json), quiet: Boolean(opts.quiet) };
-}
-
-/**
- * 解析 --no-daemon-start（SPEC §13 脚本协议）。
- *
- * 不能用 optsWithGlobals：commander 给每个注册了 `--no-x` 的命令都预置了默认 true，
- * 而 optsWithGlobals 是父覆盖子，会把子命令上显式给的 false 又盖回 true。
- * 因此按"谁是命令行显式给的谁说了算"逐级找，只认 source === 'cli'。
- */
-function resolveAutoStart(command: Command): boolean {
-  for (let cmd: Command | null = command; cmd; cmd = cmd.parent) {
-    if (cmd.getOptionValueSource('daemonStart') === 'cli') {
-      return cmd.opts().daemonStart !== false;
-    }
-  }
-  return true;
-}
 
 function daemonSummaryFields(state: DaemonState, uptimeSec?: number): Field[] {
   const fields: Field[] = [
@@ -82,6 +55,24 @@ function daemonSummaryFields(state: DaemonState, uptimeSec?: number): Field[] {
   }
   fields.push(['日志', state.logFile]);
   return fields;
+}
+
+/**
+ * 保证守护进程在跑，并给出访问内核的客户端。
+ *
+ * 所有需要访问内核的命令都从这里拿客户端——命令处理器里不该再各写一遍
+ * loadConfig → ensureDaemon → createApiClient 这串固定动作。
+ */
+async function connectToKernel(
+  out: OutputOptions,
+  autoStart: boolean,
+): Promise<{ client: ReturnType<typeof createApiClient>; state: DaemonState }> {
+  const config = loadConfig();
+  const state = await ensureDaemon(config, {
+    autoStart,
+    onProgress: (message) => printProgress(message, out),
+  });
+  return { client: createApiClient(state), state };
 }
 
 function notRunningError(): CoagentError {
@@ -341,12 +332,7 @@ function registerStatusCommand(program: Command): void {
 }
 
 async function printWorkspaceStatus(out: OutputOptions, autoStart: boolean): Promise<void> {
-  const config = loadConfig();
-  const state = await ensureDaemon(config, {
-    autoStart,
-    onProgress: (message) => printProgress(message, out),
-  });
-  const client = createApiClient(state);
+  const { client, state } = await connectToKernel(out, autoStart);
   const status = await client.get<KernelStatus>('/api/status');
   printResult(status, () => renderStatus(status, state), out);
 }
@@ -371,6 +357,7 @@ export function buildProgram(): Command {
 
   registerDaemonCommands(program);
   registerStatusCommand(program);
+  registerAgentCommands(program, { connect: connectToKernel });
 
   /**
    * 裸 `coagent`：工作台摘要（SPEC §13）。
@@ -392,7 +379,11 @@ export function buildProgram(): Command {
         );
       }
       await printWorkspaceStatus(out, resolveAutoStart(command));
-      printProgress('提示：与 Manager 对话的交互入口将在后续版本提供，当前可用 `coagent daemon` 与 `coagent status`。', out);
+      printProgress(
+        '提示：与 Manager 对话的交互入口将在后续版本提供。' +
+          '当前可用 `coagent agent create` 注册 CLI Agent，再用 `coagent say` / `coagent watch` 与它协作。',
+        out,
+      );
       return EXIT_OK;
     });
   });
