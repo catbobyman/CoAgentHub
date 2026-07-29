@@ -359,8 +359,14 @@ async function containerLogs(name: string, run: DockerRunner, tail = 50): Promis
   return result === null ? '' : `${result.stdout}\n${result.stderr}`;
 }
 
-/** 容器启动后没能进入可服务状态。带上容器日志，供上层判断原因与转述给用户。 */
-class ContainerStartupError extends CoagentError {
+/**
+ * 容器启动后没能进入可服务状态。带上容器日志，供上层判断原因与转述给用户。
+ *
+ * 导出是因为它是本模块的**契约的一部分**：bind 挂载踩到 initdb 0700 限制时要不要
+ * 回退到具名卷，判据正是"这个错误是不是它、日志里写了什么"。不导出的话，
+ * 那条回退分支就只能靠起一个真容器才验得了。
+ */
+export class ContainerStartupError extends CoagentError {
   constructor(
     readonly containerName: string,
     readonly containerLogText: string,

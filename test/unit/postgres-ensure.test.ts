@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  ContainerStartupError,
   decideContainerReuse,
   ensurePostgres,
   parseContainerInspection,
@@ -581,6 +582,46 @@ describe('ensurePostgres：创建失败即清理，不留孤儿（缺陷 3）', 
       },
     );
     assert.ok(!docker.called('run'), '删不掉就绝不能往下建，那只会撞名字冲突');
+  });
+
+  /**
+   * bind 挂载踩到 initdb 的 0700 权限限制时，回退到具名卷重建一次。
+   *
+   * 这条分支此前自己做 `rm -f`，现在清理已经收进 createContainer，它只管重建。
+   * 锁死两件事：清理确实发生过（且只发生该发生的次数），以及第二次是按具名卷挂的。
+   */
+  it('initdb 权限失败 → 清理掉失败的容器后回退到具名卷重建，并说明数据去了哪', async () => {
+    const docker = makeDocker(null);
+    const logs: string[] = [];
+    let attempt = 0;
+
+    const result = await ensurePostgres({
+      ...baseOptions(),
+      run: docker.run,
+      log: (m) => logs.push(m),
+      awaitReady: async () => {
+        attempt++;
+        if (attempt > 1) return;
+        throw new ContainerStartupError(
+          BASE.containerName,
+          'initdb: error: could not change permissions of directory "/var/lib/postgresql/data": ' +
+            'data directory has group or world access',
+          '容器启动后异常退出',
+        );
+      },
+    });
+
+    assert.equal(result.created, true);
+    assert.equal(result.storage.mode, 'volume', '回退的落点是具名卷');
+    assert.equal(result.storage.source, BASE.volumeName);
+    assert.equal(
+      docker.calls.filter((c) => c[0] === 'rm').length,
+      1,
+      '失败的那一个要被清掉，且只清一次——回退分支不该再自己补一刀',
+    );
+    assert.equal(docker.calls.filter((c) => c[0] === 'run').length, 2);
+    assert.match(logs.join('\n'), /权限/, '换地方存数据必须说清为什么');
+    assert.match(logs.join('\n'), new RegExp(BASE.volumeName), '要说清数据现在在哪');
   });
 
   it('容器起来了但迟迟不可用 → 同样清理干净后再抛错', async () => {
