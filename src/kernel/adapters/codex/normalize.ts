@@ -122,6 +122,9 @@ function toRateLimit(message: string): NormalizedEvent | null {
     // Codex 在流里报出额度错误时，它自己的退避重试已经跑完了——再派单只会再撞一次。
     // 因此一律按"已耗尽"处理（停派），而不是当成一次可重试的退避。
     exhausted: true,
+    // Codex 的 --json 流里没有任何结构化额度字段（本条是从错误文案正则匹配出来的），
+    // 如实报 null。11 号票据此知道这一家只能退到探测模式，不要去读窗口类型。
+    quota: null,
     detail: truncate(message, 500),
   };
 }

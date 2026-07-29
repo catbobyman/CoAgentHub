@@ -120,6 +120,9 @@ export function codexCapabilities(platform: NodeJS.Platform = process.platform):
     mcpInjection: 'config-flag',
     // `--json` 流里没有父工具调用 id；子代理在流上只是一次 collab_tool_call
     subagentAttribution: false,
+    // `--add-dir`（实测 0.145.0 顶层与 exec 子命令都有）。任务目录不在 cwd 这棵树下，
+    // 没有它 Worker 读不到 spec.md 也写不了 result.md——Claude 侧正是栽在这一条上。
+    additionalDirectories: 'flag',
   };
 }
 
@@ -375,6 +378,12 @@ class CodexSession implements AgentSession {
     args.push(...this.config.permission.args);
     if (this.config.ignoreUserConfig) args.push('--ignore-user-config');
     if (this.spec.model) args.push('-m', this.spec.model);
+
+    // cwd 之外的可写目录（任务目录、worktree）。见 AgentSpawnSpec.additionalDirectories。
+    // 能力声明为 'flag' 就必须真的传，否则就是本项目明令禁止的"设了没生效且不报错"。
+    for (const dir of this.spec.additionalDirectories ?? []) {
+      args.push('--add-dir', dir);
+    }
 
     // 内核工具面（SPEC §10）。Codex 没有 --mcp-config，走配置覆写。
     const url = mcpUrlOf(this.spec.mcpConfig);
