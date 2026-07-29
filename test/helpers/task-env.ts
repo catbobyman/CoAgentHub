@@ -7,6 +7,7 @@ import { CoagentError } from '../../src/shared/errors.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
 import { AgentStore } from '../../src/kernel/agents/store.js';
 import { TaskService } from '../../src/kernel/tasks/service.js';
+import { ProjectService } from '../../src/kernel/projects/service.js';
 import type { AgentDispatcher, DispatchMessage } from '../../src/kernel/tasks/types.js';
 
 /**
@@ -21,6 +22,8 @@ export interface TaskTestEnv {
   eventLog: EventLog;
   agentStore: AgentStore;
   taskService: TaskService;
+  /** 项目领域服务（08 号票）。与 taskService 共用同一个 db 与事件日志。 */
+  projectService: ProjectService;
   tasksRoot: string;
   /** 投递记录：每次 send 都追加一条 */
   delivered: Array<{ agentId: string; message: DispatchMessage }>;
@@ -74,6 +77,13 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     agents: dispatcher,
   });
 
+  const projectService = new ProjectService({
+    db: testDb.db,
+    eventLog,
+    agents: dispatcher,
+    tasks: taskService,
+  });
+
   let counter = 0;
 
   return {
@@ -81,6 +91,7 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     eventLog,
     agentStore,
     taskService,
+    projectService,
     tasksRoot,
     delivered,
     get failNextSendTo() {

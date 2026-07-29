@@ -12,6 +12,7 @@ import {
   type InboxItemView,
   type TaskView,
 } from './task-render.js';
+import { resolveProjectRef } from './project-commands.js';
 import { isSettledStatus } from '../kernel/tasks/state-machine.js';
 import { CONVERSATION_EVENT_TYPES } from '../kernel/tasks/events.js';
 import type { ApiClient } from './api-client.js';
@@ -166,7 +167,7 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
     .argument('<诉求>', '你要做的事')
     .option('--agent <Agent>', '指定 Worker（id 或名称）；给了就不经 Manager 澄清，直接派给它')
     .option('--title <标题>', '任务标题，默认取诉求首行')
-    .option('--project <项目 id>', '归属项目')
+    .option('--project <项目>', '归属项目：项目 id、项目名，或 project:<…>')
     .option('--team <团队 id>', '归属团队')
     .option('--direct', '绕过 Manager，由内核直接派给 Worker')
     .option('--review <方式>', '验收方式：human（关单前要你放行）/ auto（派单方验收即关单）')
@@ -197,7 +198,8 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
           request,
           ...(opts.title ? { title: String(opts.title) } : {}),
           ...(opts.agent ? { agent: String(opts.agent) } : {}),
-          ...(opts.project ? { projectId: String(opts.project) } : {}),
+          // 前缀在这里剥掉，id 与名称原样透传给内核解析（SPEC §13：名称仅作便利别名）
+          ...(opts.project ? { projectId: resolveProjectRef(String(opts.project)) } : {}),
           ...(opts.team ? { teamId: String(opts.team) } : {}),
           ...(opts.direct ? { direct: true } : {}),
           ...(review !== undefined ? { requiresHumanAcceptance: review === 'human' } : {}),

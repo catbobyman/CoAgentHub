@@ -1,9 +1,14 @@
-import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { CoagentError } from '../../shared/errors.js';
 import { ID_PREFIX, newId } from '../../shared/ids.js';
 import type { Queryable } from '../db/queryable.js';
 import type { EventLog } from '../events/event-log.js';
+import {
+  fingerprint,
+  IdempotencyGuard,
+  SerialChains,
+  type IdempotencyScope,
+} from '../events/idempotency.js';
 import type { KernelEvent } from '../events/types.js';
 import {
   ACTOR_HUMAN,
@@ -35,14 +40,22 @@ import {
   removeTaskDirectory,
   taskDirLayout,
 } from './directory.js';
+import { ProjectStore } from '../projects/store.js';
+import { PROJECT_EVENT_TYPES } from '../projects/events.js';
+import { isProjectOpenForWork } from '../projects/state-machine.js';
 import {
   CONVERSATION_EVENT_TYPES,
-  IDEMPOTENCY_EVENT_TYPE,
   NOTIFICATION_TASK_EVENT_TYPES,
   TASK_EVENT_TYPES,
 } from './events.js';
 import { isSuccessResultStatus, type ResultStatus } from './result-document.js';
-import { assertTransition, transitionLabel, type TaskStatus, type TaskTrigger } from './state-machine.js';
+import {
+  assertTransition,
+  isTaskSettled,
+  transitionLabel,
+  type TaskStatus,
+  type TaskTrigger,
+} from './state-machine.js';
 import { TaskStore, type TransitionPatch } from './store.js';
 import type { AgentDispatcher, ListTasksFilter, TaskAgentRef, TaskRecord } from './types.js';
 
@@ -161,28 +174,8 @@ interface TransitionRequest {
   idempotencyKey?: string | null;
 }
 
-/** 幂等键的作用域（SPEC §10）：`工具名:调用方:主体:客户端键`，见 {@link TaskService.idempotent}。 */
-interface IdempotencyScope {
-  callerId: string;
-  /** 这次操作的主体对象（任务 id / 会话 id）；没有就给 null */
-  subjectId: string | null;
-  key?: string | null;
-}
-
 const clip = (text: string, limit: number): string =>
   text.length <= limit ? text : `${text.slice(0, limit)}…`;
-
-/**
- * 一次调用的内容指纹，用于把"重试同一次调用"与"换了内容却复用键"区分开。
- *
- * 各段按长度前缀拼接：直接用分隔符拼的话，`("ab","c")` 与 `("a","bc")` 会撞成同一个
- * 指纹，而那意味着两次内容不同的派单被当成同一次重试——正是这个函数要防的事。
- */
-const fingerprint = (...parts: string[]): string =>
-  createHash('sha256')
-    .update(parts.map((part) => `${part.length}:${part}`).join('|'))
-    .digest('hex')
-    .slice(0, 16);
 
 /**
  * 关单前要不要人放行的默认值（SPEC §5）。
@@ -202,13 +195,25 @@ export class TaskService {
   private readonly tasks: TaskStore;
   private readonly conversations: ConversationStore;
   private readonly inbox: InboxProjection;
+  /**
+   * 项目表的**只读**视图。
+   *
+   * 存在的理由只有一条：派单时给的 `projectId` 必须当场校验。存一个指向不存在
+   * 项目的 id，症状是任务在项目活动流里永远不出现、而任何地方都不报错——
+   * 与"过滤参数拼错却被静默忽略"是同一类失败（见 api/schemas.ts 顶部）。
+   * 刻意不依赖 ProjectService：任务域只需要查状态，它没有任何办法迁移项目状态。
+   */
+  private readonly projects: ProjectStore;
   /** per-任务的串行链，保证同一任务上的迁移与事件严格有序。 */
-  private readonly chains = new Map<string, Promise<unknown>>();
+  private readonly chains = new SerialChains();
+  private readonly idempotency: IdempotencyGuard;
 
   constructor(private readonly options: TaskServiceOptions) {
     this.tasks = new TaskStore(options.db);
     this.conversations = new ConversationStore(options.db);
+    this.projects = new ProjectStore(options.db);
     this.inbox = new InboxProjection(options.eventLog);
+    this.idempotency = new IdempotencyGuard(options.eventLog);
   }
 
   /**
@@ -218,55 +223,20 @@ export class TaskService {
    * 那时任务还不存在，但"同键的两次调用不能并发"这条要求是一样的。
    */
   private withChain<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.chains.get(key) ?? Promise.resolve();
-    const next = previous.then(fn, fn);
-    this.chains.set(
-      key,
-      next.catch(() => undefined),
-    );
-    return next;
+    return this.chains.run(key, fn);
   }
 
   private withTaskLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
     return this.withChain(taskId, fn);
   }
 
-  /**
-   * 客户端幂等（SPEC §10：全员幂等）。
-   *
-   * 做法：把上一次的返回值存进一条带幂等键的事件，重复调用直接回放它，
-   * **副作用一次都不会重做**。刻意不建幂等表——事件表已有 idempotency_key
-   * 唯一索引，再建一张表就是同一件事的第二份真相。
-   */
-  private async idempotent<T>(
+  /** 客户端幂等（SPEC §10：全员幂等）。实现见 kernel/events/idempotency.ts。 */
+  private idempotent<T>(
     scope: string,
     context: IdempotencyScope,
     run: () => Promise<T>,
   ): Promise<T> {
-    const key = context.key;
-    if (!key) return run();
-    // 键必须带上**调用方与主体**两个维度。只用 `工具名:客户端键` 的话，
-    // 一个 Worker 在下一个任务里复用同一个键（模型极爱用 "1" / "retry"）就会
-    // 拿回上一个任务的结果，而新任务静默停在原状态——这是最难查的一类失败：
-    // 工具报成功、日志里没有错误、只有状态没动。
-    const fullKey = `${scope}:${context.callerId}:${context.subjectId ?? '-'}:${key}`;
-    const prior = await this.options.eventLog.findByIdempotencyKey(fullKey);
-    if (prior !== null) return prior.payload.result as T;
-
-    const result = await run();
-    const { event, created } = await this.options.eventLog.appendDetailed({
-      type: IDEMPOTENCY_EVENT_TYPE,
-      actor: ACTOR_KERNEL,
-      idempotencyKey: fullKey,
-      payload: {
-        scope,
-        subjectId: context.subjectId,
-        callerId: context.callerId,
-        result: result as unknown,
-      },
-    });
-    // 竞态：另一个并发调用抢先记下了结果，以它为准，保证两边返回同一份
-    return created ? result : (event.payload.result as T);
+    return this.idempotency.run(scope, context, run);
   }
 
   /** 状态迁移类调用的幂等作用域：调用方是那个 Agent（没有就是 actor），主体是任务。 */
@@ -450,6 +420,55 @@ export class TaskService {
     }
   }
 
+  /**
+   * 项目下尚未收尾的任务数（{@link ProjectTaskPort} 的一员）。
+   *
+   * 走 SQL 聚合而不是拉回列表再数：闸门数字必须诚实，理由见 TaskStore 同名方法。
+   */
+  async countOpenTasks(projectId: string): Promise<number> {
+    const byStatus = await this.tasks.countByStatusForProject(projectId);
+    return Object.entries(byStatus)
+      .filter(([status]) => !isTaskSettled(status))
+      .reduce((sum, [, count]) => sum + count, 0);
+  }
+
+  /**
+   * 把一个既有任务挂进项目（08 号票：Task → Project 升格链条的第二步）。
+   *
+   * 只改归属、不碰状态机——正在跑的任务被升格之后还在跑。事件挂在**任务的串行链**上，
+   * 与该任务的其他事件严格有序，否则项目活动流里会出现"任务先完成、后加入项目"。
+   *
+   * 它是 {@link ProjectTaskPort} 的实现之一：项目域能对任务做的事仅此而已。
+   */
+  assignProject(input: { taskId: string; projectId: string; actor: string }): Promise<TaskRecord> {
+    return this.withTaskLock(input.taskId, async () => {
+      const task = await this.tasks.require(input.taskId);
+      if (task.projectId === input.projectId) return task;
+      await this.requireProjectOpenForWork(input.projectId);
+
+      const updated = await this.tasks.assignProject(task.id, input.projectId);
+      if (updated === null) {
+        throw new CoagentError('task_not_found', `找不到任务 "${task.id}"`, {
+          details: { taskId: task.id },
+        });
+      }
+      await this.options.eventLog.append({
+        type: PROJECT_EVENT_TYPES.taskAttached,
+        actor: input.actor,
+        taskId: updated.id,
+        projectId: input.projectId,
+        teamId: updated.teamId,
+        payload: {
+          taskId: updated.id,
+          title: updated.title,
+          status: updated.status,
+          previousProjectId: task.projectId,
+        },
+      });
+      return updated;
+    });
+  }
+
   /** 往任务线程发一条消息（Worker 的进度播报、人的插话）。 */
   async postTaskMessage(input: {
     taskId: string;
@@ -565,11 +584,39 @@ export class TaskService {
     );
   }
 
+  /**
+   * 派单前校验归属项目（SPEC §4、§7），并把引用**收敛成规范 id**。
+   *
+   * 三件事：引用得解析得开（id 或名称都收，SPEC §13：名称仅作便利别名）、
+   * 项目得存在、它的状态得允许接新活。第三条是人按下的暂停键真正生效的地方——
+   * 不校验的话，`coagent project pause` 只是改了个字段，Manager 照样往里派单。
+   *
+   * 返回记录而不是 void，是为了让调用方落库时用解析后的 id：存一个名字进
+   * `tasks.project_id` 的话，项目改名当天所有投影都会静默失灵。
+   */
+  private async requireProjectOpenForWork(ref: string): Promise<{ id: string; name: string }> {
+    const project = await this.projects.resolve(ref);
+    if (!isProjectOpenForWork(project.status)) {
+      throw new CoagentError(
+        'conflict',
+        `项目「${project.name}」当前是 ${project.status}，不接新任务。` +
+          `先 \`coagent project resume ${project.id}\` 让它跑起来，或把任务派到别的项目下。`,
+        { details: { projectId: project.id, status: project.status } },
+      );
+    }
+    return { id: project.id, name: project.name };
+  }
+
   private async doDelegate(input: DelegateTaskInput): Promise<TaskRecord> {
     // 前置校验放在建任何东西之前：派单目标不存在是最常见的失败，
     // 让它在"什么都还没建"的时候失败，回滚就完全不必发生。
     const assignee = await this.options.agents.get(input.assignee);
     if (input.conversationId) await this.conversations.require(input.conversationId);
+    // 校验的是**生效的**那个项目引用（显式参数优先，其次是执行者自己的归属），
+    // 而不是只校验显式参数：落库的是哪个就该校验哪个。
+    const projectRef = input.projectId ?? assignee.projectId ?? null;
+    const effectiveProjectId =
+      projectRef === null ? null : (await this.requireProjectOpenForWork(projectRef)).id;
 
     const taskId = newId('task');
     const dir = path.join(this.options.tasksRoot, taskId);
@@ -585,7 +632,7 @@ export class TaskService {
         delegatedBy: input.delegatedBy,
         assigneeAgentId: assignee.id,
         teamId: input.teamId ?? assignee.teamId ?? null,
-        projectId: input.projectId ?? assignee.projectId ?? null,
+        projectId: effectiveProjectId,
         requiresHumanAcceptance:
           input.requiresHumanAcceptance ?? defaultRequiresHumanAcceptance(input.delegatedBy),
       });
@@ -603,6 +650,11 @@ export class TaskService {
           actor: input.delegatedBy,
           conversationId,
           taskId,
+          // 关联字段挂全（SPEC §7：消息只存一份，各视图按字段过滤投影）：
+          // 少挂 projectId 的话，项目活动流里就看不到"这活是什么时候从对话里
+          // 冒出来的"，而那正是项目最开头的一条
+          teamId: task.teamId,
+          projectId: task.projectId,
           payload: { taskId, title: task.title },
         });
       }
@@ -713,25 +765,30 @@ export class TaskService {
     const manager = input.direct === true ? null : await this.findManager();
 
     if (manager !== null && !input.assignee) {
-      // 交给 Manager 的那条路上，"归属项目/团队"没有任何东西消费得了它们：
-      // delegate_task 还没有对应参数（05、08 号票才有团队与项目）。
-      // 静默丢掉是最坏的处理——人会以为自己指定成功了（SPEC §13：不静默猜测）。
-      const unsupported = [
-        input.projectId ? '--project' : null,
-        input.teamId ? '--team' : null,
-      ].filter((flag): flag is string => flag !== null);
-      if (unsupported.length > 0) {
+      // 交给 Manager 的那条路上，`--team` 还没有任何东西消费得了它：delegate_task
+      // 没有对应参数（团队是 05 号票的能力）。静默丢掉是最坏的处理——人会以为
+      // 自己指定成功了（SPEC §13：不静默猜测）。
+      // `--project` 从 08 号票起可用：delegate_task 有了 projectId，内核把人的指定
+      // 原样带到派单那一刻（下面的 project hint）。
+      if (input.teamId) {
         throw new CoagentError(
           'invalid_request',
-          `${unsupported.join('、')} 目前只在直派模式下生效（项目与团队分别是 08、05 号票的能力，` +
-            `Manager 的 delegate_task 还没有对应参数）。要指定它们请加 --direct 绕过 Manager。`,
-          { details: { unsupported, managerId: manager.id } },
+          '--team 目前只在直派模式下生效（团队是 05 号票的能力，Manager 的 delegate_task ' +
+            '还没有对应参数）。要指定它请加 --direct 绕过 Manager。',
+          { details: { unsupported: ['--team'], managerId: manager.id } },
         );
       }
+      // 项目得先存在且能接活，否则人会以为自己归好类了，而 Manager 派单时才失败
+      const project =
+        input.projectId === null || input.projectId === undefined
+          ? null
+          : await this.requireProjectOpenForWork(input.projectId);
+
       return this.startWorkViaManager(manager, {
         request: input.request,
         title,
         actor,
+        ...(project !== null ? { project } : {}),
         ...(input.requiresHumanAcceptance !== undefined
           ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
           : {}),
@@ -816,6 +873,8 @@ export class TaskService {
       request: string;
       title: string;
       actor: string;
+      /** 人指定的归属项目：同样转成硬要求，由 Manager 在 delegate_task 时带上 */
+      project?: { id: string; name: string };
       /** 人指定的验收方式：转成给 Manager 的硬要求，由它在 delegate_task 时带上 */
       requiresHumanAcceptance?: boolean;
     },
@@ -839,16 +898,21 @@ export class TaskService {
         workers: workers
           .filter((w) => w.state !== 'disabled' && w.state !== 'error')
           .map((w) => ({ name: w.name, state: w.state })),
-        // 人的显式要求要原样带到派单那一刻，否则 `--review human` 在 manager 模式下
-        // 就是一个"接受了但没生效"的参数
-        ...(input.requiresHumanAcceptance !== undefined
-          ? {
-              hint:
-                input.requiresHumanAcceptance
-                  ? '人指定了这件事**需人工验收**：delegate_task 时请带 requiresHumanAcceptance: true。'
-                  : '人指定了这件事**自动验收**：delegate_task 时请带 requiresHumanAcceptance: false。',
-            }
-          : {}),
+        // 人的显式要求要原样带到派单那一刻，否则 `--project` / `--review human`
+        // 在 manager 模式下就是"接受了但没生效"的参数
+        ...(() => {
+          const hints = [
+            input.project
+              ? `人指定了这件事归属项目「${input.project.name}」：delegate_task 时请带 projectId: "${input.project.id}"。`
+              : null,
+            input.requiresHumanAcceptance === undefined
+              ? null
+              : input.requiresHumanAcceptance
+                ? '人指定了这件事**需人工验收**：delegate_task 时请带 requiresHumanAcceptance: true。'
+                : '人指定了这件事**自动验收**：delegate_task 时请带 requiresHumanAcceptance: false。',
+          ].filter((line): line is string => line !== null);
+          return hints.length > 0 ? { hint: hints.join('\n') } : {};
+        })(),
       }),
       actor: input.actor,
     });
@@ -1291,6 +1355,9 @@ export class TaskService {
           actor: ACTOR_KERNEL,
           conversationId,
           taskId: task.id,
+          // 同上：关联字段挂全，项目活动流才看得到"这件事结束了"
+          teamId: task.teamId,
+          projectId: task.projectId,
           payload: {
             taskId: task.id,
             title: task.title,

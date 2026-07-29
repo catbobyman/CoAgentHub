@@ -2,6 +2,7 @@ import { displayWidth, formatFields, type Field } from './format.js';
 import type { KernelEvent } from '../kernel/events/types.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../kernel/agents/events.js';
 import { renderTaskEventLine } from './task-render.js';
+import { renderProjectEventLine } from './project-render.js';
 
 /**
  * Agent 与其事件流的人类可读渲染。
@@ -147,10 +148,14 @@ export function renderEventLine(event: KernelEvent): string {
     case NOTIFICATION_EVENT_TYPES.agentFailed:
       return `${head} ⚠ 需要你处理：${str(payload.message)}\n         ${str(payload.hint)}`;
     default:
-      // 任务线程里混着 Agent 域与任务域两类事件（它们带同一个 task_id），
-      // 两套渲染在这里接力，`watch agent:` 与 `watch task:` 才看得到同一份可读输出。
+      // 一条线程里往往混着好几个域的事件（它们带同一个 task_id 或 project_id），
+      // 几套渲染在这里接力，`watch agent:` / `watch task:` / `watch project:` 与
+      // `project show` 才看得到同一份可读输出。少接一棒的症状是某个域的事件
+      // 突然退化成一行 JSON，而人会以为那是别的东西。
       return (
-        renderTaskEventLine(event) ?? `${head} ${event.type} ${clip(JSON.stringify(payload), 200)}`
+        renderTaskEventLine(event) ??
+        renderProjectEventLine(event) ??
+        `${head} ${event.type} ${clip(JSON.stringify(payload), 200)}`
       );
   }
 }

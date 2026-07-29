@@ -33,8 +33,10 @@ import {
 import { createApiClient, type KernelStatus } from './api-client.js';
 import { formatDuration, formatFields, type Field } from './format.js';
 import { registerAgentCommands } from './agent-commands.js';
+import { registerProjectCommands } from './project-commands.js';
 import { registerTaskCommands } from './task-commands.js';
 import { taskStatusLabel } from './task-render.js';
+import { projectStatusLabel } from './project-render.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
 
 function daemonSummaryFields(state: DaemonState, uptimeSec?: number): Field[] {
@@ -315,6 +317,16 @@ function renderStatus(status: KernelStatus, state: DaemonState): string {
         : '未创建（coagent manager init）',
     ]);
   }
+  if (status.projects) {
+    const projects = status.projects;
+    const byStatus = Object.entries(projects.byStatus ?? {})
+      .map(([key, count]) => `${projectStatusLabel(key)} ${count}`)
+      .join('、');
+    fields.push([
+      '项目',
+      projects.total === 0 ? '暂无（coagent project create <名称>）' : `${projects.total} 个（${byStatus}）`,
+    ]);
+  }
   // 工作台摘要要先说"有没有事等你处理"——收件箱是人在这个平台上的主要入口
   if (status.tasks) {
     const tasks = status.tasks;
@@ -385,6 +397,7 @@ export function buildProgram(): Command {
   registerDaemonCommands(program);
   registerStatusCommand(program);
   registerAgentCommands(program, { connect: connectToKernel });
+  registerProjectCommands(program, { connect: connectToKernel });
   registerTaskCommands(program, { connect: connectToKernel });
 
   /**

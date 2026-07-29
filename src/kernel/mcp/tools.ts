@@ -20,8 +20,10 @@ import type { ToolContext } from './tool-kit.js';
  * 后续票在这里加档：
  * - 10 号票的 Manager 专属组（`spawn_worker` / `sleep_agent` / `wake_agent` /
  *   `list_agents` / `request_human`）应当是**在派单方之上再叠一层**，
- *   只给 `manager`，不给 `leader`——§10 的表就是这么分的；
- * - 08 号票的 `create_project` / `close_project` 叠在派单方那一层。
+ *   只给 `manager`，不给 `leader`——§10 的表就是这么分的。
+ *
+ * 08 号票的 `create_project` / `close_project` 已按此叠在派单方那一层
+ * （见 delegator-tools.ts），本文件的角色划分不因此改变。
  */
 
 export { WORKER_MCP_TOOLS, registerWorkerTools } from './worker-tools.js';

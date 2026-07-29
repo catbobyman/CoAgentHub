@@ -70,7 +70,7 @@ export const CONVERSATION_EVENT_TYPES = {
 /**
  * 幂等调用的结果存根。
  *
- * 不是业务事件，因此**不挂 taskId**——挂了它就会出现在任务线程里，
- * 把一条给机器看的记录混进给人看的时间流。任务 id 放在 payload 里，仍可审计。
+ * 定义已上移到 kernel/events/idempotency.ts —— 08 号票的项目域要用同一份幂等实现，
+ * 常量与实现分居两处迟早会分叉。这里保留再导出，任务域的既有引用不必跟着改。
  */
-export const IDEMPOTENCY_EVENT_TYPE = 'kernel.idempotency.recorded';
+export { IDEMPOTENCY_EVENT_TYPE } from '../events/idempotency.js';

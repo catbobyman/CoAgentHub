@@ -43,6 +43,7 @@ beforeEach(async () => {
     eventLog: env.eventLog,
     version: 'test',
     taskService: env.taskService,
+    projectService: env.projectService,
     agentStore: env.agentStore,
   });
   const address = await api.listen({ host: '127.0.0.1', port: 0 });
@@ -577,18 +578,43 @@ describe('人机频道与"聊两句不生成任务" (SPEC §4)', () => {
     assert.equal(started.task, null);
   });
 
-  it('manager 模式下给不了归属项目/团队时吵闹地失败，而不是假装接受（SPEC §13）', async () => {
+  it('manager 模式下给不了归属团队时吵闹地失败，而不是假装接受（SPEC §13）', async () => {
     await assert.rejects(
-      env.taskService.startWork({ request: '给订单服务加限流', projectId: 'prj_1' }),
+      env.taskService.startWork({ request: '给订单服务加限流', teamId: 'tem_1' }),
       (error: unknown) => {
         const err = error as { code?: string; message?: string };
         assert.equal(err.code, 'invalid_request');
-        assert.match(String(err.message), /--project/);
+        assert.match(String(err.message), /--team/);
         assert.match(String(err.message), /--direct/);
         return true;
       },
     );
     // 失败得早：连会话都不该留下
+    assert.equal((await env.taskService.listConversations()).length, 0);
+  });
+
+  it('归属项目从 08 号票起在 manager 模式下也生效，作为硬要求带给 Manager', async () => {
+    const project = await env.projectService.createProject({
+      name: '限流治理',
+      createdBy: 'human',
+      activate: true,
+    });
+    const started = await env.taskService.startWork({
+      request: '给订单服务加限流',
+      projectId: project.id,
+    });
+    const toManager = env.delivered.find((d) => d.agentId === manager.id);
+    assert.ok(toManager, '澄清消息应当投给 Manager');
+    assert.match(toManager!.message.text, /限流治理/);
+    assert.match(toManager!.message.text, new RegExp(`projectId: "${project.id}"`));
+    assert.equal(started.task, null, '仍然是 Manager 判断可以开工时才物化任务');
+  });
+
+  it('指定了不存在的项目时立刻失败，不留下一条注定派不出去的会话', async () => {
+    await assert.rejects(
+      env.taskService.startWork({ request: '给订单服务加限流', projectId: 'prj_nope' }),
+      (error: unknown) => (error as { code?: string }).code === 'project_not_found',
+    );
     assert.equal((await env.taskService.listConversations()).length, 0);
   });
 

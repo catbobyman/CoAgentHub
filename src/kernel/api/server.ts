@@ -5,11 +5,13 @@ import type { EventLog } from '../events/event-log.js';
 import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/errors.js';
 import { appendEventSchema, eventQuerySchema, parseOrThrow } from './schemas.js';
 import { registerAgentRoutes } from './agent-routes.js';
+import { registerProjectRoutes } from './project-routes.js';
 import { registerTaskRoutes } from './task-routes.js';
 import { registerMcpRoutes } from '../mcp/server.js';
 import type { AgentSupervisor } from '../agents/supervisor.js';
 import type { AgentStore } from '../agents/store.js';
 import type { ManagerService } from '../agents/manager.js';
+import type { ProjectService } from '../projects/service.js';
 import type { TaskService } from '../tasks/service.js';
 import { WsHub } from './ws.js';
 
@@ -22,9 +24,12 @@ export interface ApiServerOptions {
   managerService?: ManagerService;
   /** 任务领域服务；给了就挂上 /api/work、/api/tasks、/api/conversations、/api/inbox（03 号票） */
   taskService?: TaskService;
+  /** 项目领域服务；给了就挂上 /api/projects 那一组端点（08 号票） */
+  projectService?: ProjectService;
   /**
-   * Agent 记录读写。与 taskService 一起给才会挂上 MCP 端点——
-   * MCP 调用必须能按凭据认出调用方是谁，缺了它工具面就没有身份可依。
+   * Agent 记录读写。与 taskService、projectService 一起给才会挂上 MCP 端点——
+   * MCP 调用必须能按凭据认出调用方是谁，缺了它工具面就没有身份可依；
+   * 派单方的工具面里含 create_project / close_project，缺了项目服务就没法注册。
    */
   agentStore?: AgentStore;
   /** 收到 POST /api/daemon/stop 时调用；由守护进程注入优雅停机逻辑 */
@@ -159,11 +164,16 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
     });
   }
 
+  if (options.projectService !== undefined) {
+    registerProjectRoutes(app, { projectService: options.projectService, eventLog, wrap });
+  }
+
   if (options.taskService !== undefined) {
     registerTaskRoutes(app, { taskService: options.taskService, eventLog, wrap });
-    if (options.agentStore !== undefined) {
+    if (options.agentStore !== undefined && options.projectService !== undefined) {
       registerMcpRoutes(app, {
         taskService: options.taskService,
+        projectService: options.projectService,
         agentStore: options.agentStore,
         ...(options.onError !== undefined ? { onError: options.onError } : {}),
       });

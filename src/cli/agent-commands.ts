@@ -58,8 +58,13 @@ export function resolveAgentRef(raw: string): string {
   return target.id;
 }
 
-/** `coagent watch` 支持的目标类型。19 号票补 team/project 时加在这里。 */
-const WATCHABLE = ['agent', 'task', 'conversation'] as const;
+/**
+ * `coagent watch` 支持的目标类型。19 号票补 team 时加在这里。
+ *
+ * `project` 由 08 号票加入：项目活动流本来就是同一条事件流按 project_id 的投影
+ * （SPEC §7），少了它人就只能一个任务一个任务地旁听，看不到项目全貌。
+ */
+const WATCHABLE = ['agent', 'task', 'conversation', 'project'] as const;
 type WatchableType = (typeof WATCHABLE)[number];
 
 /**
@@ -94,7 +99,7 @@ function encodeRef(ref: string): string {
  */
 async function describeWatchTarget(
   client: ApiClient,
-  target: { type: 'agent' | 'task' | 'conversation'; id: string },
+  target: { type: WatchableType; id: string },
 ): Promise<{ filter: WatchFilter; label: string }> {
   switch (target.type) {
     case 'agent': {
@@ -115,6 +120,14 @@ async function describeWatchTarget(
         filter: { conversationId: conversation.id },
         label: `conversation:${conversation.id}（${conversation.title}）`,
       };
+    }
+    case 'project': {
+      // 项目活动流 = 同一条事件流按 project_id 的投影（SPEC §7）：
+      // 这里旁听到的与 `coagent project show` 的「最近活动」是同一批行
+      const project = await client.get<{ id: string; name: string }>(
+        `/api/projects/${encodeRef(target.id)}`,
+      );
+      return { filter: { projectId: project.id }, label: `project:${project.id}（${project.name}）` };
     }
   }
 }
