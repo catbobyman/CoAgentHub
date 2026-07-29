@@ -43,6 +43,8 @@ const CAPABILITIES: AdapterCapabilities = {
   rateLimitSignal: 'events',
   mcpInjection: 'config-file',
   subagentAttribution: true,
+  /** `--add-dir`。任务目录不在 cwd 这棵树下，没有它 Worker 干不成任何活。 */
+  additionalDirectories: 'flag',
 };
 
 export interface ClaudeCodeAdapterOptions {
@@ -149,8 +151,7 @@ function buildInvocation(
   const permissionMode = mapPermissionMode(spec.permission.mode);
   if (permissionMode !== null) args.push('--permission-mode', permissionMode);
 
-  // cwd 之外的可访问目录（任务目录、worktree）。见 AgentSpawnSpec.additionalDirectories：
-  // 少了它 Worker 连 spec.md 都读不到，而 CLI 报的是"安全阻断"而不是"缺参数"。
+  // cwd 之外的可访问目录（任务目录、worktree）。见 AgentSpawnSpec.additionalDirectories。
   for (const dir of spec.additionalDirectories ?? []) {
     args.push('--add-dir', dir);
   }

@@ -130,10 +130,10 @@ export function renderEventLine(event: KernelEvent): string {
       // 三种情况措辞必须分开：真实输出里大多数这类事件只是"当前窗口还好着呢"的
       // 例行播报，一律写成"额度受限…退避重试中"会让人以为平台天天在限流。
       return payload.exhausted
-        ? `${head} 额度已耗尽：${str(payload.reason)}（该厂商需等窗口重置）`
+        ? `${head} 额度已耗尽（${str(payload.reason)}）：${clip(str(payload.detail))}`
         : payload.retryAfterMs != null
-          ? `${head} 额度退避重试：${str(payload.reason)}（${str(payload.retryAfterMs)}ms 后重试）`
-          : `${head} 额度状态：${str(payload.detail)}`;
+          ? `${head} 额度退避重试（${str(payload.reason)}）：${str(payload.retryAfterMs)}ms 后重试`
+          : `${head} 额度状态（${str(payload.reason)}）：${clip(str(payload.detail))}`;
     case AGENT_EVENT_TYPES.streamNotice:
       return `${head} CLI 提示（${str(payload.severity)}${payload.code ? `/${str(payload.code)}` : ''}）：${clip(str(payload.text))}`;
     case AGENT_EVENT_TYPES.error:

@@ -62,6 +62,38 @@ const TASK_STATUS_LABEL: Record<string, string> = {
 export const taskStatusLabel = (status: string): string =>
   `${TASK_STATUS_LABEL[status] ?? status}（${status}）`;
 
+/**
+ * `--wait` 超时时说人话。
+ *
+ * 早先这里一律写"任务还在跑，继续旁听即可"，而实测最常见的超时形态恰恰**不是**
+ * 还在跑：Worker 已经结束回合、只是没 ack / 没 submit（比如它读不到任务目录，
+ * 于是回了一句"我被挡住了"就收工）。一句笃定的"还在跑"会把人引去干等，
+ * 而真正该看的是那个 Agent 到底说了什么。
+ *
+ * 所以按状态分开措辞，并且**只陈述已知事实**：状态是什么、下一步该由谁动、
+ * 去哪里看证据。平台没有回合级看门狗之前，这条消息就是人唯一的线索。
+ */
+export function taskWaitTimeoutMessage(task: TaskView): string {
+  const watch = `\`coagent watch task:${task.id}\``;
+  const logs =
+    task.assigneeAgentId === null
+      ? '`coagent agent logs <Worker 名>`'
+      : `\`coagent agent logs ${task.assigneeAgentId}\``;
+  const head = `等待任务 ${task.id} 超时（状态仍是 ${taskStatusLabel(task.status)}）。`;
+
+  if (task.status === 'assigned') {
+    return (
+      `${head}Worker 一直没有调 ack_task 认领。` +
+      `它可能仍在思考，也可能这一回合已经结束却没认领（读不到任务目录、工具被拒等）。` +
+      `用 ${logs} 看它这一回合到底做了什么，再决定是重派还是修环境。`
+    );
+  }
+  if (task.status === 'in_progress') {
+    return `${head}Worker 已接单但还没提交结果。用 ${watch} 继续旁听，或用 ${logs} 看它卡在哪一步。`;
+  }
+  return `${head}用 ${watch} 继续旁听。`;
+}
+
 const RESULT_LABEL: Record<string, string> = {
   SUCCESS: '成功',
   SUCCESS_WITH_NOTES: '成功（有说明）',

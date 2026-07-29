@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createClaudeCodeAdapter } from '../../src/kernel/adapters/claude-code/adapter.js';
+import { RATE_LIMIT_UNPARSED } from '../../src/kernel/adapters/claude-code/normalize.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
 import { resolveExecutable } from '../../src/kernel/adapters/spawn.js';
 import type { AgentSession, NormalizedEvent } from '../../src/kernel/adapters/types.js';
@@ -176,15 +177,19 @@ describe(
       );
 
       // 额度事件只在已登录时才出现，所以这条断言只有在登录后才有意义。
-      // 不硬性要求它出现（CLI 不保证每回合都播报），但只要出现就必须解得开——
-      // 解不开意味着 11 号票拿到的是一条什么都说明不了的空事件。
-      for (const quotaEvent of events.filter((e) => e.kind === 'rate_limit')) {
-        if (quotaEvent.kind !== 'rate_limit') continue;
-        assert.ok(
-          quotaEvent.quota != null || quotaEvent.retryAfterMs !== null,
-          `额度事件既没解析出额度快照也不是退避重试，字段可能已漂移：${JSON.stringify(quotaEvent)}`,
-        );
-      }
+      // 不硬性要求它出现（CLI 不保证每回合都播报），但只要出现就必须解得开。
+      //
+      // 只认哨兵分类，不去断言"必须有 quota"：额度真的耗尽时走的是按文案匹配那条路
+      // （detectExhaustedQuota），它本来就没有结构化快照。拿 quota 是否为空当判据，
+      // 会在真正额度耗尽的那一刻误报成"字段漂移"。
+      const drifted = events.filter(
+        (e) => e.kind === 'rate_limit' && e.reason === RATE_LIMIT_UNPARSED,
+      );
+      assert.deepEqual(
+        drifted,
+        [],
+        `额度事件的 rate_limit_info 读不出来了，11 号票的输入已断供：${JSON.stringify(drifted)}`,
+      );
 
       // 常驻：一个回合之后进程还活着，能接第二条
       assert.ok(session.pid !== null, '回合结束后常驻进程应仍然存活');

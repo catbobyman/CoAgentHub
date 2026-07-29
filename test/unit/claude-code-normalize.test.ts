@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeClaudeCodeLine } from '../../src/kernel/adapters/claude-code/normalize.js';
+import {
+  normalizeClaudeCodeLine,
+  RATE_LIMIT_UNPARSED,
+} from '../../src/kernel/adapters/claude-code/normalize.js';
 import type { NormalizedEvent } from '../../src/kernel/adapters/types.js';
 
 /**
@@ -379,11 +382,33 @@ describe('Claude Code stream-json 归一化', () => {
       const event = one(JSON.stringify({ type: 'rate_limit_event', session_id: 's1' }));
       assert.partialDeepStrictEqual(event, {
         kind: 'rate_limit',
-        reason: 'rate_limit',
+        // 哨兵分类：真 CLI 的用例据此在字段漂移的第一时间报警
+        reason: RATE_LIMIT_UNPARSED,
         exhausted: false,
         resetAtEpochSec: null,
         quota: null,
       });
+    });
+
+    it('额度耗尽（文案匹配那条路）不带 quota，且**不能**被当成字段漂移', () => {
+      // 这两条路必须能分开：拿"没有 quota"当漂移信号，会在真正额度耗尽的
+      // 那一刻误报——而那正是 11 号票最需要信号可信的时刻。
+      const event = one(
+        JSON.stringify({
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          result: 'Claude AI usage limit reached|1900000000',
+          session_id: 's1',
+        }),
+      );
+      assert.partialDeepStrictEqual(event, {
+        kind: 'rate_limit',
+        reason: 'usage_limit_reached',
+        exhausted: true,
+        quota: null,
+      });
+      assert.notEqual((event as { reason: string }).reason, RATE_LIMIT_UNPARSED);
     });
 
     it('system/notification(stop-hook-error) → notice(error)，不再落 unrecognized', () => {

@@ -95,6 +95,15 @@ export interface AdapterCapabilities {
   mcpInjection: McpInjection;
   /** 事件流里能否区分子代理消息（Claude 的 parent_tool_use_id）。 */
   subagentAttribution: boolean;
+  /**
+   * 能否放行 cwd 之外的目录（见 {@link AgentSpawnSpec.additionalDirectories}）。
+   *
+   * `none` 不是"随便，反正忽略掉"：任务目录不在 cwd 这棵树下，声明 `none`
+   * 等于宣告"这家 CLI 的 Worker 读不到 spec.md 也写不了 result.md"，
+   * 上层必须据此改用别的落地方式（例如把任务目录直接设成该 Agent 的 cwd），
+   * 而不是照常派单再收获一串无解的权限错误。
+   */
+  additionalDirectories: 'flag' | 'none';
 }
 
 // ---------------------------------------------------------------------------
@@ -203,13 +212,14 @@ export type NormalizedEvent =
       exhausted: boolean;
       detail: string;
       /**
-       * 厂商给出的结构化额度快照；拿不到就不带这个字段（或为 null）。
+       * 厂商给出的结构化额度快照；拿不到就是 null。
        *
-       * 刻意做成可选：三家里只有 Claude Code 有可编程的额度事件
-       * （见 {@link RateLimitSignal}），另两家只能靠退出码/输出探测，
-       * 硬要求这个字段等于逼它们编造数据。
+       * **必填而非可选**：可选会让"没这个能力"与"忘了填"长得一模一样，
+       * 而两者的后果天差地别——11 号票看到 undefined 时无从判断该退到探测模式
+       * 还是该报字段漂移。写成必填可空之后，三家适配器每一条 rate_limit
+       * 都被编译器逼着表态（另两家只能靠退出码探测，如实写 null 即可）。
        */
-      quota?: RateLimitQuota | null;
+      quota: RateLimitQuota | null;
     }
   /**
    * CLI 的带外提示（不是 Agent 说的话，也不一定是错误）。
@@ -299,15 +309,20 @@ export interface AgentSpawnSpec {
   /**
    * cwd 之外还允许读写的目录（SPEC §8.2 任务目录、§8.4 worktree）。
    *
-   * **不是可选的优化，是闭环的前提**：任务目录在 `~/.coagenthub/tasks/` 下，
-   * 与 Agent 的 cwd 根本不在一棵树上，而 spec.md / plan.md / progress/ / result.md
-   * 全在那里。CLI 默认只放行 cwd，实测会硬阻断：
-   * 「was blocked. For security, Claude Code may only access files in the allowed
-   * working directories for this session」。症状是 Worker 读不到需求、写不出结果，
-   * 只能回一句"我被挡住了"就收工，而平台侧看到的只是"任务一直没人提交"。
+   * ## 这是闭环的前提，不是可选的优化（本项目全篇唯一的权威说明，别处只引用）
    *
-   * 12/14 号票：Codex 用 `--add-dir` 同名参数，Kimi 若没有等价能力必须在
-   * capabilities 上显式表达，而不是静默忽略这个字段。
+   * 任务目录在 `~/.coagenthub/tasks/` 下，与 Agent 的 cwd 根本不在一棵树上，
+   * 而 spec.md / plan.md / progress/ / result.md 全在那里（SPEC §8.1：内容落盘、
+   * Agent 直接读写）。CLI 默认只放行 cwd，实测会硬阻断：
+   * 「was blocked. For security, Claude Code may only access files in the allowed
+   * working directories for this session」。
+   *
+   * 症状与根因离得极远：Worker 读不到需求、写不出结果，只能回一句"我被挡住了"
+   * 就收工；平台侧看到的却只是"任务一直停在 assigned"。真实闭环第一次跑通前，
+   * 挡在路上的正是这一条。
+   *
+   * 支持与否由 {@link AdapterCapabilities.additionalDirectories} 声明，
+   * 不支持的一家必须声明 `none` 而不是静默忽略本字段。
    */
   additionalDirectories?: string[] | undefined;
   /** 附加环境变量，与内核进程环境合并。 */

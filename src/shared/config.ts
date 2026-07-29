@@ -69,7 +69,10 @@ export interface VendorCliConfig {
    *
    * 所以处置是**保持继承 + 让故障可见 + 留出隔离开关**，而不是默认切断：
    *   - 可见：hook 失败经 `system/notification` 归一化成 `notice` 事件入库
-   *     （见 adapters/claude-code/normalize.ts），`coagent agent logs` 直接能看到；
+   *     （见 adapters/claude-code/normalize.ts），`coagent agent logs` 能看到。
+   *     注意这只是**日志级**可见，还没进 Inbox——它每回合都会来一条，
+   *     直接投进 Inbox 会把收件箱刷爆。要升级成"运行失败"级通知（SPEC §4）
+   *     得先有去重/收敛策略，那是 09 号票（观察者）的事；
    *   - 隔离：把本项设成 `project,local`（或经 `COAGENTHUB_CLAUDE_SETTING_SOURCES`）
    *     即可让 Worker 不再继承个人 hooks，代价是同时失去 user 级的权限白名单、
    *     env 与 apiKeyHelper。**别用 `--safe-mode` 代替**：它会连 `--mcp-config`

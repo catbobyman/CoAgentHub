@@ -69,6 +69,9 @@ const ONESHOT_CAPABILITIES: AdapterCapabilities = {
   perOperationApproval: false,
   interrupt: false,
   sandbox: 'none',
+  // 同理，"没法放行 cwd 之外的目录"也要能如实说出来——静默忽略的话，
+  // 上层会以为任务目录已经放行，而 Worker 那边是一串读不懂的权限错误
+  additionalDirectories: 'none',
   rateLimitSignal: 'exit-code',
   mcpInjection: 'none',
   subagentAttribution: false,

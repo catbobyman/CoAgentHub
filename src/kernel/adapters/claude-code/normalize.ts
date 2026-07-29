@@ -76,9 +76,22 @@ function detectExhaustedQuota(text: string | null): NormalizedEvent | null {
     resetAtEpochSec,
     retryAfterMs: null,
     exhausted: true,
+    // 按文案匹配的路径拿不到结构化快照，如实写 null（别编造）
+    quota: null,
     detail: truncate(text, 500),
   };
 }
+
+/**
+ * 「这类事件我们认得，但内容读不出来」的哨兵分类。
+ *
+ * 平台合成的值，不是厂商给的。存在的理由是它可被精确断言：真 CLI 的用例只要
+ * 断言"没有任何 rate_limit 事件的 reason 是它"，就能在字段漂移的第一时间报警，
+ * 而不必去猜 detail 文案。用 `exhausted` 或 `quota === null` 代替是不行的——
+ * 额度耗尽那条按文案匹配的路径（{@link detectExhaustedQuota}）本来就没有 quota，
+ * 拿它当漂移信号会在**真的额度耗尽时**误报，而那正是最不该误报的时刻。
+ */
+export const RATE_LIMIT_UNPARSED = 'rate_limit_event_unparsed';
 
 /**
  * 可编程的额度事件（SPEC §2 约束 2 说的那一个；11 号票整张票建立在解析它之上）。
@@ -108,7 +121,7 @@ function normalizeRateLimitEvent(record: Record<string, unknown>): NormalizedEve
     return [
       {
         kind: 'rate_limit',
-        reason: 'rate_limit',
+        reason: RATE_LIMIT_UNPARSED,
         resetAtEpochSec: null,
         retryAfterMs: null,
         exhausted: false,
@@ -268,6 +281,7 @@ function normalizeSystem(record: Record<string, unknown>, raw: string): Normaliz
           resetAtEpochSec: null,
           retryAfterMs: asNumber(record.delayMs) ?? asNumber(record.delay_ms),
           exhausted: false,
+          quota: null,
           detail: `第 ${asNumber(record.attempt) ?? 1} 次退避重试（${reason}）`,
         },
       ];
@@ -275,10 +289,15 @@ function normalizeSystem(record: Record<string, unknown>, raw: string): Normaliz
     case 'notification':
       return normalizeNotification(record, raw);
     case 'thinking_tokens':
-      // 思考 token 的实时计数（每几百毫秒一条）。与 stream_event 同类：
-      // 没有协作语义，逐条入库只会把事件日志和 GUI 时间流淹掉。
-      // 更要紧的是它会稀释 `unrecognized` 的信号价值——那一族事件存在的意义
-      // 是"CLI 升级了、该改适配器了"的早期预警，混进几百条计数就没人会看了。
+      // 思考 token 的实时计数（每几百毫秒一条，实测单回合十几条）。
+      //
+      // 丢弃与保留的判据是**下游有没有人要**，不是条数多少：这条计数没有任何
+      // 消费者（成本已由 result 行的 total_cost_usd 给出），而 rate_limit_event
+      // 虽然同样每回合都来，却是 11 号票冻结判定与解冻时刻的唯一来源，必须留。
+      //
+      // 顺带一个更要紧的理由：它会稀释 `unrecognized` 的信号价值——那一族事件
+      // 存在的意义是"CLI 升级了、该改适配器了"的早期预警（SPEC §2 约束 6），
+      // 混进几十条例行计数之后就没人会去看了。
       return [];
     default:
       return [{ kind: 'unrecognized', raw }];
@@ -341,6 +360,7 @@ function normalizeApiErrorMessage(record: Record<string, unknown>): NormalizedEv
         resetAtEpochSec: null,
         retryAfterMs: null,
         exhausted: true,
+        quota: null,
         detail: truncate(text, 500),
       },
     ];
