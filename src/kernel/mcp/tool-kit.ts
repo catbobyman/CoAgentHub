@@ -3,6 +3,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { toCoagentError } from '../../shared/errors.js';
 import type { KernelEvent } from '../events/types.js';
 import { renderTaskBriefing } from '../prompts/dispatch.js';
+import type { ProjectService } from '../projects/service.js';
 import type { TaskService } from '../tasks/service.js';
 import type { TaskRecord } from '../tasks/types.js';
 import type { AgentRecord } from '../agents/types.js';
@@ -18,6 +19,14 @@ import type { AgentRecord } from '../agents/types.js';
 export interface ToolContext {
   agent: Pick<AgentRecord, 'id' | 'name' | 'role'>;
   taskService: TaskService;
+  /**
+   * 项目领域服务（08 号票）。
+   *
+   * Worker 面用不到它（Worker 没有 create_project / close_project），但它仍然是
+   * ToolContext 的**必填字段**：做成可选的话，忘了注入的后果是派单方的工具列表
+   * 悄悄少两个工具，而 Manager 只会表现为"不知道该怎么建项目"，不报任何错。
+   */
+  projectService: ProjectService;
 }
 
 export function ok(text: string): CallToolResult {
@@ -79,6 +88,9 @@ export function describeTask(task: TaskRecord, spec: string | null): string {
     `状态：${task.status}`,
     `派单方：${task.delegatedBy}`,
     `执行者：${task.assigneeAgentId ?? '（无）'}`,
+    // 归属项目要说出来：派单方在验收时常常要判断"这活是哪个项目的一环"，
+    // 缺了它只能靠猜，而猜错的代价是把 A 项目的验收标准套到 B 项目上
+    task.projectId ? `归属项目：${task.projectId}` : null,
     `验收方式：${task.requiresHumanAcceptance ? '需人工验收（派单方通过后仍要人放行）' : '自动验收'}`,
     task.resultStatus ? `已提交结果：${task.resultStatus}` : null,
     task.revisionCount > 0 ? `已返工次数：${task.revisionCount}` : null,

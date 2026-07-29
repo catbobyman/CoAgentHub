@@ -21,9 +21,9 @@ import {
  * | 来源 | 工具 |
  * |---|---|
  * | §10 通用 | `get_task` `list_tasks` `read_thread` `send_message` |
- * | §10 派单方 | `delegate_task` `accept_result` `request_revision` `cancel_task` |
+ * | §10 派单方 | `delegate_task` `accept_result` `request_revision` `cancel_task` `create_project` `close_project` |
  * | 04 号票补 | `unblock_task` —— 见下方说明 |
- * | 尚未实现 | `create_project` `close_project`（08 号票）、Manager 专属那一组（10 号票） |
+ * | 尚未实现 | Manager 专属那一组（10 号票） |
  *
  * ## 为什么多了一个 `unblock_task`
  *
@@ -50,6 +50,8 @@ export const DELEGATOR_MCP_TOOLS = [
   'request_revision',
   'cancel_task',
   'unblock_task',
+  'create_project',
+  'close_project',
 ] as const;
 
 export type DelegatorToolContext = ToolContext;
@@ -244,6 +246,15 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           .max(128)
           .optional()
           .describe('这活是从哪条会话来的；带上它，人机频道与任务线程才关联得起来'),
+        projectId: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe(
+            '归属项目（prj_…）。挂上之后这个任务的全部事件都会出现在项目活动流里；' +
+              '项目已暂停或已收工时派单会被拒绝',
+          ),
         note: z.string().max(4000).optional().describe('给 Worker 的额外交代，可省'),
         requiresHumanAcceptance: z
           .boolean()
@@ -252,7 +263,16 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
         idempotencyKey: idempotencyArg,
       },
     },
-    async ({ title, spec, assignee, conversationId, note, requiresHumanAcceptance, idempotencyKey }) =>
+    async ({
+      title,
+      spec,
+      assignee,
+      conversationId,
+      projectId,
+      note,
+      requiresHumanAcceptance,
+      idempotencyKey,
+    }) =>
       guard(async () => {
         const task = await ctx.taskService.delegate({
           title,
@@ -260,6 +280,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           assignee,
           delegatedBy: actor,
           conversationId: conversationId ?? null,
+          projectId: projectId ?? null,
           note: note ?? null,
           ...(requiresHumanAcceptance !== undefined ? { requiresHumanAcceptance } : {}),
           idempotencyKey: idempotencyKey ?? null,
@@ -269,6 +290,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           [
             `已派单：${task.id}（${task.title}）`,
             `执行者：${task.assigneeAgentId}`,
+            ...(task.projectId ? [`归属项目：${task.projectId}`] : []),
             `任务目录：${task.dir}`,
             `需求已写入：${layout.spec}`,
             `验收方式：${task.requiresHumanAcceptance ? '需人工验收（你通过后还要人放行）' : '自动验收（你通过即关单）'}`,
@@ -394,6 +416,117 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           idempotencyKey: idempotencyKey ?? null,
         });
         return ok(`已解除阻塞并重派：${updated.id}，状态 ${updated.status}。`);
+      }),
+  );
+
+  // -------------------------------------------------------------------------
+  // 项目（SPEC §10 派单方那一行的后两个）
+  // -------------------------------------------------------------------------
+
+  server.registerTool(
+    'create_project',
+    {
+      title: '建项目',
+      description:
+        '把一件**多阶段 / 多团队 / 长周期**的工作立成项目。' +
+        '随便聊两句不要建项目——一两个任务就能干完的事直接 delegate_task 即可。' +
+        '给了 fromConversationId 或 fromTaskId 就是**升格**：那条会话 / 那个任务会挂到新项目下，' +
+        '人机频道上才看得出这个项目是从哪儿长出来的。' +
+        '建成后把后续任务 delegate_task 时带上 projectId，它们的进展就会汇进项目活动流。',
+      inputSchema: {
+        name: z.string().min(1).max(200).describe('项目名，唯一；它同时是 `project:<名称>` 的别名'),
+        goal: z
+          .string()
+          .max(20_000)
+          .optional()
+          .describe('目标与范围：做成什么样算完、不做什么。长文请写进文件，这里放摘要'),
+        fromConversationId: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe('由这条会话升格（cnv_…）'),
+        fromTaskId: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe('由这个已经在跑的任务升格（tsk_…）；任务会被挂进新项目，执行状态不变'),
+        leader: z
+          .string()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe('Team Leader 的 id 或名称，可省——无 Leader 的项目也完全合法'),
+        idempotencyKey: idempotencyArg,
+      },
+    },
+    async ({ name, goal, fromConversationId, fromTaskId, leader, idempotencyKey }) =>
+      guard(async () => {
+        if (fromConversationId && fromTaskId) {
+          throw new CoagentError(
+            'invalid_request',
+            'fromConversationId 与 fromTaskId 只能给一个：一次升格只有一个来源。' +
+              '任务是从会话里物化出来的，给 fromTaskId 时它的会话会被自动挂上。',
+          );
+        }
+        const common = {
+          name,
+          goal: goal ?? null,
+          createdBy: actor,
+          leaderAgentId: leader ?? null,
+          idempotencyKey: idempotencyKey ?? null,
+        };
+        const source = fromConversationId
+          ? ({ type: 'conversation', id: fromConversationId } as const)
+          : fromTaskId
+            ? ({ type: 'task', id: fromTaskId } as const)
+            : null;
+        // 直接创建的项目也直接启动：派单方的工具面里没有"启动项目"这一项
+        // （SPEC §10 只给了 create/close 两个），落在 draft 上就没人推得动它了。
+        const project =
+          source === null
+            ? await ctx.projectService.createProject({ ...common, activate: true })
+            : await ctx.projectService.promoteToProject({ ...common, from: source });
+
+        return ok(
+          [
+            `${source === null ? '已建项目' : '已升格为项目'}：${project.id}（${project.name}）`,
+            `状态：${project.status}`,
+            project.leaderAgentId ? `Leader：${project.leaderAgentId}` : 'Leader：（未指定，合法）',
+            '',
+            `后续派单请带上 projectId: "${project.id}"，这些任务的进展才会汇进项目活动流。`,
+            '项目下的任务全部验收或撤单之后，用 close_project 收工。',
+          ].join('\n'),
+        );
+      }),
+  );
+
+  server.registerTool(
+    'close_project',
+    {
+      title: '项目收工',
+      description:
+        '项目目标达成、收工。**它下面的任务必须全部已验收或已撤单**，否则内核会拒绝并告诉你还差哪几个。' +
+        '这不是"归档"——归档是人在 GUI / CLI 上做的收纳动作。' +
+        '目标没达成就别关：那种情况要么继续派单，要么把情况说给人听由人决定。',
+      inputSchema: {
+        projectId: z.string().min(1).max(128).describe('项目 id（prj_…）'),
+        note: z.string().max(20_000).optional().describe('收工说明，会进项目活动流'),
+        idempotencyKey: idempotencyArg,
+      },
+    },
+    // 刻意不暴露 force：项目下还有活着的任务却要收工，是一次需要人拍板的决定
+    // （SPEC §5：人是最高协调者）。给了 force 参数，"项目完成"就只是一句谁都能按的口号。
+    async ({ projectId, note, idempotencyKey }) =>
+      guard(async () => {
+        const project = await ctx.projectService.complete({
+          projectId,
+          actor,
+          note: note ?? null,
+          idempotencyKey: idempotencyKey ?? null,
+        });
+        return ok(`项目已收工：${project.id}（${project.name}），状态 ${project.status}。`);
       }),
   );
 }

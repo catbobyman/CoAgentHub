@@ -86,6 +86,8 @@ export interface KernelStatus {
   subscribers: { websocket: number };
   /** 03 号票起：任务与收件箱摘要，供 `coagent status` 的工作台视图 */
   tasks?: { total: number; byStatus: Record<string, number>; inbox: number };
+  /** 08 号票起：项目摘要（SPEC §12.2 的 Workspace 工作台看的就是它） */
+  projects?: { total: number; byStatus: Record<string, number> };
   /** 04 号票起：Manager 单例在不在（它决定了 `coagent do` 走哪条路） */
   manager?: { present: boolean; id?: string; name?: string; vendor?: string; state?: string };
   postgres?: {

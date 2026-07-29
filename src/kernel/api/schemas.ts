@@ -2,6 +2,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { CoagentError } from '../../shared/errors.js';
 import { EVENT_QUERY_MAX_LIMIT } from '../events/types.js';
+import { PROJECT_STATUSES } from '../projects/state-machine.js';
 import { TASK_STATUSES } from '../tasks/state-machine.js';
 
 /**
@@ -390,5 +391,94 @@ export const inboxRejectSchema = z.strictObject({
  */
 export const cancelTaskSchema = z.strictObject({
   reason: z.string().min(1).max(20_000),
+  actor: z.string().min(1).max(200).optional(),
+});
+
+// ---------------------------------------------------------------------------
+// 项目（08 号票）
+// ---------------------------------------------------------------------------
+
+/**
+ * 建项目。**直接创建与升格共用这一个 schema、这一个端点、这一个领域服务**
+ * （SPEC §4：GUI / CLI / MCP 三面不得各自维护创建逻辑）。
+ *
+ * 区别只有一个字段：给了 `from` 就是升格，不给就是直接创建。做成两个端点的话，
+ * "新项目的默认状态是什么""Leader 要不要校验"这类细节会在两处慢慢分叉。
+ */
+export const createProjectSchema = z.strictObject({
+  name: z.string().min(1).max(200),
+  goal: z.string().max(20_000).nullish(),
+  actor: z.string().min(1).max(200).optional(),
+  /** Leader 的 id 或名称；可空——无 Leader 的项目合法（SPEC §4） */
+  leaderAgentId: z.string().min(1).max(200).nullish(),
+  /** 09 号票的 strict 标记（SPEC §8.5）：本票只存不执法 */
+  strict: z.boolean().optional(),
+  /** 09 号票的 DAG 挂载点：Leader 那份 plan.md 的路径。为空即"无 DAG"，合法 */
+  planPath: z.string().min(1).max(4096).nullish(),
+  /** 建完直接启动（draft → active）。升格时恒为真，不必给 */
+  activate: z.boolean().optional(),
+  /** 升格来源（SPEC §4：Conversation / Task 可升格为 Project） */
+  from: z
+    .strictObject({
+      type: z.enum(['conversation', 'task']),
+      id: correlationId,
+    })
+    .optional(),
+  idempotencyKey: z.string().min(1).max(200).nullish(),
+});
+
+export const listProjectsQuerySchema = z.strictObject({
+  // 取值全集从状态机那张表来，不在这里手抄一份
+  status: z.enum(PROJECT_STATUSES).optional(),
+  leaderAgentId: correlationId.optional(),
+  limit: numericParam('limit')
+    .refine((n) => n >= 1 && n <= 1000, 'limit 需在 1-1000 之间')
+    .optional(),
+});
+
+export const projectDetailQuerySchema = z.strictObject({
+  activityLimit: numericParam('activityLimit')
+    .refine((n) => n >= 1 && n <= 200, 'activityLimit 需在 1-200 之间')
+    .optional(),
+});
+
+/** 项目活动流：投影维度由路径上的项目 id 决定，故只留时间窗口那部分。 */
+export const projectEventsQuerySchema = z.strictObject(eventWindowShape);
+
+/** 状态迁移的公共请求体。note 会进事件与项目活动流。 */
+export const projectTransitionSchema = z.strictObject({
+  note: z.string().max(20_000).nullish(),
+  actor: z.string().min(1).max(200).optional(),
+  idempotencyKey: z.string().min(1).max(200).nullish(),
+});
+
+/**
+ * 收工（`close_project`）。
+ *
+ * `force` 是人的越权门（SPEC §5：人是最高协调者）：项目下还有没完的任务时，
+ * 只有显式 force 才准收工。默认拒绝——不设这道闸门的话，"项目完成"这个状态
+ * 就只是一句谁都能按的口号。
+ */
+export const completeProjectSchema = projectTransitionSchema.extend({
+  force: z.boolean().optional(),
+});
+
+/** 换 / 删 Leader（SPEC §4：换/删 Leader 项目仍在）。null = 摘掉 Leader。 */
+export const setProjectLeaderSchema = z.strictObject({
+  leaderAgentId: z.string().min(1).max(200).nullable(),
+  actor: z.string().min(1).max(200).optional(),
+});
+
+/**
+ * 改项目属性。**这里没有 status**，这是故意的：状态只能经状态机迁移
+ * （SPEC §4），所以 `PATCH {status}` 会被 strict 校验拒掉，路由层还会额外
+ * 给一句指向正确入口的话，见 api/project-routes.ts。
+ *
+ * 没传的字段一律不动；要清空请显式传 null。
+ */
+export const updateProjectSchema = z.strictObject({
+  goal: z.string().max(20_000).nullish(),
+  strict: z.boolean().optional(),
+  planPath: z.string().min(1).max(4096).nullish(),
   actor: z.string().min(1).max(200).optional(),
 });

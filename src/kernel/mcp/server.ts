@@ -4,6 +4,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/errors.js';
 import { VERSION } from '../../shared/version.js';
 import type { AgentStore } from '../agents/store.js';
+import type { ProjectService } from '../projects/service.js';
 import type { TaskService } from '../tasks/service.js';
 import { MCP_ROUTE_PREFIX, MCP_SERVER_NAME } from './config.js';
 import { registerToolsForRole } from './tools.js';
@@ -29,6 +30,8 @@ import { registerToolsForRole } from './tools.js';
 
 export interface McpRoutesOptions {
   taskService: TaskService;
+  /** 派单方的 create_project / close_project 落在它上（08 号票） */
+  projectService: ProjectService;
   agentStore: AgentStore;
   onError?: (error: unknown) => void;
 }
@@ -63,7 +66,11 @@ async function handleMcpRequest(
   );
   // 三层分权在这里落地（SPEC §10）：你看得见哪些工具，取决于你的角色。
   // 认不出的角色按 Worker 处理——给最小权限，见 tools.ts。
-  registerToolsForRole(server, { agent, taskService: options.taskService });
+  registerToolsForRole(server, {
+    agent,
+    taskService: options.taskService,
+    projectService: options.projectService,
+  });
 
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   // 连接一旦断开就把这次的 server/transport 收掉，否则每个请求都会漏一份

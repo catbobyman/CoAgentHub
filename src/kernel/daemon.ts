@@ -13,6 +13,7 @@ import { AgentSupervisor } from './agents/supervisor.js';
 import { AgentStore } from './agents/store.js';
 import { createManagerService, DEFAULT_MANAGER_NAME, type ManagerService } from './agents/manager.js';
 import { TaskService } from './tasks/service.js';
+import { ProjectService } from './projects/service.js';
 import { buildMcpConfig } from './mcp/config.js';
 import { writeDaemonState, clearDaemonState } from './daemon-state.js';
 
@@ -45,6 +46,8 @@ export interface RunningKernel {
   supervisor: AgentSupervisor;
   /** 任务领域服务（SPEC §8）：任务状态机的唯一迁移入口，MCP 工具面与 REST 都落在它上 */
   taskService: TaskService;
+  /** 项目领域服务（SPEC §4）：项目状态机的唯一迁移入口；创建与升格共用它 */
+  projectService: ProjectService;
   /** Manager 单例（SPEC §5）：人机频道的对面，也是派单与总验收的那一层 */
   managerService: ManagerService;
   host: string;
@@ -207,6 +210,19 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       onError: (error) => logger.error('任务服务出错', error),
     });
 
+    // 项目领域服务（SPEC §4）。构造顺序刻意在 TaskService 之后：升格链条要把任务
+    // 挂进项目，而那一步必须经任务域自己的方法（ProjectTaskPort），项目域没有
+    // 任何别的途径能碰任务状态。反向依赖不存在——TaskService 只读 projects 表来
+    // 校验派单时的归属项目，不依赖这个服务。
+    const projectService = new ProjectService({
+      db,
+      eventLog,
+      agents: supervisor,
+      tasks: taskService,
+      onLog: (message) => logger.info(message),
+      onError: (error) => logger.error('项目服务出错', error),
+    });
+
     // Manager 是 Workspace 单例（SPEC §5），默认 Claude Code——三家里唯一支持
     // 逐操作审批回调的（SPEC §2 约束 5）。**刻意不在启动时自动创建**：
     // 创建它等于拉起一个真实 CLI 进程并开始烧订阅额度，那该是人显式同意的一步。
@@ -223,6 +239,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
 
     const statusProviders: Record<string, () => unknown | Promise<unknown>> = {
       tasks: () => taskService.summary(),
+      projects: () => projectService.summary(),
       // 工作台摘要要说清楚"有没有 Manager"：没有的话 `coagent do` 会走直派，
       // 而人多半以为自己在跟 Manager 说话（SPEC §13：不静默）
       manager: async () => {
@@ -258,6 +275,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       version,
       supervisor,
       taskService,
+      projectService,
       agentStore,
       managerService,
       statusProviders,
@@ -298,6 +316,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       api,
       supervisor,
       taskService,
+      projectService,
       managerService,
       host: address.host,
       port: address.port,

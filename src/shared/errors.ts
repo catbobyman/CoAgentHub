@@ -18,6 +18,8 @@ export const ERROR_HTTP_STATUS = {
   agent_not_found: 404,
   /** 任务不存在 */
   task_not_found: 404,
+  /** 项目不存在（§4 的一等对象，与 task/agent 同款专用码） */
+  project_not_found: 404,
   /** 调用方身份无法确认（内核 MCP 工具面的凭据认不出来） */
   unauthorized: 401,
   /** 与当前状态冲突（重复创建、并发修改等） */
@@ -51,6 +53,7 @@ export const ERROR_EXIT_CODE: Record<ErrorCode, number> = {
   not_found: 3,
   agent_not_found: 3,
   task_not_found: 3,
+  project_not_found: 3,
   conflict: 4,
   invalid_transition: 4,
   /** 5 预留给审批拒绝（rejected），由 15 号票接入 */

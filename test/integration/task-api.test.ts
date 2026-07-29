@@ -26,6 +26,7 @@ beforeEach(async () => {
     eventLog: env.eventLog,
     version: 'test',
     taskService: env.taskService,
+    projectService: env.projectService,
     agentStore: env.agentStore,
   });
   const address = await api.listen({ host: '127.0.0.1', port: 0 });

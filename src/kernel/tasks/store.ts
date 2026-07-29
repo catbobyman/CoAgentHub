@@ -180,6 +180,22 @@ export class TaskStore {
   }
 
   /**
+   * 改归属项目（08 号票的升格链条）。
+   *
+   * **这不是状态迁移**，所以刻意不走 {@link TaskStore.transition}：任务从独立任务
+   * 变成项目下的任务时，它的执行状态一动不动（正在跑的还在跑）。放进 transition
+   * 的 patch 里会让"改归属"变成一次需要凑齐 expected/to 的状态迁移，
+   * 而那两个参数在这里根本没有意义。
+   */
+  async assignProject(id: string, projectId: string | null): Promise<TaskRecord | null> {
+    const { rows } = await this.db.query<TaskRow>(
+      `UPDATE tasks SET project_id = $2, updated_at = now() WHERE id = $1 RETURNING ${COLUMNS}`,
+      [id, projectId],
+    );
+    return rows.length > 0 ? toRecord(rows[0]!) : null;
+  }
+
+  /**
    * 按状态计数。
    *
    * 存在的理由是"任务总数"必须诚实：靠 list() 拉回来再数的话，一旦任务数超过

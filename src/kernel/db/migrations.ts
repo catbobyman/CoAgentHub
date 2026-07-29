@@ -236,4 +236,57 @@ ALTER TABLE conversations ADD COLUMN agent_session_ids JSONB NOT NULL DEFAULT '{
 CREATE UNIQUE INDEX agents_manager_singleton_uidx ON agents ((role)) WHERE role = 'manager';
 `,
   },
+  {
+    version: '005_projects',
+    sql: `
+-- Project：长寿工作容器（SPEC §4）。
+--
+-- 破例建表的理由与 agents / tasks 相同：项目状态必须**可查询且唯一**
+-- （SPEC §4 明写"状态机入库"、§8.1 明写"状态入库、内容落盘"）。
+-- 内容——goal 的长文、plan.md、交付物——一概不进库，它们是磁盘文件。
+--
+-- **它不是仓库的容器**：SPEC §4 已明确否决"Claude Code 式 repo 为顶级"，
+-- 所以这张表里没有 repo 字段。仓库是被引用的资源（07 号票的注册表），
+-- 一个项目可以牵多个仓库、一个仓库可以被多个项目牵——那是多对多关系，
+-- 不是包含关系。
+CREATE TABLE projects (
+  id            TEXT        PRIMARY KEY,
+
+  -- 名称是便利别名（SPEC §13：目标格式 project:prj_007，名称仅作便利别名）。
+  -- 唯一，理由与 agents.name 相同：\`coagent project show 结算\` 不能有歧义。
+  -- 代价是归档后的名字仍然占位——这是有意的，重名的两个"结算重构"在
+  -- GUI 左树上无法区分，那比"改个名字"讨厌得多。
+  name          TEXT        NOT NULL UNIQUE,
+
+  -- Goal / Scope（SPEC §4）。一句话到一段话，长文请落盘。
+  goal          TEXT,
+
+  -- draft / active / paused / completed / archived（SPEC §4）。
+  -- 取值全集与迁移规则在 kernel/projects/state-machine.ts，刻意不用 CHECK 约束：
+  -- 状态机是有出边规则的，CHECK 只能管住取值、管不住迁移，两处各写一半反而误导。
+  status        TEXT        NOT NULL DEFAULT 'draft',
+
+  -- human / agent:<id>
+  created_by    TEXT        NOT NULL DEFAULT 'human',
+
+  -- **可空，且刻意不加外键约束**（SPEC §4：Project 与 Leader 解耦）。
+  -- "换/删 Leader 项目仍在"是规格的硬要求：加了 ON DELETE 之类的约束之后，
+  -- 删一个 Agent 就会连带影响项目行，那正好把解耦破坏掉。
+  leader_agent_id TEXT,
+
+  -- 09 号票（plan.md 观察者）的两个挂载点，本票只负责存与读，**不据此拦截任何东西**：
+  --   strict     —— SPEC §8.5："项目可标 strict：警告升级为 delegate_task 派单拦截"；
+  --   plan_path  —— Leader 那份活文档在哪。为空即"这个项目没有 DAG"，合法（SPEC §4）。
+  -- 节点 ↔ task-id 的对账挂载点不在这里，而是 tasks.project_id（已存在）。
+  strict        BOOLEAN     NOT NULL DEFAULT false,
+  plan_path     TEXT,
+
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX projects_status_idx ON projects (status);
+CREATE INDEX projects_leader_idx ON projects (leader_agent_id) WHERE leader_agent_id IS NOT NULL;
+`,
+  },
 ];
