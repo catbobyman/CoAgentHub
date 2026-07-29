@@ -458,10 +458,21 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           .max(200)
           .optional()
           .describe('Team Leader 的 id 或名称，可省——无 Leader 的项目也完全合法'),
+        planPath: z
+          .string()
+          .min(1)
+          .max(4096)
+          .optional()
+          .describe(
+            'Leader 那份 plan.md 的绝对路径，可省——无 DAG 的项目完全合法。' +
+              '给了它，内核后续才知道去哪儿读这个项目的执行计划',
+          ),
         idempotencyKey: idempotencyArg,
       },
     },
-    async ({ name, goal, fromConversationId, fromTaskId, leader, idempotencyKey }) =>
+    // 刻意不暴露 strict：那是"警告升级为派单拦截"的策略开关（SPEC §8.5），
+    // 属于人对 Agent 的约束。让 Agent 自己设自己的严格度，这道闸门就没有意义了。
+    async ({ name, goal, fromConversationId, fromTaskId, leader, planPath, idempotencyKey }) =>
       guard(async () => {
         if (fromConversationId && fromTaskId) {
           throw new CoagentError(
@@ -475,6 +486,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           goal: goal ?? null,
           createdBy: actor,
           leaderAgentId: leader ?? null,
+          planPath: planPath ?? null,
           idempotencyKey: idempotencyKey ?? null,
         };
         const source = fromConversationId
@@ -511,7 +523,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
         '这不是"归档"——归档是人在 GUI / CLI 上做的收纳动作。' +
         '目标没达成就别关：那种情况要么继续派单，要么把情况说给人听由人决定。',
       inputSchema: {
-        projectId: z.string().min(1).max(128).describe('项目 id（prj_…）'),
+        projectId: z.string().min(1).max(128).describe('项目 id（prj_…）或项目名'),
         note: z.string().max(20_000).optional().describe('收工说明，会进项目活动流'),
         idempotencyKey: idempotencyArg,
       },
@@ -520,8 +532,10 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
     // （SPEC §5：人是最高协调者）。给了 force 参数，"项目完成"就只是一句谁都能按的口号。
     async ({ projectId, note, idempotencyKey }) =>
       guard(async () => {
+        // 先把引用收敛成规范 id：模型手上常常只有项目名（SPEC §13：名称是便利别名）
+        const found = await ctx.projectService.resolve(projectId);
         const project = await ctx.projectService.complete({
-          projectId,
+          projectId: found.id,
           actor,
           note: note ?? null,
           idempotencyKey: idempotencyKey ?? null,

@@ -11,6 +11,7 @@ import {
   type ProjectDetailView,
   type ProjectView,
 } from './project-render.js';
+import { renderEventLine } from './agent-render.js';
 import type { ApiClient } from './api-client.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
 
@@ -164,7 +165,8 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
         const detail = await client.get<ProjectDetailView>(
           `/api/projects/${encodeRef(resolveProjectRef(ref))}?activityLimit=${activityLimit}`,
         );
-        printResult(detail, () => renderProjectDetail(detail), out);
+        // 活动流里混着项目、任务、Agent 三个域的事件，交给总渲染器接力
+        printResult(detail, () => renderProjectDetail(detail, renderEventLine), out);
         return EXIT_OK;
       });
     });

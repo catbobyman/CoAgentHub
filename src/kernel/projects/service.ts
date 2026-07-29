@@ -10,6 +10,7 @@ import {
   type IdempotencyScope,
 } from '../events/idempotency.js';
 import { ACTOR_HUMAN, type KernelEvent } from '../events/types.js';
+import { isTaskSettled } from '../tasks/state-machine.js';
 import type { TaskRecord } from '../tasks/types.js';
 import { PROJECT_EVENT_TYPES } from './events.js';
 import {
@@ -146,8 +147,18 @@ export class ProjectService {
     return this.projects.resolve(idOrName);
   }
 
-  list(filter: ListProjectsFilter = {}): Promise<ProjectRecord[]> {
-    return this.projects.list(filter);
+  /**
+   * 列项目。
+   *
+   * `leaderAgentId` 收 id 也收名称（SPEC §13：名称仅作便利别名）——库里存的是 id，
+   * 不解析的话 `--leader Alice` 会安静地返回空列表，而"没有项目"与"过滤器写错了"
+   * 对人来说是完全不同的两件事。认不出的 Agent 报 `agent_not_found`，
+   * 与 API 层"未知过滤器一律报错"是同一条纪律。
+   */
+  async list(filter: ListProjectsFilter = {}): Promise<ProjectRecord[]> {
+    if (filter.leaderAgentId === undefined) return this.projects.list(filter);
+    const leader = await this.options.agents.get(filter.leaderAgentId);
+    return this.projects.list({ ...filter, leaderAgentId: leader.id });
   }
 
   /**
@@ -199,7 +210,9 @@ export class ProjectService {
    * 是真实存在的一档——人在 GUI 里先把一件长周期工作记下来，过两天才开工。
    * 想一步到位就给 `activate: true`（CLI 的 `--activate`）。
    *
-   * 失败**不留半个项目**：Leader 校验在建行之前，建完行之后的每一步都有补偿。
+   * 失败**不留半个项目**：Leader 校验在建行之前；建完行之后若 activate 失败，
+   * 把行删掉（{@link ProjectStore.hardDeleteForRollback}）。与 delegate 同款的
+   * 补偿式回滚而不是数据库事务——事件日志的追加不受调用方事务保护。
    */
   createProject(request: CreateProjectRequest): Promise<ProjectRecord> {
     if (!request.idempotencyKey) return this.doCreateProject(request);
@@ -241,22 +254,36 @@ export class ProjectService {
       planPath: request.planPath ?? null,
     });
 
-    await this.options.eventLog.append({
-      type: PROJECT_EVENT_TYPES.created,
-      actor: createdBy,
-      projectId: project.id,
-      payload: {
-        name: project.name,
-        goal: project.goal,
-        leaderAgentId: project.leaderAgentId,
-        strict: project.strict,
-        planPath: project.planPath,
-      },
-    });
-    this.options.onLog?.(`项目 ${project.id}（${project.name}）已创建`);
+    try {
+      await this.options.eventLog.append({
+        type: PROJECT_EVENT_TYPES.created,
+        actor: createdBy,
+        projectId: project.id,
+        payload: {
+          name: project.name,
+          goal: project.goal,
+          leaderAgentId: project.leaderAgentId,
+          strict: project.strict,
+          planPath: project.planPath,
+        },
+      });
+      this.options.onLog?.(`项目 ${project.id}（${project.name}）已创建`);
 
-    if (request.activate !== true) return project;
-    return this.activate({ projectId: project.id, actor: createdBy });
+      if (request.activate !== true) return project;
+      return await this.activate({ projectId: project.id, actor: createdBy });
+    } catch (error) {
+      // 一个建出来了却没人知道、也没启动起来的项目，会占着那个唯一的名字，
+      // 于是重试会撞 conflict——人看到的是"重名"，而真正的错早就被盖住了。
+      await this.rollbackProject(project.id);
+      throw error;
+    }
+  }
+
+  /** 创建链条失败时的补偿：把项目行删掉。删不掉只记日志，别把原始错误盖住。 */
+  private async rollbackProject(projectId: string): Promise<void> {
+    await this.projects
+      .hardDeleteForRollback(projectId)
+      .catch((cleanupError) => this.options.onError?.(cleanupError));
   }
 
   /**
@@ -270,6 +297,14 @@ export class ProjectService {
    *
    * 来源不存在时**在建项目之前**就失败：先建后回滚会在事件流里留下一个
    * 转瞬即逝的项目，而那比直接报错更难解释。
+   *
+   * ## 已知边界：升格之前的历史不进项目活动流
+   *
+   * 事件的 `project_id` 是**写入那一刻**的事实，升格不会回填既有事件——事件日志
+   * 是追加型的单点真相，回填等于事后改写历史，那条性质比"活动流上补齐几行"值钱。
+   * 因此一个由任务升格来的项目，活动流是从 {@link PROJECT_EVENT_TYPES.taskAttached}
+   * 那条开始的；任务此前的经过仍然完整地留在任务线程里，GUI 可经这条事件跳过去。
+   * 要不要在展示层把来源任务的历史也拼进项目活动页，是 17 号票的取舍。
    */
   async promoteToProject(request: PromoteProjectRequest): Promise<ProjectRecord> {
     const createdBy = request.createdBy ?? ACTOR_HUMAN;
@@ -283,15 +318,30 @@ export class ProjectService {
     });
 
     return this.withProjectLock(project.id, async () => {
-      for (const conversationId of source.conversationIds) {
-        await this.conversations.link(conversationId, 'project', project.id);
-      }
-      if (source.task !== null) {
-        await this.options.tasks.assignProject({
-          taskId: source.task.id,
-          projectId: project.id,
-          actor: createdBy,
-        });
+      const linked: string[] = [];
+      try {
+        for (const conversationId of source.conversationIds) {
+          await this.conversations.link(conversationId, 'project', project.id);
+          linked.push(conversationId);
+        }
+        if (source.task !== null) {
+          await this.options.tasks.assignProject({
+            taskId: source.task.id,
+            projectId: project.id,
+            actor: createdBy,
+          });
+        }
+      } catch (error) {
+        // 挂载失败就把项目连同已建的关联一起撤掉：一个"升格了但没挂上来源"的项目
+        // 与一个正常项目长得一模一样，人只会在几天后发现活动流里什么都没有。
+        // 任务归属不必撤——assignProject 抛错时它根本没改成。
+        for (const conversationId of linked) {
+          await this.conversations
+            .unlink(conversationId, 'project', project.id)
+            .catch((cleanupError) => this.options.onError?.(cleanupError));
+        }
+        await this.rollbackProject(project.id);
+        throw error;
       }
 
       await this.options.eventLog.append({
@@ -438,22 +488,50 @@ export class ProjectService {
    * 项目里还有没完的任务时**当场报 conflict**，不是发一条通知：收件箱条目要靠
    * 某个动作把它 resolve 掉，而本票没有"处理项目通知"的动作，发了只会永久堆积。
    * 确实要连着未完成任务一起收工的，显式给 `force`——那是人的越权门（SPEC §5）。
+   *
+   * 闸门数字走 SQL 聚合（{@link ProjectTaskPort.countOpenTasks}）而不是拉列表再数：
+   * 列表必然带 limit，任务多起来之后"还剩几个"会静静地停住，而闸门失灵没有任何
+   * 症状——只会有一个明明还在跑活的项目被标成"已完成"。
+   *
+   * 检查与迁移都在**项目串行链内**完成，所以 `close_project` 与 `pause` 之类的
+   * 项目操作之间没有窗口。仍有一条窄缝：另一个并发的 `delegate_task` 可能在
+   * 计数之后、状态落库之前挤进来。它挤不进第二次——迁移一落库项目就不再
+   * `isProjectOpenForWork`，后续派单一律被拒。这条缝要彻底关掉得让派单也去抢项目锁，
+   * 代价是每次派单多一次跨域串行，与它防的这一格代价不成比例。
    */
-  async complete(request: ProjectTransitionRequest & { force?: boolean }): Promise<ProjectRecord> {
-    if (request.force !== true) {
-      const open = (await this.options.tasks.list({ projectId: request.projectId, limit: 500 }))
-        .filter((task) => !isTaskSettledForProject(task.status));
-      if (open.length > 0) {
-        throw new CoagentError(
-          'conflict',
-          `项目 ${request.projectId} 下还有 ${open.length} 个没完的任务` +
-            `（${open.slice(0, 5).map((t) => `${t.id}:${t.status}`).join('、')}${open.length > 5 ? '…' : ''}），` +
-            '不能收工。先把它们验收或撤单；确实要连着一起收工的，由人显式 force。',
-          { details: { projectId: request.projectId, openTaskIds: open.map((t) => t.id) } },
-        );
-      }
-    }
-    return this.transitionOf('close_project', request, () => 'complete');
+  complete(request: ProjectTransitionRequest & { force?: boolean }): Promise<ProjectRecord> {
+    const actor = request.actor ?? ACTOR_HUMAN;
+    return this.withProjectLock(request.projectId, () =>
+      this.idempotent(
+        'close_project',
+        { callerId: actor, subjectId: request.projectId, key: request.idempotencyKey ?? null },
+        async () => {
+          const project = await this.projects.require(request.projectId);
+          if (request.force !== true) await this.assertNoOpenTasks(project);
+          return this.applyTransition(project, 'complete', {
+            actor,
+            note: request.note ?? null,
+          });
+        },
+      ),
+    );
+  }
+
+  /** 项目下还有没收尾的任务就拦下来，并把是哪几个说清楚。 */
+  private async assertNoOpenTasks(project: ProjectRecord): Promise<void> {
+    const openCount = await this.options.tasks.countOpenTasks(project.id);
+    if (openCount === 0) return;
+    // 只有在确实要报错时才去拉列表：它只用来把错误信息写具体，不参与判定
+    const sample = (await this.options.tasks.list({ projectId: project.id, limit: 200 }))
+      .filter((task) => !isTaskSettled(task.status))
+      .slice(0, 5);
+    throw new CoagentError(
+      'conflict',
+      `项目「${project.name}」下还有 ${openCount} 个没收尾的任务` +
+        `（${sample.map((t) => `${t.id}:${t.status}`).join('、')}${openCount > sample.length ? '…' : ''}），` +
+        '不能收工。先把它们验收或撤单；确实要连着一起收工的，由人显式 force。',
+      { details: { projectId: project.id, openCount, sampleTaskIds: sample.map((t) => t.id) } },
+    );
   }
 
   /** 归档（终态）。任何未归档状态都能进，理由见 state-machine.ts。 */
@@ -543,14 +621,3 @@ export class ProjectService {
   }
 }
 
-/**
- * 任务是不是"已经不占项目的工期了"。
- *
- * 刻意不复用 tasks/state-machine.ts 的 `isSettledStatus`：那条问的是
- * "`do --wait` 该不该停下来"，`submitted` 算数（活干完了、在等验收）。
- * 这里问的是"项目能不能收工"，一个等着验收的任务显然还没完——同一个词
- * 在两个语境里是两个意思，共用一个函数迟早有一处被改错。
- */
-function isTaskSettledForProject(status: string): boolean {
-  return status === 'completed' || status === 'cancelled';
-}

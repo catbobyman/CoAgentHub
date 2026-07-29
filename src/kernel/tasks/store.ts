@@ -196,6 +196,24 @@ export class TaskStore {
   }
 
   /**
+   * 某个项目下按状态计数（08 号票）。
+   *
+   * 与下面的 {@link TaskStore.countByStatus} 同款理由，只是多一维过滤：
+   * `close_project` 要靠"还剩几个任务没收尾"决定放不放行，而 list() 必然带 limit，
+   * 任务多起来之后那个数会静静地停住——闸门失灵没有任何症状，只会有一个
+   * 明明还在跑活的项目被标成"已完成"。
+   */
+  async countByStatusForProject(projectId: string): Promise<Record<string, number>> {
+    const { rows } = await this.db.query<{ status: string; count: string | number }>(
+      'SELECT status, COUNT(*) AS count FROM tasks WHERE project_id = $1 GROUP BY status',
+      [projectId],
+    );
+    const result: Record<string, number> = {};
+    for (const row of rows) result[row.status] = Number(row.count);
+    return result;
+  }
+
+  /**
    * 按状态计数。
    *
    * 存在的理由是"任务总数"必须诚实：靠 list() 拉回来再数的话，一旦任务数超过

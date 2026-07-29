@@ -145,6 +145,19 @@ export function isSettledStatus(status: string): boolean {
   );
 }
 
+/**
+ * 任务是不是**已经收尾**了：验收通过或撤单，两者都不再占任何人的工期。
+ *
+ * 与上面的 {@link isSettledStatus} 刻意分开，虽然名字很像：那条问的是
+ * "`do --wait` 该不该停下来"，`submitted` 算数（活干完了，在等验收）；
+ * 这条问的是"这个任务还占不占项目的工期"，一个等着验收的任务显然还占着。
+ * 08 号票的 `close_project` 用的是这一条。同一个词在两个语境里是两个意思，
+ * 共用一个函数迟早有一处被改错，所以宁可写两个并在这里说清区别。
+ */
+export function isTaskSettled(status: string): boolean {
+  return status === 'completed' || status === 'cancelled';
+}
+
 /** 把任意字符串收敛成状态，认不出就抛——DB 里出现未知状态属于数据损坏，不该静默。 */
 export function toTaskStatus(value: string): TaskStatus {
   if ((TASK_STATUSES as readonly string[]).includes(value)) return value as TaskStatus;

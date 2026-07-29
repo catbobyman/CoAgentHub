@@ -140,7 +140,7 @@ describe('项目 REST 面：创建、查询、状态机', () => {
 
     const refused = await call('POST', `/api/projects/${created.body.id}/complete`);
     assert.equal(refused.status, 409);
-    assert.match(String(refused.body.error.message), /没完的任务/);
+    assert.match(String(refused.body.error.message), /没收尾的任务/);
 
     const forced = await call('POST', `/api/projects/${created.body.id}/complete`, { force: true });
     assert.equal(forced.body.status, 'completed');

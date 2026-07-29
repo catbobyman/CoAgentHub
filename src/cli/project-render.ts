@@ -1,6 +1,5 @@
 import { formatFields, displayWidth, type Field } from './format.js';
-import { renderTaskEventLine, taskStatusLabel, type TaskView } from './task-render.js';
-import { renderEventLine } from './agent-render.js';
+import { taskStatusLabel, type TaskView } from './task-render.js';
 import type { KernelEvent } from '../kernel/events/types.js';
 
 /**
@@ -88,7 +87,18 @@ export function renderProjectTable(projects: ProjectView[]): string {
   ].join('\n');
 }
 
-export function renderProjectDetail(project: ProjectDetailView): string {
+/**
+ * 项目详情。
+ *
+ * `renderActivityLine` 由调用方注入（就是 agent-render 的 `renderEventLine`）。
+ * 做成参数而不是直接 import，是因为项目活动流里混着三个域的事件，而那个总渲染器
+ * 本身要认识项目域的事件（{@link renderProjectEventLine}）——直接 import 会让
+ * 两个渲染模块互相依赖。注入之后依赖是单向的：命令层 → 总渲染器 → 各域渲染器。
+ */
+export function renderProjectDetail(
+  project: ProjectDetailView,
+  renderActivityLine: (event: KernelEvent) => string,
+): string {
   const fields: Field[] = [
     ['id', project.id],
     ['名称', project.name],
@@ -129,7 +139,7 @@ export function renderProjectDetail(project: ProjectDetailView): string {
     // 活动流是"事件按 project_id 的投影"（SPEC §7）：这里从旧到新读，与 daemon logs 一致
     parts.push('', '最近活动：');
     for (const event of [...project.activity].reverse()) {
-      parts.push(`  ${renderTaskEventLine(event) ?? renderProjectEventLine(event) ?? renderEventLine(event)}`);
+      parts.push(`  ${renderActivityLine(event)}`);
     }
   }
 

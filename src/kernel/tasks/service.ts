@@ -49,7 +49,13 @@ import {
   TASK_EVENT_TYPES,
 } from './events.js';
 import { isSuccessResultStatus, type ResultStatus } from './result-document.js';
-import { assertTransition, transitionLabel, type TaskStatus, type TaskTrigger } from './state-machine.js';
+import {
+  assertTransition,
+  isTaskSettled,
+  transitionLabel,
+  type TaskStatus,
+  type TaskTrigger,
+} from './state-machine.js';
 import { TaskStore, type TransitionPatch } from './store.js';
 import type { AgentDispatcher, ListTasksFilter, TaskAgentRef, TaskRecord } from './types.js';
 
@@ -415,6 +421,18 @@ export class TaskService {
   }
 
   /**
+   * 项目下尚未收尾的任务数（{@link ProjectTaskPort} 的一员）。
+   *
+   * 走 SQL 聚合而不是拉回列表再数：闸门数字必须诚实，理由见 TaskStore 同名方法。
+   */
+  async countOpenTasks(projectId: string): Promise<number> {
+    const byStatus = await this.tasks.countByStatusForProject(projectId);
+    return Object.entries(byStatus)
+      .filter(([status]) => !isTaskSettled(status))
+      .reduce((sum, [, count]) => sum + count, 0);
+  }
+
+  /**
    * 把一个既有任务挂进项目（08 号票：Task → Project 升格链条的第二步）。
    *
    * 只改归属、不碰状态机——正在跑的任务被升格之后还在跑。事件挂在**任务的串行链**上，
@@ -567,20 +585,26 @@ export class TaskService {
   }
 
   /**
-   * 派单前校验归属项目（SPEC §4、§7）。
+   * 派单前校验归属项目（SPEC §4、§7），并把引用**收敛成规范 id**。
    *
-   * 两件事：项目得存在，且它的状态得允许接新活。后者是人按下的暂停键真正生效的
-   * 地方——不校验的话，`coagent project pause` 只是改了个字段，Manager 照样往里派单。
+   * 三件事：引用得解析得开（id 或名称都收，SPEC §13：名称仅作便利别名）、
+   * 项目得存在、它的状态得允许接新活。第三条是人按下的暂停键真正生效的地方——
+   * 不校验的话，`coagent project pause` 只是改了个字段，Manager 照样往里派单。
+   *
+   * 返回记录而不是 void，是为了让调用方落库时用解析后的 id：存一个名字进
+   * `tasks.project_id` 的话，项目改名当天所有投影都会静默失灵。
    */
-  private async requireProjectOpenForWork(projectId: string): Promise<void> {
-    const project = await this.projects.require(projectId);
-    if (isProjectOpenForWork(project.status)) return;
-    throw new CoagentError(
-      'conflict',
-      `项目「${project.name}」当前是 ${project.status}，不接新任务。` +
-        `先 \`coagent project resume ${project.id}\` 让它跑起来，或把任务派到别的项目下。`,
-      { details: { projectId: project.id, status: project.status } },
-    );
+  private async requireProjectOpenForWork(ref: string): Promise<{ id: string; name: string }> {
+    const project = await this.projects.resolve(ref);
+    if (!isProjectOpenForWork(project.status)) {
+      throw new CoagentError(
+        'conflict',
+        `项目「${project.name}」当前是 ${project.status}，不接新任务。` +
+          `先 \`coagent project resume ${project.id}\` 让它跑起来，或把任务派到别的项目下。`,
+        { details: { projectId: project.id, status: project.status } },
+      );
+    }
+    return { id: project.id, name: project.name };
   }
 
   private async doDelegate(input: DelegateTaskInput): Promise<TaskRecord> {
@@ -588,10 +612,11 @@ export class TaskService {
     // 让它在"什么都还没建"的时候失败，回滚就完全不必发生。
     const assignee = await this.options.agents.get(input.assignee);
     if (input.conversationId) await this.conversations.require(input.conversationId);
-    // 校验的是**生效的**那个项目 id（显式参数优先，其次是执行者自己的归属），
+    // 校验的是**生效的**那个项目引用（显式参数优先，其次是执行者自己的归属），
     // 而不是只校验显式参数：落库的是哪个就该校验哪个。
-    const effectiveProjectId = input.projectId ?? assignee.projectId ?? null;
-    if (effectiveProjectId !== null) await this.requireProjectOpenForWork(effectiveProjectId);
+    const projectRef = input.projectId ?? assignee.projectId ?? null;
+    const effectiveProjectId =
+      projectRef === null ? null : (await this.requireProjectOpenForWork(projectRef)).id;
 
     const taskId = newId('task');
     const dir = path.join(this.options.tasksRoot, taskId);
@@ -625,6 +650,11 @@ export class TaskService {
           actor: input.delegatedBy,
           conversationId,
           taskId,
+          // 关联字段挂全（SPEC §7：消息只存一份，各视图按字段过滤投影）：
+          // 少挂 projectId 的话，项目活动流里就看不到"这活是什么时候从对话里
+          // 冒出来的"，而那正是项目最开头的一条
+          teamId: task.teamId,
+          projectId: task.projectId,
           payload: { taskId, title: task.title },
         });
       }
@@ -752,14 +782,13 @@ export class TaskService {
       const project =
         input.projectId === null || input.projectId === undefined
           ? null
-          : await this.projects.require(input.projectId);
-      if (project !== null) await this.requireProjectOpenForWork(project.id);
+          : await this.requireProjectOpenForWork(input.projectId);
 
       return this.startWorkViaManager(manager, {
         request: input.request,
         title,
         actor,
-        ...(project !== null ? { project: { id: project.id, name: project.name } } : {}),
+        ...(project !== null ? { project } : {}),
         ...(input.requiresHumanAcceptance !== undefined
           ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
           : {}),
@@ -1326,6 +1355,9 @@ export class TaskService {
           actor: ACTOR_KERNEL,
           conversationId,
           taskId: task.id,
+          // 同上：关联字段挂全，项目活动流才看得到"这件事结束了"
+          teamId: task.teamId,
+          projectId: task.projectId,
           payload: {
             taskId: task.id,
             title: task.title,

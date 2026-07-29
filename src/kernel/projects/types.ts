@@ -53,6 +53,15 @@ export interface ProjectAgentLookup {
 export interface ProjectTaskPort {
   get(taskId: string): Promise<TaskRecord>;
   list(filter: { projectId?: string; limit?: number }): Promise<TaskRecord[]>;
+  /**
+   * 项目下**尚未收尾**的任务数（既不是 completed 也不是 cancelled）。
+   *
+   * 单独一个计数方法而不是 `list().filter().length`：list 必然带 limit，
+   * 于是任务多到超过 limit 之后，"还剩几个没完"就会静静地停在某个数上不动，
+   * 而这个数正是 close_project 的闸门——闸门失灵不会有任何症状，
+   * 只会有一个明明还在跑活的项目被标成"已完成"。
+   */
+  countOpenTasks(projectId: string): Promise<number>;
   /** 把一个既有任务挂进项目；不迁移任务状态，只改归属 */
   assignProject(input: {
     taskId: string;

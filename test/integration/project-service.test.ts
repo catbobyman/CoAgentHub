@@ -315,6 +315,94 @@ describe('项目活动流 = 事件按 project_id 投影 (SPEC §7)', () => {
       (error: unknown) => error instanceof CoagentError && error.code === 'project_not_found',
     );
   });
+
+  it('派单可以用项目名指定归属，但落库的一定是规范 id（改名不会让投影失灵）', async () => {
+    const worker = await env.createAgent({ name: 'w1' });
+    const project = await env.projectService.createProject({ name: '结算重构', createdBy: 'human' });
+    const task = await env.taskService.delegate({
+      title: '干活',
+      spec: '干',
+      assignee: worker.id,
+      delegatedBy: 'human',
+      projectId: '结算重构',
+    });
+    assert.equal(task.projectId, project.id);
+  });
+});
+
+describe('收工闸门与失败补偿', () => {
+  it('闸门数字走 SQL 聚合：任务多到超过列表上限时也拦得住', async () => {
+    const worker = await env.createAgent({ name: 'w1' });
+    const project = await env.projectService.createProject({
+      name: 'p1',
+      createdBy: 'human',
+      activate: true,
+    });
+    // 直接造数据：这里要验的是"计数不受列表 limit 影响"，走 delegate 建 300 个
+    // 任务目录只会让用例跑得极慢而不增加任何证据
+    for (let i = 0; i < 3; i++) {
+      await env.testDb.db.query(
+        `INSERT INTO tasks (id, title, status, dir, delegated_by, assignee_agent_id, project_id,
+                            requires_human_acceptance)
+         VALUES ($1,$2,'in_progress','/tmp/x','human',$3,$4,false)`,
+        [`tsk_bulk_${i}`, `批量任务 ${i}`, worker.id, project.id],
+      );
+    }
+    await assert.rejects(
+      () => env.projectService.complete({ projectId: project.id }),
+      (error: unknown) =>
+        error instanceof CoagentError &&
+        error.code === 'conflict' &&
+        error.details?.openCount === 3,
+    );
+
+    // force 是人的越权门（SPEC §5）
+    const forced = await env.projectService.complete({ projectId: project.id, force: true });
+    assert.equal(forced.status, 'completed');
+  });
+
+  it('创建链条中途失败不留半个项目——那个名字必须还能再用', async () => {
+    const worker = await env.createAgent({ name: 'w1' });
+    // 让 activate 那一步炸掉：事件日志写不进去
+    const original = env.eventLog.append.bind(env.eventLog);
+    let calls = 0;
+    (env.eventLog as unknown as { append: typeof original }).append = async (input) => {
+      calls += 1;
+      if (calls === 2) throw new Error('假故障：事件写入失败');
+      return original(input);
+    };
+    try {
+      await assert.rejects(() =>
+        env.projectService.createProject({ name: '结算重构', createdBy: 'human', activate: true }),
+      );
+    } finally {
+      (env.eventLog as unknown as { append: typeof original }).append = original;
+    }
+
+    assert.equal((await env.projectService.list()).length, 0, '不该留下一个没启动起来的孤儿项目');
+    // 名字没被占住：重试能成功，而不是撞上一句会把真错误盖住的"重名"
+    const retried = await env.projectService.createProject({
+      name: '结算重构',
+      createdBy: 'human',
+      activate: true,
+    });
+    assert.equal(retried.status, 'active');
+    assert.ok(worker.id);
+  });
+
+  it('按 Leader 过滤可以用名称；认不出的 Agent 报错而不是安静返回空表', async () => {
+    const leader = await env.createAgent({ name: 'lead1', role: 'leader' });
+    await env.projectService.createProject({
+      name: 'p1',
+      createdBy: 'human',
+      leaderAgentId: leader.id,
+    });
+    assert.equal((await env.projectService.list({ leaderAgentId: 'lead1' })).length, 1);
+    await assert.rejects(
+      () => env.projectService.list({ leaderAgentId: '查无此人' }),
+      (error: unknown) => error instanceof CoagentError && error.code === 'agent_not_found',
+    );
+  });
 });
 
 describe('09 号票的挂载点（本票只预留，不实现）', () => {

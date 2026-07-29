@@ -115,13 +115,32 @@ describe('coagent project（SPEC §13）', () => {
     assert.equal(json<{ status: string }>(archived).status, 'archived');
   });
 
-  it('人类可读输出说清楚状态与下一步该敲什么', async () => {
+  it('人类可读输出说清楚状态与下一步该敲什么，活动流也是中文而不是原始 JSON', async () => {
     await runCli(['project', 'create', '结算重构']);
     const shown = await runCli(['project', 'show', '结算重构']);
     assert.equal(shown.code, 0, shown.stderr);
     assert.match(shown.stdout, /结算重构/);
     assert.match(shown.stdout, /draft/);
     assert.match(shown.stdout, /coagent project resume/);
+    assert.match(shown.stdout, /项目已创建/, '活动流要走项目域的渲染器');
+    assert.doesNotMatch(shown.stdout, /project\.lifecycle\.created/, '不该退化成一行原始事件类型');
+  });
+
+  it('watch project:<id> 与 show 看的是同一批事件，渲染也是同一套', async () => {
+    const project = json<{ id: string }>(await runCli(['project', 'create', 'p1', '--json']));
+    const watched = await runCli([
+      'watch',
+      `project:${project.id}`,
+      '--since',
+      '0',
+      '--max-events',
+      '1',
+      '--timeout',
+      '20',
+    ]);
+    assert.equal(watched.code, 0, watched.stderr);
+    assert.match(watched.stdout, /项目已创建/);
+    assert.doesNotMatch(watched.stdout, /project\.lifecycle\.created/);
   });
 
   it('找不到项目时退出码 3（未找到），错误只出 stderr 且不是堆栈', async () => {
