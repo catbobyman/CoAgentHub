@@ -362,8 +362,10 @@ describe('Agent 监督者：崩溃后有限次 resume（SPEC §6）', () => {
 
     await assert.rejects(
       () => supervisor.send(agent.id, { text: '再试' }),
-      (error: any) => error.code === 'precondition_failed',
-      '异常态下发消息应报清晰的前置依赖错误',
+      // conflict 而不是 precondition_failed（22 号票）：异常态是对象自己的状态，
+      // 不是环境缺了什么；脚本得能把"等 Docker 起来再试"和"这个 Agent 起不来"分开。
+      (error: any) => error.code === 'conflict' && /异常态/.test(error.message),
+      '异常态下发消息应报清晰的状态冲突错误',
     );
   });
 

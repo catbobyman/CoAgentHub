@@ -244,7 +244,7 @@ describe('coagent agent：内核重启后的一致性', () => {
 });
 
 describe('coagent agent disable / enable（SPEC §6 的 Disabled 态，票 010）', () => {
-  it('disable 后 say 报前置依赖错误（退出码 7），enable 后又能唤醒', async () => {
+  it('disable 后 say 报冲突（退出码 4），enable 后又能唤醒', async () => {
     await createAgent();
 
     const disabled = await runCli(['agent', 'disable', 'w1', '--reason', '在改它的目录', '--json']);
@@ -252,7 +252,10 @@ describe('coagent agent disable / enable（SPEC §6 的 Disabled 态，票 010�
     assert.equal(JSON.parse(disabled.stdout).state, 'disabled');
 
     const rejected = await runCli(['say', 'agent:w1', '在吗']);
-    assert.equal(rejected.code, 7, 'precondition_failed 的稳定退出码');
+    // 22 号票：这里以前是 7（precondition_failed）。7 那一档在本项目里一路都指
+    // "环境里缺东西"（Docker 没起、CLI 没装），处置是去环境里动手然后重试；
+    // 而"这个 Agent 被你停用了"重试一万次也没用，是冲突（SPEC §13 点名的那一档）。
+    assert.equal(rejected.code, 4, 'conflict 的稳定退出码');
     assert.match(rejected.stderr, /停用/);
     assert.ok(!/at Object|at async/.test(rejected.stderr), '给人看的错误不该带堆栈');
     assert.match(rejected.stderr, /agent enable/, '要告诉人下一步怎么办');

@@ -330,7 +330,7 @@ export class AgentSupervisor {
     const agent = await this.store.resolve(idOrName);
     if (agent.state === 'disabled') {
       throw new CoagentError(
-        'precondition_failed',
+        'conflict',
         `Agent "${agent.name}" 已被停用（disabled），它本来就没有进程，不需要休眠。` +
           `要让它重新可用请执行 \`coagent agent enable ${agent.name}\`。`,
         { details: { agentId: agent.id, state: agent.state } },
@@ -354,7 +354,7 @@ export class AgentSupervisor {
     const agent = await this.store.resolve(idOrName);
     if (agent.state === 'disabled') {
       throw new CoagentError(
-        'precondition_failed',
+        'conflict',
         `Agent "${agent.name}" 已被显式停用，不会被消息唤醒。` +
           `请先启用它：\`coagent agent enable ${agent.name}\`。`,
         { details: { agentId: agent.id, state: agent.state } },
@@ -404,7 +404,7 @@ export class AgentSupervisor {
     const agent = await this.store.resolve(idOrName);
     if (agent.state !== 'disabled') {
       throw new CoagentError(
-        'precondition_failed',
+        'conflict',
         `Agent "${agent.name}" 当前是 ${agent.state}，不是停用态，无需启用。`,
         { details: { agentId: agent.id, state: agent.state } },
       );
@@ -495,9 +495,15 @@ export class AgentSupervisor {
     const agent = await this.store.resolve(idOrName);
     const actor = message.actor ?? ACTOR_HUMAN;
 
+    // 用 `conflict`（409 / 退出码 4）而不是 `precondition_failed`（412 / 7），22 号票裁决：
+    // 本项目里 precondition_failed 一路都指"环境前置依赖没满足"——Docker 没起、CLI 没装、
+    // cwd 不存在，共同点是要人去环境里动手。而"这个 Agent 你自己停用了"是**对象当前状态
+    // 与本次操作冲突**，跟环境毫无关系。混在同一个退出码里，脚本就没法区分"等 Docker 起来
+    // 再重试"和"这个 Agent 被关了，重试一万次也没用"。SPEC §13 点名要求"冲突"有稳定退出码，
+    // 这里正是那个冲突。同理适用于 sleep/wake/enable 的状态闸门。
     if (!wakesOnMessage(agent.state)) {
       throw new CoagentError(
-        'precondition_failed',
+        'conflict',
         agent.state === 'disabled'
           ? `Agent "${agent.name}" 已被停用（disabled），消息不会唤醒它。` +
             `要让它重新可用：\`coagent agent enable ${agent.name}\`。`

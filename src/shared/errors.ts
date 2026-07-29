@@ -22,7 +22,13 @@ export const ERROR_HTTP_STATUS = {
   project_not_found: 404,
   /** 调用方身份无法确认（内核 MCP 工具面的凭据认不出来） */
   unauthorized: 401,
-  /** 与当前状态冲突（重复创建、并发修改等） */
+  /**
+   * 与当前状态冲突（重复创建、并发修改、对已停用的 Agent 发消息等）。
+   *
+   * 与 precondition_failed 的分界（22 号票裁决）：**要人去环境里动手的**（Docker 没起、
+   * CLI 没装、目录不存在）才是 precondition_failed；**对象自己的状态不允许这次操作的**
+   * 一律 conflict。混作一谈的后果是脚本分不清"等一会儿重试"和"重试一万次也没用"。
+   */
   conflict: 409,
   /** 状态机非法迁移（§8.3） */
   invalid_transition: 409,

@@ -1,5 +1,5 @@
 import pg from 'pg';
-import { ensureConfigFile, type KernelConfig } from '../shared/config.js';
+import { ensureConfigFile, persistPgHostPort, type KernelConfig, type PostgresConfig } from '../shared/config.js';
 import { ensureDataDirs } from '../shared/paths.js';
 import { createLogger, type Logger } from '../shared/logger.js';
 import type { Queryable, Transactional } from './db/queryable.js';
@@ -28,6 +28,12 @@ export interface StartKernelOptions {
    * 用途：自带 PG 的用户，以及不依赖 Docker 的端到端测试。
    */
   externalPostgresUrl?: string | undefined;
+  /**
+   * 环境变量视图。只用来回答一个问题：PG 宿主端口是不是被环境变量钉死的？
+   * 是的话，端口避让的结果就不该写回 config.json——写了也会被环境变量盖掉，
+   * 徒然制造"配置写着 A、实际用 B"的假象。
+   */
+  env?: Record<string, string | undefined>;
 }
 
 /**
@@ -134,17 +140,27 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
   // 结果是"走 Docker 托管容器，却拿空连接串去连"——pg 退化成连 Unix socket，
   // 在 Windows 上报 EACCES，且错误信息与真实原因毫无关系。
   const externalPostgresUrl = normalizeExternalPgUrl(options.externalPostgresUrl);
-  const connectionString = externalPostgresUrl ?? config.postgres.connectionString;
+  // 端口可能在 ensurePostgres 里被避让掉（22 号票），此后一律以这一份为准：
+  // 连接池、daemon.json、status 汇报读的都得是真正生效的那个端口。
+  let postgres: PostgresConfig = config.postgres;
 
   if (externalPostgresUrl) {
     logger.info(`使用外部 PostgreSQL（COAGENTHUB_PG_URL），跳过 Docker 容器托管`);
   } else {
     logger.info('正在确保 PostgreSQL 容器就绪…');
+    const env = options.env ?? process.env;
+    const portPinnedByEnv = (env.COAGENTHUB_PG_PORT ?? '').trim() !== '';
     const result = await ensurePostgres({
       postgres: config.postgres,
       pgdataDir: config.paths.pgdata,
+      configFile: config.paths.configFile,
+      // 端口被环境变量钉死时不写回：写了也会被环境变量盖掉，只会制造假象
+      ...(portPinnedByEnv
+        ? {}
+        : { persistHostPort: (port: number) => persistPgHostPort(config.paths, port) }),
       log: (message) => logger.info(message),
     });
+    postgres = result.postgres;
     pgContainer = result.containerName;
     pgStorage = { mode: result.storage.mode, source: result.storage.source };
     logger.info(
@@ -154,6 +170,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     );
   }
 
+  const connectionString = externalPostgresUrl ?? postgres.connectionString;
   const pool = new pg.Pool({ connectionString, max: 10 });
   const cleanup: Array<() => Promise<void>> = [async () => void (await pool.end())];
 
@@ -313,7 +330,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       }),
       postgres: async () => ({
         container: pgContainer,
-        url: externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
+        url: externalPostgresUrl ? '(外部 PostgreSQL)' : postgres.displayUrl,
         storage: pgStorage,
         ...(pgContainer ? await postgresStatus(pgContainer).catch(() => ({ state: 'unknown' })) : {}),
       }),
@@ -358,13 +375,14 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       version,
       startedAt: new Date().toISOString(),
       pgContainer,
-      pgUrl: externalPostgresUrl ? '(外部 PostgreSQL)' : config.postgres.displayUrl,
+      pgUrl: externalPostgresUrl ? '(外部 PostgreSQL)' : postgres.displayUrl,
       pgStorage,
       logFile: config.paths.daemonLogFile,
     });
 
     running = {
-      config,
+      // 端口避让后 config.postgres 已经过期，挂出去的必须是真正生效的那一份
+      config: { ...config, postgres },
       version,
       logger,
       db,

@@ -448,10 +448,77 @@ export function loadConfig(options: LoadConfigOptions = {}): KernelConfig {
       database,
       storage,
       volumeName,
-      connectionString: `postgres://${encodeURIComponent(user)}:${encodeURIComponent(password)}@127.0.0.1:${pgHostPort}/${database}`,
-      displayUrl: `postgres://${user}@127.0.0.1:${pgHostPort}/${database}`,
+      ...pgUrls({ user, password, database, hostPort: pgHostPort }),
     },
   };
+}
+
+/**
+ * 由 user / password / database / 端口拼出两条 URL。
+ *
+ * 单独拆出来只有一个理由：**端口是会在启动时被改掉的**（22 号票的自动避让），
+ * 改端口就必须同时改连接串与展示串。拼串的地方一旦有两处，避让后就会出现
+ * "hostPort 是新的、connectionString 还指着旧端口"这种撕裂状态——症状是连不上，
+ * 而配置看起来完全正确。
+ */
+function pgUrls(parts: {
+  user: string;
+  password: string;
+  database: string;
+  hostPort: number;
+}): Pick<PostgresConfig, 'connectionString' | 'displayUrl'> {
+  const { user, password, database, hostPort } = parts;
+  return {
+    connectionString: `postgres://${encodeURIComponent(user)}:${encodeURIComponent(password)}@127.0.0.1:${hostPort}/${database}`,
+    displayUrl: `postgres://${user}@127.0.0.1:${hostPort}/${database}`,
+  };
+}
+
+/** 换一个宿主端口，连接串与展示串一并重算。返回新对象，不就地改写。 */
+export function withPgHostPort(pg: PostgresConfig, hostPort: number): PostgresConfig {
+  if (pg.hostPort === hostPort) return pg;
+  return {
+    ...pg,
+    hostPort,
+    ...pgUrls({ user: pg.user, password: pg.password, database: pg.database, hostPort }),
+  };
+}
+
+/**
+ * 把避让后的宿主端口写回 ~/.coagenthub/config.json。
+ *
+ * 不写回的话，每次启动都要重新探测、重新避让，而系统保留区间每次重启都在变——
+ * 结果就是端口一次一个样，连接串、日志、用户敲惯的 psql 命令全部作废。
+ * 写回之后这次的选择成为事实，下次启动原样复现。
+ *
+ * **只动 postgres.hostPort 一个字段**：口令尤其不能碰（它在容器 initdb 时被烤进
+ * 数据卷，改了就永远连不上已有容器，见 bootstrapConfig 的说明）。
+ */
+export function persistPgHostPort(paths: DataPaths, hostPort: number): void {
+  fs.mkdirSync(paths.root, { recursive: true });
+  ensureConfigFile(paths);
+
+  const raw = readFileOrNull(paths.configFile);
+  let file: Record<string, any> = {};
+  if (raw !== null && raw.trim() !== '') {
+    try {
+      file = JSON.parse(raw);
+    } catch (error) {
+      throw new CoagentError(
+        'invalid_request',
+        `配置文件 ${paths.configFile} 不是合法 JSON，无法写回避让后的端口，请修正或删除后重试`,
+        { details: { configFile: paths.configFile }, cause: error },
+      );
+    }
+  }
+
+  file.postgres = { ...(file.postgres ?? {}), hostPort };
+
+  // 先写临时文件再改名：写到一半断电/被杀不会留下一个半截的 config.json，
+  // 而半截的 config.json 会让下一次启动连"读配置"这一步都过不去。
+  const tmp = `${paths.configFile}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(file, null, 2) + '\n');
+  fs.renameSync(tmp, paths.configFile);
 }
 
 /**

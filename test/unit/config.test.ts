@@ -8,6 +8,8 @@ import {
   resolvePgStorage,
   pgStorageFallbackNotice,
   ensureConfigFile,
+  persistPgHostPort,
+  withPgHostPort,
   DEFAULT_PORT,
   FALLBACK_PG_PASSWORD,
 } from '../../src/shared/config.js';
@@ -204,6 +206,63 @@ describe('首次启动生成配置文件', () => {
     const first = fs.readFileSync(paths.configFile, 'utf8');
     ensureConfigFile(paths);
     assert.equal(fs.readFileSync(paths.configFile, 'utf8'), first);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+});
+
+describe('端口避让后的配置写回（22 号票缺陷 1）', () => {
+  const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-port-'));
+
+  it('换端口时连接串与展示串一起改，不会留下指向旧端口的半旧配置', () => {
+    const pg = loadConfig(base).postgres;
+    const moved = withPgHostPort(pg, 45432);
+
+    assert.equal(moved.hostPort, 45432);
+    assert.match(moved.connectionString, /:45432\//);
+    assert.match(moved.displayUrl, /:45432\//);
+    assert.equal(moved.password, pg.password, '只动端口，别的一个字段都不许变');
+    assert.ok(!moved.displayUrl.includes(moved.password), '展示串仍不得含口令');
+    assert.equal(pg.hostPort, loadConfig(base).postgres.hostPort, '原对象不被就地改写');
+  });
+
+  it('写回 config.json 只改 postgres.hostPort，其余字段（尤其口令）原样保留', () => {
+    const root = mkTmp();
+    const paths = resolveDataPaths({ home: root, env: { COAGENTHUB_HOME: root } });
+    fs.mkdirSync(paths.root, { recursive: true });
+    ensureConfigFile(paths);
+    const before = JSON.parse(fs.readFileSync(paths.configFile, 'utf8'));
+
+    persistPgHostPort(paths, 45432);
+
+    const after = JSON.parse(fs.readFileSync(paths.configFile, 'utf8'));
+    assert.equal(after.postgres.hostPort, 45432);
+    assert.equal(after.postgres.password, before.postgres.password, '口令被改掉 = 连不上已有容器');
+    assert.deepEqual({ ...after, postgres: null }, { ...before, postgres: null });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('写回之后再 loadConfig 拿到的就是新端口——"下次启动稳定复现同一端口"的凭据', () => {
+    const root = mkTmp();
+    const paths = resolveDataPaths({ home: root, env: { COAGENTHUB_HOME: root } });
+    fs.mkdirSync(paths.root, { recursive: true });
+    ensureConfigFile(paths);
+
+    persistPgHostPort(paths, 45432);
+
+    const cfg = loadConfig({ home: root, env: { COAGENTHUB_HOME: root } });
+    assert.equal(cfg.postgres.hostPort, 45432);
+    assert.match(cfg.postgres.connectionString, /:45432\//);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('配置文件不存在时写回也能成立（先建后写，不静默丢掉这次避让结果）', () => {
+    const root = mkTmp();
+    const paths = resolveDataPaths({ home: root, env: { COAGENTHUB_HOME: root } });
+    fs.mkdirSync(paths.root, { recursive: true });
+
+    persistPgHostPort(paths, 45432);
+
+    assert.equal(JSON.parse(fs.readFileSync(paths.configFile, 'utf8')).postgres.hostPort, 45432);
     fs.rmSync(root, { recursive: true, force: true });
   });
 });

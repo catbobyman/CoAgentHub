@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { z } from 'zod';
 import { CoagentError } from '../../shared/errors.js';
+import { zhErrorMap } from '../../shared/zod-i18n.js';
 import { AGENT_STATES } from '../agents/types.js';
 import { EVENT_QUERY_MAX_LIMIT } from '../events/types.js';
 import { PROJECT_STATUSES } from '../projects/state-machine.js';
@@ -244,13 +245,20 @@ function describeUnknownKey(key: string, knownKeys: string[]): string {
   return `未知字段 "${key}"${knownKeys.length > 0 ? `，可用字段：${knownKeys.join(' / ')}` : ''}`;
 }
 
-/** 把 zod 校验失败翻译成结构化 CoagentError。 */
+/**
+ * 把 zod 校验失败翻译成结构化 CoagentError。
+ *
+ * 显式传 `zhErrorMap` 而不是依赖全局 `z.setErrorMap`：这条路是 REST / WS / CLI 面向
+ * 用户的错误的唯一出口，它的文案是不是中文不该取决于"某个模块有没有被 import 过"。
+ * 此前这里会直出 `name: String must contain at least 1 character(s)`——
+ * 一句英文夹在中文错误里（22 号票顺带项）。
+ */
 export function parseOrThrow<T extends z.ZodTypeAny>(
   schema: T,
   value: unknown,
   what: string,
 ): z.infer<T> {
-  const result = schema.safeParse(value);
+  const result = schema.safeParse(value, { errorMap: zhErrorMap });
   if (result.success) return result.data;
 
   const issues = result.error.issues.flatMap((i) => {

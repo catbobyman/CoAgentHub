@@ -276,8 +276,10 @@ describe('停用 / 启用的 REST 面（SPEC §6 的 Disabled 态，票 010）',
     assert.equal(disabled.state, 'disabled');
 
     const rejected = await post(`/api/agents/${created.id}/messages`, { text: '在吗' });
-    assert.equal(rejected.status, 412, 'disabled 与 sleeping 的区别就是这一条：消息不唤醒它');
-    assert.equal(((await rejected.json()) as any).error.code, 'precondition_failed');
+    // 409 而不是 412（22 号票）：412 那一档在本项目里一路都指"环境里缺东西"
+    // （Docker 没起、CLI 没装），而"这个 Agent 你自己停用了"是对象状态与操作冲突。
+    assert.equal(rejected.status, 409, 'disabled 与 sleeping 的区别就是这一条：消息不唤醒它');
+    assert.equal(((await rejected.json()) as any).error.code, 'conflict');
 
     const enabled: any = await json(post(`/api/agents/${created.id}/enable`));
     assert.equal(enabled.state, 'sleeping', '启用默认不拉进程 —— 启用与开始烧额度是两件事');

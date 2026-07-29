@@ -29,6 +29,9 @@ import type { Queryable } from '../../src/kernel/db/queryable.js';
 const SUFFIX = randomBytes(4).toString('hex');
 const CONTAINER = `coagenthub-test-pg-${SUFFIX}`;
 const VOLUME = `coagenthub-test-pgdata-${SUFFIX}`;
+/** 22 号票的两个场景各用自己的容器，绝不与上面那个（也绝不与用户的）混用。 */
+const ORPHAN_CONTAINER = `coagenthub-test-orphan-${SUFFIX}`;
+const AVOID_CONTAINER = `coagenthub-test-avoid-${SUFFIX}`;
 
 let dockerReady = false;
 let pgConfig: PostgresConfig;
@@ -75,14 +78,29 @@ before(async () => {
 after(async () => {
   if (!dockerReady) return;
   // 精确按名字清理本测试自己建的东西；失败也不影响测试结论，但要留痕
-  await runDocker(['rm', '-f', CONTAINER], { allowFailure: true, timeoutMs: 60_000 }).catch(
-    () => undefined,
-  );
+  for (const name of [CONTAINER, ORPHAN_CONTAINER, AVOID_CONTAINER]) {
+    await runDocker(['rm', '-f', name], { allowFailure: true, timeoutMs: 60_000 }).catch(
+      () => undefined,
+    );
+  }
   await runDocker(['volume', 'rm', '-f', VOLUME], { allowFailure: true, timeoutMs: 60_000 }).catch(
     () => undefined,
   );
   fs.rmSync(pgdataDir, { recursive: true, force: true });
 });
+
+/** 占住一个端口不放，用来制造"端口不可用"的真实条件。 */
+async function occupyPort(): Promise<{ port: number; release: () => Promise<void> }> {
+  const server = net.createServer();
+  const port: number = await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve((server.address() as net.AddressInfo).port));
+  });
+  return {
+    port,
+    release: () => new Promise((r) => server.close(() => r(undefined))),
+  };
+}
 
 /** 建一个直连该容器的 Queryable。 */
 async function connect(): Promise<{ db: Queryable; close: () => Promise<void> }> {
@@ -221,6 +239,140 @@ describe('真 Docker PostgreSQL 容器托管 (01 票核心验收项)', { skip: f
     assert.ok(bindings.length > 0, '5432 应有端口映射');
     for (const binding of bindings) {
       assert.equal(binding.HostIp, '127.0.0.1', `数据库端口不得绑到 ${binding.HostIp}`);
+    }
+  });
+
+  /**
+   * 22 号票缺陷 2 的真容器回归。
+   *
+   * 修的是这样一次失败：用户按报错把 `hostPort` 从 A 改成 B 后重试，报错里**仍然是 A**——
+   * 因为复用分支从不比对容器的端口绑定与当前配置。唯一的出路是用户自己懂得去
+   * `docker rm`，而产品没有任何地方会告诉他这一点。
+   */
+  it('配置端口与容器端口映射不符 → 重建容器到新端口，且库里的数据还在', async (t) => {
+    if (!dockerReady) return t.skip('Docker 不可用，跳过真容器验证');
+
+    const before = await runDocker(['inspect', '-f', '{{.Id}}', CONTAINER]);
+    const newPort = await freePort();
+    assert.notEqual(newPort, pgConfig.hostPort);
+
+    const moved = { ...makeConfig(newPort) };
+    const logs: string[] = [];
+    const result = await ensurePostgres({
+      postgres: moved,
+      pgdataDir,
+      log: (m) => logs.push(m),
+    });
+
+    assert.equal(result.created, true, '端口对不上的容器必须被重建');
+    assert.notEqual(result.recreated, null, '重建的理由要带回给调用方');
+    assert.match(logs.join('\n'), /重建/, '删容器这么重的动作必须明说');
+
+    const after = await runDocker(['inspect', '-f', '{{.Id}}', CONTAINER]);
+    assert.notEqual(after.stdout.trim(), before.stdout.trim(), '应该是一个新容器');
+
+    const inspect = await runDocker(['inspect', '-f', '{{json .NetworkSettings.Ports}}', CONTAINER]);
+    const bindings = (JSON.parse(inspect.stdout.trim()) as Record<string, Array<{ HostPort: string }>>)[
+      '5432/tcp'
+    ];
+    assert.equal(Number(bindings?.[0]?.HostPort), newPort, '新容器要绑用户要的那个端口');
+
+    // 数据必须还在——重建只换容器，不换数据目录
+    pgConfig = moved;
+    const { db, close } = await connect();
+    try {
+      const found = await new EventLog(db).query({ taskId: 'tsk_042' });
+      assert.equal(found.length, 1, '重建容器不该丢数据');
+    } finally {
+      await close();
+    }
+  });
+
+  /**
+   * 22 号票缺陷 3 的真容器回归：`docker run -d` 在端口绑不上时会**留下一个已创建但
+   * 起不来的容器**，而它正是缺陷 2 的成因——下次启动看见同名容器就走复用分支，
+   * 用户改了配置也再生效不了。
+   *
+   * 这里故意把探测短路成"可用"，模拟"探测之后、docker run 之前端口被抢走"这条真实竞态。
+   */
+  it('创建失败后不留同名孤儿容器，且把英文的端口错误翻成中文', async (t) => {
+    if (!dockerReady) return t.skip('Docker 不可用，跳过真容器验证');
+
+    const occupied = await occupyPort();
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-orphan-'));
+    try {
+      const doomed = { ...makeConfig(occupied.port), containerName: ORPHAN_CONTAINER };
+      await assert.rejects(
+        () =>
+          ensurePostgres({
+            postgres: doomed,
+            pgdataDir: scratch,
+            configFile: path.join(scratch, 'config.json'),
+            // 短路探测：不这么做的话自动避让会先把端口换掉，根本走不到失败分支
+            probePort: async () => ({ available: true, reason: null, errorCode: null }),
+          }),
+        (error: any) => {
+          assert.equal(error.code, 'precondition_failed');
+          assert.match(error.message, /端口/, '要说清是端口问题');
+          assert.ok(
+            !/forbidden by its access permissions|already allocated/.test(error.message),
+            '原始英文只该进 details，不该糊到用户脸上',
+          );
+          return true;
+        },
+      );
+
+      const survivor = await runDocker(['inspect', '-f', '{{.Id}}', ORPHAN_CONTAINER], {
+        allowFailure: true,
+        timeoutMs: 30_000,
+      });
+      assert.notEqual(survivor.exitCode, 0, `失败的创建留下了孤儿容器 ${ORPHAN_CONTAINER}`);
+    } finally {
+      await occupied.release();
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  /** 22 号票缺陷 1 的真容器回归：端口真的被占时，容器要落在避让后的那个端口上。 */
+  it('配置端口被占用 → 自动避让到空闲端口并在那里把容器建起来', async (t) => {
+    if (!dockerReady) return t.skip('Docker 不可用，跳过真容器验证');
+
+    const occupied = await occupyPort();
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-avoid-'));
+    try {
+      const logs: string[] = [];
+      const persisted: number[] = [];
+      const result = await ensurePostgres({
+        postgres: { ...makeConfig(occupied.port), containerName: AVOID_CONTAINER },
+        pgdataDir: scratch,
+        configFile: path.join(scratch, 'config.json'),
+        persistHostPort: (port) => void persisted.push(port),
+        log: (m) => logs.push(m),
+      });
+
+      assert.equal(result.created, true);
+      assert.notEqual(result.postgres.hostPort, occupied.port, '被占的端口必须让开');
+      assert.deepEqual(persisted, [result.postgres.hostPort], '避让结果要写回配置');
+      assert.match(logs.join('\n'), new RegExp(String(occupied.port)), '要说原端口');
+      assert.match(logs.join('\n'), new RegExp(String(result.postgres.hostPort)), '要说新端口');
+
+      const inspect = await runDocker([
+        'inspect',
+        '-f',
+        '{{json .NetworkSettings.Ports}}',
+        AVOID_CONTAINER,
+      ]);
+      const bindings = (
+        JSON.parse(inspect.stdout.trim()) as Record<string, Array<{ HostPort: string }>>
+      )['5432/tcp'];
+      assert.equal(
+        Number(bindings?.[0]?.HostPort),
+        result.postgres.hostPort,
+        '容器要真的建在避让后的端口上，而不是嘴上说换了',
+      );
+    } finally {
+      await occupied.release();
+      fs.rmSync(scratch, { recursive: true, force: true });
     }
   });
 

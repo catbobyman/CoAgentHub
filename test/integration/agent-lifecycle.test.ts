@@ -110,14 +110,17 @@ describe('Agent 三态：Disabled 是显式停用，消息不唤醒（SPEC §6�
     assert.equal(disabled.state, 'disabled');
     assert.equal(supervisor.processIdOf(agent.id), null, '停用必须真的把进程停掉');
 
+    // 码是 conflict 而不是 precondition_failed（22 号票）：前置依赖那一档指的是
+    // "环境里缺东西"（Docker 没起、CLI 没装），要人去环境里动手；而"这个 Agent
+    // 你自己停用了"是对象状态与操作冲突，脚本必须能把两者分开。
     await assert.rejects(
       () => supervisor.send(agent.id, { text: '在吗' }),
-      (error: any) => error.code === 'precondition_failed' && /停用/.test(error.message),
+      (error: any) => error.code === 'conflict' && /停用/.test(error.message),
       'disabled 与 sleeping 的唯一区别就是这一条：消息不唤醒它',
     );
     await assert.rejects(
       () => supervisor.wake(agent.id),
-      (error: any) => error.code === 'precondition_failed',
+      (error: any) => error.code === 'conflict',
       '停用的要人显式启用，wake 不该绕过这道闸门',
     );
 
@@ -142,12 +145,12 @@ describe('Agent 三态：Disabled 是显式停用，消息不唤醒（SPEC §6�
     assert.ok(supervisor.processIdOf(agent.id));
   });
 
-  it('非停用态调 enable 报前置依赖错误，而不是悄悄成功', async () => {
+  it('非停用态调 enable 报状态冲突，而不是悄悄成功', async () => {
     supervisor = makeSupervisor();
     const agent = await supervisor.create({ name: 'w1', vendor: 'claude-code', cwd: workDir });
     await assert.rejects(
       () => supervisor.enable(agent.id),
-      (error: any) => error.code === 'precondition_failed',
+      (error: any) => error.code === 'conflict',
     );
   });
 });
