@@ -334,6 +334,27 @@ describe('Manager 全链路 (SPEC §14)', () => {
     assert.equal(body.task!.delegatedBy, 'human');
     // SPEC §13：走了哪条路、为什么，必须说出来（--json 下进结构化输出，人类可读时进 stderr）
     assert.match(body.routing.reason, /--direct/);
+
+    // 人也要能撤单（SPEC §7 介入原语）：撤单是终态，第二次必须明确失败
+    const cancelled = await runCli([
+      'task',
+      'cancel',
+      `task:${body.task!.id}`,
+      '--reason',
+      '方向改了，不做了。',
+      '--json',
+    ]);
+    assert.equal(cancelled.code, 0, `撤单失败：${cancelled.stderr}`);
+    assert.equal(json<TaskView>(cancelled).status, 'cancelled');
+
+    const again = await runCli([
+      'task',
+      'cancel',
+      `task:${body.task!.id}`,
+      '--reason',
+      '再撤一次',
+    ]);
+    assert.equal(again.code, 4, `重复撤单应当报冲突类退出码，实得 ${again.code}`);
   });
 
   it('manager init 幂等：第二次原样返回同一个 Manager，不会建出第二个', async () => {
