@@ -289,4 +289,29 @@ CREATE INDEX projects_status_idx ON projects (status);
 CREATE INDEX projects_leader_idx ON projects (leader_agent_id) WHERE leader_agent_id IS NOT NULL;
 `,
   },
+  {
+    version: '006_agent_lifecycle',
+    sql: `
+-- Agent 生命周期完整版（SPEC §6、§7；10 号票）。
+
+-- **per-Agent 消费游标**（SPEC §7："断线补收：per-Agent 消费游标，重启后补投"）。
+--
+-- 语义：seq 小于等于它的定向消息，内核确认**已经写进 CLI 的输入通道**了。
+-- 大于它的那些是"记了账但没送到"——进程在投递前崩了、一次性形态回合中途没了、
+-- 内核自己被杀了。下次拉起进程时按这个游标补投。
+--
+-- 为什么必须落库而不是留在内存：内核重启后内存归零，而"哪些消息没送到"恰恰是
+-- 重启这一刻最要紧的信息。留在内存等于每次重启都静默丢一批派单。
+ALTER TABLE agents ADD COLUMN delivered_seq BIGINT NOT NULL DEFAULT 0;
+
+-- 最近一次"有事发生"的时刻：注入消息、回合结束、进程起停都会推进它。
+-- idleTimeout 判据（SPEC §6：空闲超 idleTimeout 优雅休眠）就读这一列。
+--
+-- 落库而不是留在内存的理由同上，外加一条：GUI 要能显示"这个 Agent 闲了多久"，
+-- 而那不该是一个重启就丢的数字。
+ALTER TABLE agents ADD COLUMN last_active_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+CREATE INDEX agents_last_active_idx ON agents (last_active_at);
+`,
+  },
 ];

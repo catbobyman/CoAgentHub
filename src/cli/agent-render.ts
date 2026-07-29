@@ -24,6 +24,10 @@ export interface AgentView {
   model: string | null;
   resumeAttempts: number;
   lastError: string | null;
+  /** per-Agent 消费游标（SPEC §7 断线补收）：seq ≤ 它的定向消息已确认送达 CLI */
+  deliveredSeq?: number;
+  /** 最近一次有事发生的时刻（ISO）。idleTimeout 自动休眠的判据 */
+  lastActiveAt?: string;
   createdAt: string;
   updatedAt: string;
   pid?: number | null;
@@ -56,6 +60,7 @@ export function renderAgentDetail(agent: AgentView): string {
       : `${agent.sessionId}${agent.sessionEstablished ? '' : '（尚未建立）'}`,
   ]);
   if (agent.resumeAttempts > 0) fields.push(['连续重试', `${agent.resumeAttempts} 次`]);
+  if (agent.lastActiveAt) fields.push(['最近活动', agent.lastActiveAt]);
   if (agent.lastError) fields.push(['最近错误', agent.lastError]);
   fields.push(['创建于', agent.createdAt]);
   return formatFields(fields);
@@ -144,7 +149,28 @@ export function renderEventLine(event: KernelEvent): string {
     case AGENT_EVENT_TYPES.created:
       return `${head} Agent 已创建：${str(payload.name)}（${str(payload.vendor)}）`;
     case AGENT_EVENT_TYPES.stateChanged:
-      return `${head} 状态 → ${stateLabel(str(payload.state))}`;
+      return `${head} 状态 → ${stateLabel(str(payload.state))}${payload.note ? `（${str(payload.note)}）` : ''}`;
+    case AGENT_EVENT_TYPES.messageQueued:
+      // 排队与立即投递必须能分辨：否则"Manager 明明发了消息、Worker 三分钟后
+      // 才开始动"看着像投递丢了
+      return `${head} 消息已排队（对方正在跑一个回合，来自 ${str(payload.from)}）`;
+    case AGENT_EVENT_TYPES.messageDelivered:
+      return Number(payload.historyCount) > 0
+        ? `${head} 已注入消息包：${str(payload.count)} 条（其中 ${str(payload.historyCount)} 条进历史区）`
+        : `${head} 消息已注入`;
+    case AGENT_EVENT_TYPES.messageRedelivered:
+      return `${head} 补投了 ${str(payload.count)} 条掉线期间没送到的消息`;
+    case AGENT_EVENT_TYPES.idleSlept:
+      return `${head} 空闲超时，已优雅休眠（会话保留，来消息自动唤醒）`;
+    case AGENT_EVENT_TYPES.reconciled:
+      return (
+        `${head} 内核对账：${stateLabel(str(payload.from))} → ${stateLabel(str(payload.to))}` +
+        `（${str(payload.trigger) === 'startup' ? '启动时' : '周期'}，原因 ${str(payload.reason)}）` +
+        (Number(payload.pendingMessages) > 0 ? `　欠投 ${str(payload.pendingMessages)} 条消息，唤醒时会补投` : '')
+      );
+    case NOTIFICATION_EVENT_TYPES.humanRequested:
+      return `${head} ⚠ ${str(payload.agentName)} 请你拍板：${clip(str(payload.detail))}
+         ${str(payload.hint)}`;
     case NOTIFICATION_EVENT_TYPES.agentFailed:
       return `${head} ⚠ 需要你处理：${str(payload.message)}\n         ${str(payload.hint)}`;
     default:

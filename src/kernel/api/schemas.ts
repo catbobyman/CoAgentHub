@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { z } from 'zod';
 import { CoagentError } from '../../shared/errors.js';
+import { AGENT_STATES } from '../agents/types.js';
 import { EVENT_QUERY_MAX_LIMIT } from '../events/types.js';
 import { PROJECT_STATUSES } from '../projects/state-machine.js';
 import { TASK_STATUSES } from '../tasks/state-machine.js';
@@ -107,8 +108,25 @@ export const createAgentSchema = z.strictObject({
   autoStart: z.boolean().optional(),
 });
 
+/** 停用：只收一个可选理由，会进事件日志。 */
+export const agentDisableSchema = z.strictObject({
+  reason: z.string().min(1).max(2000).nullish(),
+});
+
+/**
+ * 启用：默认**不**立刻拉起进程。
+ *
+ * 启用一个 Agent 与"让它现在就开始烧额度"是两件事（SPEC §2 约束 2）。
+ * 落到 sleeping 之后，下一条定向消息会自然唤醒它并 resume 回原会话。
+ */
+export const agentEnableSchema = z.strictObject({
+  start: z.boolean().optional(),
+});
+
 export const listAgentsQuerySchema = z.strictObject({
-  state: z.enum(['active', 'sleeping', 'disabled', 'error']).optional(),
+  // 取值从 AGENT_STATES 派生，杜绝"某处只认三个状态"（见 agents/types.ts 的四态说明）
+  state: z.enum(AGENT_STATES).optional(),
+  role: z.enum(['manager', 'leader', 'worker']).optional(),
   vendor: vendorSchema.optional(),
   teamId: correlationId.optional(),
   projectId: correlationId.optional(),

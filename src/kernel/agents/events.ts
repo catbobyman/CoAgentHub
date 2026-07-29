@@ -27,6 +27,21 @@ export const AGENT_EVENT_TYPES = {
 
   /** 注入给 Agent 的消息（人或别的 Agent 说的） */
   messageUser: 'agent.message.user',
+  /**
+   * 消息被排进队列，等这一回合结束再注入（SPEC §6：新消息默认排队）。
+   *
+   * 单独一条事件而不是只靠 message.user：排队与立即投递在时间流上必须能区分，
+   * 否则"Manager 明明发了消息、Worker 三分钟后才开始动"看着像投递丢了。
+   */
+  messageQueued: 'agent.message.queued',
+  /**
+   * 一次消息包已注入（可能含历史区）。payload 带条数与游标推进到哪。
+   *
+   * 这是"消息真的进了 CLI"的唯一权威记录，per-Agent 消费游标就是跟着它推进的。
+   */
+  messageDelivered: 'agent.message.delivered',
+  /** 掉线/崩溃期间没送到的消息，这次补投了（SPEC §7 断线补收） */
+  messageRedelivered: 'agent.message.redelivered',
   messageText: 'agent.message.text',
   messageThinking: 'agent.message.thinking',
 
@@ -48,6 +63,16 @@ export const AGENT_EVENT_TYPES = {
   error: 'agent.error',
   /** 没认出来的输出行——CLI 升级的早期预警信号，刻意入库而不是丢弃 */
   streamUnrecognized: 'agent.stream.unrecognized',
+
+  /** 空闲超过 idleTimeout，内核优雅休眠了它（SPEC §6） */
+  idleSlept: 'agent.lifecycle.idle_slept',
+  /**
+   * 内核启动/周期对账修正了一处漂移（SPEC §6：启动对账 + 低频对账定时器兜底）。
+   *
+   * payload 说明修了什么（库里写着 active 但没有进程…）。刻意入库：
+   * 对账**静默**修复是最坏的形态——它同时藏起了"平台上次不是干净停的"这条信息。
+   */
+  reconciled: 'agent.lifecycle.reconciled',
 } as const;
 
 /**
@@ -58,6 +83,14 @@ export const AGENT_EVENT_TYPES = {
  */
 export const NOTIFICATION_EVENT_TYPES = {
   agentFailed: 'notification.agent.failed',
+  /**
+   * Agent 主动请求人介入（SPEC §10 的 `request_human`）。
+   *
+   * 15 号票会把"人类介入原语"铺开（插话、暂停、改派、急停）；本票只落最基本的
+   * 那一半——Agent 说"我需要人来决定"，人在收件箱里看得见。没有它的话，
+   * Manager 遇到需要拍板的事只能 send_message，而那条消息淹在会话流里没人会注意。
+   */
+  humanRequested: 'notification.agent.human_requested',
 } as const;
 
 /** 归一化事件 → 内核事件类型。三家共用这一张表，事件同构就落在这里。 */

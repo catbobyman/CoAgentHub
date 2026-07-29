@@ -30,6 +30,7 @@ beforeEach(async () => {
     version: 'test',
     taskService: env.taskService,
     projectService: env.projectService,
+    lifecycle: env.lifecycle,
     agentStore: env.agentStore,
   });
   const address = await api.listen({ host: '127.0.0.1', port: 0 });
@@ -69,7 +70,10 @@ describe('MCP 项目工具：分权 (SPEC §10)', () => {
     const managerTools = (await (await connect(manager.token)).listTools()).tools.map((t) => t.name);
     const workerTools = (await (await connect(worker.token)).listTools()).tools.map((t) => t.name);
 
-    assert.deepEqual(managerTools.sort(), [...DELEGATOR_MCP_TOOLS].sort() as string[]);
+    // Manager 在派单方那一组之上还多一层专属组（10 号票），故用包含而不是相等
+    for (const expected of DELEGATOR_MCP_TOOLS) {
+      assert.ok(managerTools.includes(expected), `Manager 工具面缺 ${expected}`);
+    }
     assert.ok(managerTools.includes('create_project'));
     assert.ok(managerTools.includes('close_project'));
 

@@ -8,6 +8,7 @@ import type { ProjectService } from '../projects/service.js';
 import type { TaskService } from '../tasks/service.js';
 import { MCP_ROUTE_PREFIX, MCP_SERVER_NAME } from './config.js';
 import { registerToolsForRole } from './tools.js';
+import type { AgentLifecyclePort } from './manager-tools.js';
 
 /**
  * 内核 MCP server（SPEC §10、§11：MCP server 与 REST/WS 同进程）。
@@ -32,6 +33,8 @@ export interface McpRoutesOptions {
   taskService: TaskService;
   /** 派单方的 create_project / close_project 落在它上（08 号票） */
   projectService: ProjectService;
+  /** Manager 专属组的 spawn_worker / sleep_agent / wake_agent / request_human（10 号票） */
+  lifecycle: AgentLifecyclePort;
   agentStore: AgentStore;
   onError?: (error: unknown) => void;
 }
@@ -70,6 +73,7 @@ async function handleMcpRequest(
     agent,
     taskService: options.taskService,
     projectService: options.projectService,
+    lifecycle: options.lifecycle,
   });
 
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

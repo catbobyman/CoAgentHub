@@ -29,6 +29,21 @@ describe('任务状态机 (SPEC §8.3)', () => {
     ]);
   });
 
+  it('执行者异常 → 任务转阻塞，且只有还在它手上时才允许（SPEC §6 的收口）', () => {
+    // §6 的监督那一段明写"仍失败**任务标 blocked**"，但 §8.3 的图只画了
+    // `submitted --> blocked` 这一条入边。少了这条边，§6 那句话没有任何实现路径：
+    // 执行者已经被标异常的任务会永远停在 assigned / in_progress，
+    // 而任何视图上它都跟"正在干"一模一样。
+    assert.equal(assertTransition('assigned', 'block_task'), 'blocked');
+    assert.equal(assertTransition('in_progress', 'block_task'), 'blocked');
+    // 活已经交上来了就不该走这条边：那时卡的是验收，不是执行者
+    for (const from of ['submitted', 'revision', 'completed', 'cancelled', 'blocked'] as const) {
+      assert.throws(() => assertTransition(from, 'block_task'), CoagentError);
+    }
+    // 出边必须留干净：人补齐东西之后能把它推回去，否则"转阻塞"只是换个方式埋掉它
+    assert.equal(assertTransition('blocked', 'redispatch'), 'assigned');
+  });
+
   it('走通主干：assigned → in_progress → submitted → completed', () => {
     assert.equal(assertTransition('assigned', 'ack_task'), 'in_progress');
     assert.equal(assertTransition('in_progress', 'submit_task'), 'submitted');

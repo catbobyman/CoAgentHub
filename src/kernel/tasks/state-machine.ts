@@ -65,6 +65,7 @@ export const TASK_TRIGGERS = [
   'report_blocked',
   'redispatch',
   'cancel_task',
+  'block_task',
 ] as const;
 
 export type TaskTrigger = (typeof TASK_TRIGGERS)[number];
@@ -90,6 +91,24 @@ const TRANSITIONS: Record<TaskTrigger, TransitionRule> = {
     from: ['assigned', 'in_progress', 'submitted', 'revision', 'blocked'],
     to: 'cancelled',
     label: '撤单',
+  },
+  /**
+   * 执行者不在了 —— 内核把在办的任务转阻塞（10 号票补齐）。
+   *
+   * **这是 SPEC 内部两节不一致的收口，不是自由发挥。** §6 的监督那一段明写
+   * "进程意外退出 → 有限次 resume 重试 → 仍失败**任务标 blocked** + 通知你"，
+   * 但 §8.3 的状态图只画了 `submitted --> blocked` 这一条入边。少了这条边的话，
+   * §6 那句话就没有任何实现路径：一个执行者已经被标异常的任务会永远停在
+   * assigned / in_progress，而任何视图上它都跟"正在干"一模一样——
+   * 那正是本项目反复要根除的形态。
+   *
+   * 出边复用既有的 `redispatch`（blocked --> assigned）：人把 Agent 修好之后
+   * `coagent inbox reject task:<id>` 就能把它推回去，不需要新的恢复路径。
+   */
+  block_task: {
+    from: ['assigned', 'in_progress'],
+    to: 'blocked',
+    label: '执行者异常，任务转阻塞',
   },
 };
 

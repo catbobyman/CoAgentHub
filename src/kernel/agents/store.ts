@@ -27,13 +27,15 @@ interface AgentRow {
   project_id: string | null;
   resume_attempts: number | string;
   last_error: string | null;
+  delivered_seq: number | string;
+  last_active_at: Date | string;
   created_at: Date | string;
   updated_at: Date | string;
 }
 
 const COLUMNS = `id, name, vendor, role, cwd, state, session_id, session_established,
        model, system_prompt, team_id, project_id, resume_attempts, last_error,
-       created_at, updated_at`;
+       delivered_seq, last_active_at, created_at, updated_at`;
 
 /**
  * MCP 工具面的调用者凭据（SPEC §10）。
@@ -79,6 +81,9 @@ function toRecord(row: AgentRow): AgentRecord {
     projectId: row.project_id,
     resumeAttempts: Number(row.resume_attempts),
     lastError: row.last_error,
+    // BIGINT 在 pg 驱动里回来是字符串，在 PGlite 里是 number —— 两边都收敛为 number
+    deliveredSeq: Number(row.delivered_seq),
+    lastActiveAt: toIso(row.last_active_at),
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
@@ -179,6 +184,15 @@ export class AgentStore {
     return rows.length > 0 ? toRecord(rows[0]!) : null;
   }
 
+  /** 按 id 取，找不到就抛。与 {@link resolve} 的区别是它不接受名称。 */
+  async require(id: string): Promise<AgentRecord> {
+    const found = await this.findById(id);
+    if (found === null) {
+      throw new CoagentError('agent_not_found', `找不到 Agent "${id}"`, { details: { agentId: id } });
+    }
+    return found;
+  }
+
   async findByName(name: string): Promise<AgentRecord | null> {
     const { rows } = await this.db.query<AgentRow>(
       `SELECT ${COLUMNS} FROM agents WHERE name = $1`,
@@ -225,15 +239,27 @@ export class AgentStore {
     return rows.map(toRecord);
   }
 
-  /** 局部更新。只写传进来的字段，updated_at 自动推进。 */
+  /**
+   * 局部更新**非状态字段**。只写传进来的字段，updated_at 自动推进。
+   *
+   * `state` 刻意不在这里（沿用任务域与项目域的同一条纪律）：状态只能经
+   * {@link transitionState} 的**条件更新**改动，绕过状态判定就写不进去。
+   * 留一个"直接设状态"的口子的代价，在任务域已经付过一次——每个写入点各带一套
+   * "什么时候能改成什么"，最后谁也说不清真状态是什么。
+   */
   async update(
     id: string,
     patch: Partial<
       Pick<
         AgentRecord,
-        'state' | 'sessionId' | 'sessionEstablished' | 'resumeAttempts' | 'lastError' | 'model'
+        | 'sessionId'
+        | 'sessionEstablished'
+        | 'resumeAttempts'
+        | 'lastError'
+        | 'model'
+        | 'deliveredSeq'
       >
-    >,
+    > & { touchActive?: boolean },
   ): Promise<AgentRecord> {
     const sets: string[] = [];
     const params: unknown[] = [];
@@ -242,7 +268,8 @@ export class AgentStore {
       return `$${params.length}`;
     };
 
-    if (patch.state !== undefined) sets.push(`state = ${bind(patch.state)}`);
+    if (patch.deliveredSeq !== undefined) sets.push(`delivered_seq = ${bind(patch.deliveredSeq)}`);
+    if (patch.touchActive === true) sets.push('last_active_at = now()');
     if (patch.sessionId !== undefined) sets.push(`session_id = ${bind(patch.sessionId)}`);
     if (patch.sessionEstablished !== undefined)
       sets.push(`session_established = ${bind(patch.sessionEstablished)}`);
@@ -260,5 +287,41 @@ export class AgentStore {
       throw new CoagentError('agent_not_found', `找不到 Agent "${id}"`, { details: { agentId: id } });
     }
     return toRecord(rows[0]!);
+  }
+
+  /**
+   * 状态迁移的**唯一**写入口：带 expected 的条件更新。
+   *
+   * 返回 null 表示"读到判定之间状态被别人改了"（并发的休眠 / 停用 / 崩溃重试），
+   * 调用方必须把它当成一次没发生的迁移，而不是当成成功。
+   *
+   * `from` 是允许的当前状态集合而不是单个值：`active → active` 这类"确认在跑"的
+   * 幂等迁移是合法的（进程重启后重新落 active），列举出来比在调用方写 if 更清楚。
+   *
+   * `lastError` 可选：迁移的同时把"为什么"记下来。清零重试计数刻意**不**在这里
+   * 顺带做——那是 wake 与"回合成功"两条路径各自的语义，塞进这个方法会让调用方
+   * 以为每次迁移都会清零。
+   */
+  async transitionState(
+    id: string,
+    from: readonly AgentState[],
+    to: AgentState,
+    options: { lastError?: string | null } = {},
+  ): Promise<AgentRecord | null> {
+    const sets = ['state = $2', 'updated_at = now()'];
+    const params: unknown[] = [id, to];
+    const bind = (value: unknown): string => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+    if (options.lastError !== undefined) sets.push(`last_error = ${bind(options.lastError)}`);
+
+    const { rows } = await this.db.query<AgentRow>(
+      `UPDATE agents SET ${sets.join(', ')}
+       WHERE id = $1 AND state = ANY(${bind([...from])})
+       RETURNING ${COLUMNS}`,
+      params,
+    );
+    return rows.length > 0 ? toRecord(rows[0]!) : null;
   }
 }

@@ -10,6 +10,8 @@ import { ensurePostgres, postgresStatus } from './docker/postgres.js';
 import { createApiServer, type ApiServer } from './api/server.js';
 import { createAdapterRegistry } from './adapters/registry.js';
 import { AgentSupervisor } from './agents/supervisor.js';
+import { AgentMonitor } from './agents/monitor.js';
+import { NOTIFICATION_EVENT_TYPES } from './agents/events.js';
 import { AgentStore } from './agents/store.js';
 import { createManagerService, DEFAULT_MANAGER_NAME, type ManagerService } from './agents/manager.js';
 import { TaskService } from './tasks/service.js';
@@ -44,6 +46,13 @@ export interface RunningKernel {
   api: ApiServer;
   /** Agent 进程监督者（SPEC §6）；03 号票的 Worker 循环挂在它上面 */
   supervisor: AgentSupervisor;
+  /**
+   * 内核周期监控器（SPEC §7：周期监控内核化，无 Agent Heartbeat）。
+   *
+   * 它是本进程里**唯一**持有周期定时器的对象。停机时 stop() 会先关它——
+   * 顺序反了的话，一次正在跑的扫描会在连接池关掉之后发查询。
+   */
+  monitor: AgentMonitor;
   /** 任务领域服务（SPEC §8）：任务状态机的唯一迁移入口，MCP 工具面与 REST 都落在它上 */
   taskService: TaskService;
   /** 项目领域服务（SPEC §4）：项目状态机的唯一迁移入口；创建与升格共用它 */
@@ -197,6 +206,11 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
           'claude-code': config.agents.vendors.claudeCode.model,
           codex: config.agents.vendors.codex.model,
         },
+        idleTimeoutMs: config.agents.idleTimeoutMs,
+        // 回合看门狗复用"任务停滞"的阈值：两者量的都是**静默时长**（这个 Agent
+        // 有多久没出过声），只是一个看任务线程、一个看归一化事件流。
+        // 两个独立的数字只会让人调错那一个。
+        turnWatchdogMs: config.agents.taskStallTimeoutMs,
         // 任务目录根。理由见 SupervisorSettings.additionalDirectories。
         additionalDirectories: [config.paths.tasks],
       },
@@ -248,6 +262,33 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       onLog: (message) => logger.info(message),
     });
 
+    // 内核周期监控（SPEC §7）。构造在 taskService 之后：它同时要读 Agent 的进程台账
+    // 与任务状态机，而这两者的依赖方向是单向的（监控 → 两个域，两个域互不知道它）。
+    const monitor = new AgentMonitor({
+      supervisor,
+      taskService,
+      eventLog,
+      settings: {
+        intervalMs: config.agents.monitorIntervalMs,
+        taskAckTimeoutMs: config.agents.taskAckTimeoutMs,
+        taskStallTimeoutMs: config.agents.taskStallTimeoutMs,
+        maxNudges: config.agents.maxNudges,
+      },
+      onLog: (message) => logger.info(message),
+      onError: (error) => logger.error('内核监控出错', error),
+    });
+
+    // SPEC §6 的监督那一段："仍失败**任务标 blocked** + 通知你"。
+    // 用订阅而不是回调，是为了不让监督者认识任务域——那条依赖一旦建立，
+    // Agent 生命周期与任务状态机就绑死了（见 monitor.ts 的说明）。
+    const unsubscribeAgentFailed = eventLog.subscribe((event) => {
+      if (event.type !== NOTIFICATION_EVENT_TYPES.agentFailed) return;
+      if (event.agentId === null) return;
+      void monitor
+        .blockTasksOfFailedAgent(event.agentId)
+        .catch((error) => logger.error('把异常 Agent 的任务转阻塞时出错', error));
+    });
+
     const statusProviders: Record<string, () => unknown | Promise<unknown>> = {
       tasks: () => taskService.summary(),
       projects: () => projectService.summary(),
@@ -297,6 +338,10 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       },
     });
     cleanup.push(() => api.close());
+    cleanup.push(async () => {
+      unsubscribeAgentFailed();
+      await monitor.stop();
+    });
     cleanup.push(() => supervisor.stopAll());
 
     const address = await api.listen({ host: config.host, port: config.port });
@@ -326,6 +371,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       eventLog,
       api,
       supervisor,
+      monitor,
       taskService,
       projectService,
       managerService,
@@ -340,6 +386,11 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
           .append({ type: KERNEL_EVENT_TYPES.daemonStopping, payload: { pid: process.pid } })
           .catch(() => undefined);
         await api.close().catch((e) => logger.error('关闭 API 失败', e));
+        // 退订要在停监控之前：留着的话，停机过程中产生的一条 agentFailed
+        // 会在连接池关掉之后发查询，症状是停机流程整个挂住。
+        unsubscribeAgentFailed();
+        // 监控器先停：它持有周期定时器且会在扫描中发查询，晚于连接池关闭就会挂住
+        await monitor.stop().catch((e) => logger.error('停止内核监控失败', e));
         // Agent 子进程必须在关连接池之前停干净：留下的 CLI 进程会变成孤儿，
         // 而且监督者还在往库里写事件——顺序反了停机会挂住。
         await supervisor.stopAll().catch((e) => logger.error('停止 Agent 进程失败', e));
@@ -348,6 +399,13 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         logger.info('守护进程已停止');
       },
     };
+
+    // 启动对账（SPEC §6）：库里写着 active 的 Agent 在这个新进程里一个都不存在，
+    // 全部降级为 sleeping 并留下事件。**刻意不自动重新拉起**——理由见 reconcile 的注释。
+    // 必须在监控器上线之前跑完：否则第一轮扫描会对着一批"看着在跑其实没有进程"的
+    // Agent 发催办，而那些催办一条都投不出去。
+    await supervisor.reconcile('startup').catch((e) => logger.error('启动对账失败', e));
+    monitor.start();
 
     await eventLog.append({
       type: KERNEL_EVENT_TYPES.daemonStarted,

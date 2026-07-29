@@ -1527,11 +1527,57 @@ export class TaskService {
   // Inbox 协作
   // -------------------------------------------------------------------------
 
+  /**
+   * 只发一条待办给人，**不动任何状态**（内核监控的升级路径之一）。
+   *
+   * 与 {@link blockForAgentFailure} 刻意分开：待验收的任务卡住时活已经干完了，
+   * 把它转成阻塞会让人以为是 Worker 出了问题，而正确的动作是人自己放行或打回。
+   */
+  async notifyHuman(input: {
+    taskId: string;
+    type: string;
+    severity: string;
+    title: string;
+    detail: string;
+    hint: string;
+  }): Promise<void> {
+    const task = await this.tasks.require(input.taskId);
+    await this.notify(task, input.type, {
+      severity: input.severity,
+      title: input.title,
+      detail: input.detail,
+      hint: input.hint,
+    });
+  }
+
+  /**
+   * "这一轮"的判别码：该任务**最近一次状态迁移**那条事件的 seq。
+   *
+   * 收件箱去重与催办计数都按它分轮。用它而不是 `revisionCount` 是一次事故修复：
+   * `revisionCount` 只有 `request_revision` 会 +1，而 `blocked --> assigned`
+   * （人解除阻塞重派）不会。于是一个被内核催办转阻塞、又被人推回去的任务，
+   * 轮次判别码原地不动，后果有两条且都很硬——催办计数一进来就已经是满的，
+   * 任务几分钟后被原地再次阻塞；而第二条阻塞通知的幂等键与第一条相同，
+   * 被当成重复写入丢掉，于是**任务是 blocked、收件箱里却什么都没有**。
+   *
+   * 状态迁移的 seq 天然满足"每换一个局面就换一个值"，且不需要任何一方记账。
+   */
+  private async currentRound(taskId: string): Promise<number> {
+    const [latest] = await this.options.eventLog.query({
+      taskId,
+      types: [TASK_EVENT_TYPES.statusChanged],
+      order: 'desc',
+      limit: 1,
+    });
+    return latest?.seq ?? 0;
+  }
+
   private async notify(
     task: TaskRecord,
     type: string,
     payload: { severity: string; title: string; detail: string; hint: string },
   ): Promise<void> {
+    const round = await this.currentRound(task.id);
     await this.options.eventLog.append({
       type,
       actor: ACTOR_KERNEL,
@@ -1541,8 +1587,7 @@ export class TaskService {
       ...(task.assigneeAgentId ? { agentId: task.assigneeAgentId } : {}),
       // 同一个任务的同一轮不该在收件箱里堆出两条一样的待办：Manager 不带幂等键
       // 重复调 accept_result 时，人看到的应该还是那一条，而不是越积越多。
-      // 返工次数进键，因为回炉之后那确实是**新的一轮**。
-      idempotencyKey: `notify:${type}:${task.id}:${task.revisionCount}`,
+      idempotencyKey: `notify:${type}:${task.id}:${round}`,
       payload: {
         needsHuman: true,
         taskId: task.id,
@@ -1655,6 +1700,124 @@ export class TaskService {
   /** 查看单个收件箱条目（同样接受 `task:<id>` 形态）。 */
   getInboxItem(ref: string): Promise<InboxItem> {
     return this.resolveInboxItem(ref);
+  }
+
+  // -------------------------------------------------------------------------
+  // 内核周期监控的接口（SPEC §7：任务超时由内核定时器发现，构造带上下文事件定向唤醒）
+  // -------------------------------------------------------------------------
+
+  /**
+   * 一条线程最近一次有动静是什么时候（epoch ms）。
+   *
+   * 判"停滞"必须看**事件流**而不是 `tasks.updated_at`：Worker 一边干活一边
+   * `send_message` 播报进度，那些消息一条都不会碰 tasks 表。用 updated_at 判的话，
+   * 一个正干得热火朝天的任务会在十五分钟后被判成停滞并收到催办——催办本身要烧额度，
+   * 而且会打断它的思路。
+   *
+   * 没有任何事件时退回任务的创建时刻。
+   */
+  async lastActivityAt(task: TaskRecord): Promise<number> {
+    const [latest] = await this.options.eventLog.query({
+      taskId: task.id,
+      order: 'desc',
+      limit: 1,
+    });
+    return Date.parse(latest?.ts ?? task.updatedAt ?? task.createdAt);
+  }
+
+  /**
+   * 内核催办：把一条**带上下文**的消息定向投给相关 Agent（SPEC §7）。
+   *
+   * 这就是"周期监控内核化，无 Agent Heartbeat"的落地形态：Agent 不轮询、不心跳，
+   * 只有在内核发现真的有事时才被唤醒——休眠的会被 resume 回原会话原 cwd，
+   * 正在跑回合的则按排队语义等到回合结束（SPEC §6，`interrupt` 一律不给）。
+   *
+   * 投递失败**不抛**：催办本身是尽力而为的补救动作，它失败不该让监控循环中断。
+   * 但要如实记事件，否则"催了没催到"与"催了它不理"分不开。
+   */
+  async nudge(input: {
+    task: TaskRecord;
+    /** 催谁：执行者（assigned / in_progress）或派单方（submitted 等验收） */
+    targetAgentId: string;
+    kind: string;
+    text: string;
+    attempt: number;
+  }): Promise<boolean> {
+    const { task } = input;
+    const round = await this.currentRound(task.id);
+    let delivered = false;
+    let reason: string | null = null;
+    try {
+      await this.options.agents.send(input.targetAgentId, {
+        text: input.text,
+        actor: ACTOR_KERNEL,
+        taskId: task.id,
+      });
+      delivered = true;
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
+      this.options.onError?.(error);
+    }
+    await this.options.eventLog
+      .append({
+        type: TASK_EVENT_TYPES.nudged,
+        actor: ACTOR_KERNEL,
+        taskId: task.id,
+        agentId: input.targetAgentId,
+        teamId: task.teamId,
+        projectId: task.projectId,
+        // 同一个任务、同一轮、同一次催办只记一条：监控是定时跑的，
+        // 不去重的话一个卡住的任务会在时间流里刷出几十条一模一样的行。
+        // 轮次用状态迁移的 seq，理由见 currentRound —— 用 revisionCount 的话，
+        // 人解除阻塞之后新一轮的第一次催办会与上一轮的撞键，被静默丢掉。
+        idempotencyKey: `nudge:${task.id}:${round}:${input.kind}:${input.attempt}`,
+        payload: {
+          kind: input.kind,
+          attempt: input.attempt,
+          // 轮次进 payload 而不是只藏在幂等键里：读事件的人（与内核监控自己）
+          // 不该靠反解字符串键才知道这条催办属于哪一轮
+          round,
+          status: task.status,
+          targetAgentId: input.targetAgentId,
+          delivered,
+          reason,
+          text: clip(input.text, 800),
+        },
+      })
+      .catch((error) => this.options.onError?.(error));
+    return delivered;
+  }
+
+  /**
+   * 执行者不在了/催不动了，把任务转阻塞并进收件箱（SPEC §6 监督那一段）。
+   *
+   * 走的是新增的 `block_task` 边（见 state-machine.ts 里的说明：§6 要求它、
+   * §8.3 的图漏画了它）。转阻塞而不是撤单，因为这活多半还要继续干——
+   * 人把 Agent 修好之后 `coagent inbox reject task:<id>` 就能把它推回去。
+   */
+  blockForAgentFailure(input: {
+    taskId: string;
+    reason: string;
+    actor?: string;
+    hint?: string;
+  }): Promise<TaskRecord> {
+    return this.withTaskLock(input.taskId, async () => {
+      const task = await this.tasks.require(input.taskId);
+      const blocked = await this.applyTransition(task, 'block_task', {
+        actor: input.actor ?? ACTOR_KERNEL,
+        note: input.reason,
+        ...(task.assigneeAgentId ? { agentId: task.assigneeAgentId } : {}),
+      });
+      await this.notify(blocked, NOTIFICATION_TASK_EVENT_TYPES.blocked, {
+        severity: 'error',
+        title: `执行者出问题，任务转阻塞：${blocked.title}`,
+        detail: input.reason,
+        hint:
+          input.hint ??
+          `修好执行者后把任务推回去：coagent inbox reject task:${blocked.id} --reason "已恢复，继续干"`,
+      });
+      return blocked;
+    });
   }
 
   /**

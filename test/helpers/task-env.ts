@@ -9,6 +9,9 @@ import { AgentStore } from '../../src/kernel/agents/store.js';
 import { TaskService } from '../../src/kernel/tasks/service.js';
 import { ProjectService } from '../../src/kernel/projects/service.js';
 import type { AgentDispatcher, DispatchMessage } from '../../src/kernel/tasks/types.js';
+import type { AgentLifecyclePort } from '../../src/kernel/mcp/manager-tools.js';
+import { NOTIFICATION_EVENT_TYPES } from '../../src/kernel/agents/events.js';
+import { ACTOR_KERNEL } from '../../src/kernel/events/types.js';
 
 /**
  * 一套"真 DB + 真文件 + 假投递"的任务域测试环境。
@@ -24,6 +27,15 @@ export interface TaskTestEnv {
   taskService: TaskService;
   /** 项目领域服务（08 号票）。与 taskService 共用同一个 db 与事件日志。 */
   projectService: ProjectService;
+  /**
+   * Agent 生命周期端口（10 号票的 Manager 专属组）。
+   *
+   * 与 dispatcher 同款理由做成假实现：真实现是 AgentSupervisor，它会真的拉子进程、
+   * 真的烧额度。这里换成记录式假实现，好断言"Manager 到底把谁叫醒了/停了"。
+   */
+  lifecycle: AgentLifecyclePort;
+  /** 生命周期动作的记录：每次 sleep/wake/create/requestHuman 都追加一条 */
+  lifecycleCalls: Array<{ action: string; target: string; detail?: unknown }>;
   tasksRoot: string;
   /** 投递记录：每次 send 都追加一条 */
   delivered: Array<{ agentId: string; message: DispatchMessage }>;
@@ -84,6 +96,39 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     tasks: taskService,
   });
 
+  const lifecycleCalls: TaskTestEnv['lifecycleCalls'] = [];
+  const lifecycle: AgentLifecyclePort = {
+    async list(filter) {
+      return agentStore.list(filter);
+    },
+    async get(idOrName) {
+      return agentStore.resolve(idOrName);
+    },
+    async create(input) {
+      lifecycleCalls.push({ action: 'create', target: input.name, detail: input });
+      return agentStore.create({ ...input, cwd: input.cwd, sessionId: `session-${input.name}` });
+    },
+    async sleep(idOrName) {
+      const agent = await agentStore.resolve(idOrName);
+      lifecycleCalls.push({ action: 'sleep', target: agent.id });
+      return { ...agent, state: 'sleeping' };
+    },
+    async wake(idOrName) {
+      const agent = await agentStore.resolve(idOrName);
+      lifecycleCalls.push({ action: 'wake', target: agent.id });
+      return { ...agent, state: 'active' };
+    },
+    async requestHuman(input) {
+      lifecycleCalls.push({ action: 'requestHuman', target: input.agentId, detail: input });
+      await eventLog.append({
+        type: NOTIFICATION_EVENT_TYPES.humanRequested,
+        actor: ACTOR_KERNEL,
+        agentId: input.agentId,
+        payload: { needsHuman: true, detail: input.question },
+      });
+    },
+  };
+
   let counter = 0;
 
   return {
@@ -92,6 +137,8 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     agentStore,
     taskService,
     projectService,
+    lifecycle,
+    lifecycleCalls,
     tasksRoot,
     delivered,
     get failNextSendTo() {

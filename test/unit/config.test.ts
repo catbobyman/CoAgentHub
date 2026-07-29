@@ -70,6 +70,41 @@ describe('内核配置', () => {
 });
 
 describe('Codex 厂商配置（票 012）', () => {
+  it('生命周期与监控的五个阈值都有默认值，且环境变量能覆写（票 010）', () => {
+    // 五个 knob 都是"设了必须生效"的：idleTimeoutMs 设了不生效 = Agent 永不休眠，
+    // taskAckTimeoutMs 设了不生效 = 人以为五分钟内不会被打扰，实际会。
+    const defaults = loadConfig(base).agents;
+    assert.equal(defaults.idleTimeoutMs, 30 * 60_000);
+    assert.equal(defaults.monitorIntervalMs, 30_000);
+    assert.equal(defaults.taskAckTimeoutMs, 5 * 60_000);
+    assert.equal(defaults.taskStallTimeoutMs, 15 * 60_000);
+    assert.equal(defaults.maxNudges, 2);
+
+    const overridden = loadConfig({
+      ...base,
+      env: {
+        COAGENTHUB_AGENT_IDLE_TIMEOUT_MS: '60000',
+        COAGENTHUB_TASK_MAX_NUDGES: '0',
+      },
+      readFile: () =>
+        JSON.stringify({
+          agents: { monitorIntervalMs: 5000, taskAckTimeoutMs: 1000, taskStallTimeoutMs: 2000 },
+        }),
+    }).agents;
+    assert.equal(overridden.idleTimeoutMs, 60_000);
+    assert.equal(overridden.monitorIntervalMs, 5000);
+    assert.equal(overridden.taskAckTimeoutMs, 1000);
+    assert.equal(overridden.taskStallTimeoutMs, 2000);
+    assert.equal(overridden.maxNudges, 0, '0 是合法值：一次都不催，直接转人');
+  });
+
+  it('阈值写成负数或非整数时当场报错，不静默取默认值', () => {
+    assert.throws(
+      () => loadConfig({ ...base, env: { COAGENTHUB_AGENT_IDLE_TIMEOUT_MS: '-1' } }),
+      /idleTimeoutMs/,
+    );
+  });
+
   it('零配置也能用：命令名与两个取舍项都有默认值', () => {
     const codex = loadConfig(base).agents.vendors.codex;
     assert.equal(codex.command, 'codex');

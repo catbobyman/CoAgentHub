@@ -242,3 +242,59 @@ describe('coagent agent：内核重启后的一致性', () => {
     assert.equal(after.cwd, before.cwd, 'SPEC §2 约束 4：工作目录必须持久化');
   });
 });
+
+describe('coagent agent disable / enable（SPEC §6 的 Disabled 态，票 010）', () => {
+  it('disable 后 say 报前置依赖错误（退出码 7），enable 后又能唤醒', async () => {
+    await createAgent();
+
+    const disabled = await runCli(['agent', 'disable', 'w1', '--reason', '在改它的目录', '--json']);
+    assert.equal(disabled.code, 0);
+    assert.equal(JSON.parse(disabled.stdout).state, 'disabled');
+
+    const rejected = await runCli(['say', 'agent:w1', '在吗']);
+    assert.equal(rejected.code, 7, 'precondition_failed 的稳定退出码');
+    assert.match(rejected.stderr, /停用/);
+    assert.ok(!/at Object|at async/.test(rejected.stderr), '给人看的错误不该带堆栈');
+    assert.match(rejected.stderr, /agent enable/, '要告诉人下一步怎么办');
+
+    const enabled = await runCli(['agent', 'enable', 'w1', '--json']);
+    assert.equal(enabled.code, 0);
+    assert.equal(JSON.parse(enabled.stdout).state, 'sleeping', '启用默认不拉进程');
+
+    const said = await runCli(['say', 'agent:w1', '现在呢']);
+    assert.equal(said.code, 0);
+  });
+});
+
+describe('coagent agent：内核重启后的对账（SPEC §6）', () => {
+  it('守护进程被强杀后重启 → 库里的 active 被对账成 sleeping，消息仍能唤醒', async () => {
+    // 建模"内核崩了"而不是干净停机：干净停机会自己把状态落成 sleeping，
+    // 对账那条路就走不到了。这里直接杀守护进程的 pid（只杀这一个 pid）。
+    await createAgent();
+    const before = JSON.parse((await runCli(['agent', 'show', 'w1', '--json'])).stdout);
+    assert.equal(before.state, 'active');
+
+    const state = JSON.parse(
+      fs.readFileSync(path.join(dataRoot, 'daemon.json'), 'utf8'),
+    ) as { pid: number };
+    process.kill(state.pid, 'SIGKILL');
+    await new Promise((r) => setTimeout(r, 1200));
+    try {
+      process.kill(before.pid, 'SIGKILL'); // 顺手收掉可能被留下的那个 CLI 子进程
+    } catch {
+      /* 已经没了 */
+    }
+
+    await runCli(['daemon', 'start']);
+    const after = JSON.parse((await runCli(['agent', 'show', 'w1', '--json'])).stdout);
+    assert.equal(after.state, 'sleeping', '库里写着 active 但没有进程 → 对账降级为休眠');
+    assert.equal(after.sessionId, before.sessionId, '会话存档要留着');
+
+    const logs = await runCli(['agent', 'logs', 'w1', '-n', '100']);
+    assert.match(logs.stdout, /对账|reconcil/i, '对账必须留痕，不能静默修复');
+
+    // "运行中任务不悬死"靠的就是这条：对账之后消息照样能唤醒它
+    const said = await runCli(['say', 'agent:w1', '你还在吗']);
+    assert.equal(said.code, 0);
+  });
+});

@@ -241,3 +241,84 @@ export function renderUnblockMessage(task: TaskRecord, note: string): string {
     `3. 完成后更新 result.md 并调 submit_task（taskId: ${task.id}）。`,
   ].join('\n');
 }
+
+/**
+ * 内核催办（SPEC §7：任务超时由内核定时器发现，**构造带上下文的事件**定向唤醒相关 Agent）。
+ *
+ * ## 为什么催办消息必须自带全部现场
+ *
+ * 因为它极可能是把一个**休眠**的 Agent 唤醒的那条消息——resume 之后模型的上下文
+ * 是从会话存档里恢复的，而存档里可能压根没有这个任务（它在上一次崩溃前就丢了消息）。
+ * 只发一句"你那个任务怎么样了"会得到一句"哪个任务？"，白烧一轮额度。
+ *
+ * ## 语气刻意是"确认"而不是"责备"
+ *
+ * 卡住的原因常常不是 Agent 偷懒，而是它压根没收到派单（一次性形态回合中途崩了）、
+ * 或者它以为自己已经提交了。所以这条消息先把**平台看到的事实**摆出来，
+ * 再给出两条明确的出路（继续干 / 说清卡在哪），而不是催它快点。
+ */
+export function renderNudgeMessage(
+  task: TaskRecord,
+  options: { kind: 'ack_timeout' | 'stalled'; idleMs: number; attempt: number; maxAttempts: number },
+): string {
+  const minutes = Math.max(1, Math.round(options.idleMs / 60_000));
+  const observed =
+    options.kind === 'ack_timeout'
+      ? `平台在 ${minutes} 分钟前把这个任务派给了你，但一直没有收到你的 ack_task。`
+      : `这个任务已经接单，但整条任务线程 ${minutes} 分钟没有任何动静了。`;
+
+  return [
+    `【内核催办】${task.title}`,
+    '',
+    '这条消息是平台的定时监控发出的，不是人在催你。',
+    observed,
+    `（第 ${options.attempt} 次催办，最多 ${options.maxAttempts} 次；再没有动静就会转给人处理。）`,
+    '',
+    renderTaskBriefing(task),
+    '',
+    '请二选一：',
+    options.kind === 'ack_timeout'
+      ? `1. 还打算做 → 调 ack_task（taskId: ${task.id}）接单，然后按需求开工；`
+      : `1. 还在做 → 用 send_message（taskId: ${task.id}）说一句现在到哪一步了，平台就不再催；`,
+    `2. 做不了 / 缺东西 → 把结果写成 BLOCKED 写进 result.md 再调 submit_task（taskId: ${task.id}），说清楚缺什么。`,
+    '',
+    '**不要重新从头做一遍。** 先看看任务目录里的 plan.md 与 progress/：如果那是你写的，接着往下干即可。',
+  ].join('\n');
+}
+
+/**
+ * 内核催验收：待验收的任务放太久没人动（SPEC §7 的第三档超时）。
+ *
+ * 与 {@link renderNudgeMessage} 分开写而不是加一个分支，是因为收件人不同：
+ * 那条是给执行者的（"你的活怎么样了"），这条是给**派单方**的（"你派的活交了，
+ * 等你验收"）。混成一条的话，派单方会收到一句让它去 ack_task 的话，
+ * 而它压根没有那个工具。
+ */
+export function renderReviewNudgeMessage(
+  task: TaskRecord,
+  options: { idleMs: number; attempt: number; maxAttempts: number },
+): string {
+  const layout = taskDirLayout(task.dir);
+  const minutes = Math.max(1, Math.round(options.idleMs / 60_000));
+  return [
+    `【内核催验收】${task.title}`,
+    '',
+    '这条消息是平台的定时监控发出的，不是人在催你。',
+    `这个任务已经提交了 ${minutes} 分钟，还没有验收结论。`,
+    `（第 ${options.attempt} 次，最多 ${options.maxAttempts} 次；再没有动静就会转给人处理。）`,
+    '',
+    `任务 id：${task.id}`,
+    `需求（验收的唯一依据）：${layout.spec}`,
+    `执行者的结果：${layout.result}`,
+    `交付物：${layout.deliverables}`,
+    task.resultStatus ? `它自报的结果状态：${task.resultStatus}` : '',
+    '',
+    '请对照 spec.md 逐条核对，然后二选一：',
+    `1. 达标 → accept_result（taskId: ${task.id}）；`,
+    `2. 没达标 → request_revision（taskId: ${task.id}），reason 里写清差在哪、期望什么。`,
+    '',
+    '**只读摘要就 accept 等于没有验收。** 该看的文件要真的打开看。',
+  ]
+    .filter((line) => line !== '')
+    .join('\n');
+}

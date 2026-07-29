@@ -10,6 +10,7 @@ import {
   DELEGATOR_MCP_TOOLS,
   WORKER_MCP_TOOLS,
   toolsForRole,
+  MANAGER_MCP_TOOLS,
 } from '../../src/kernel/mcp/tools.js';
 import {
   CONVERSATION_EVENT_TYPES,
@@ -44,6 +45,7 @@ beforeEach(async () => {
     version: 'test',
     taskService: env.taskService,
     projectService: env.projectService,
+    lifecycle: env.lifecycle,
     agentStore: env.agentStore,
   });
   const address = await api.listen({ host: '127.0.0.1', port: 0 });
@@ -117,11 +119,12 @@ async function workerCompletes(task: TaskRecord, status = 'SUCCESS'): Promise<vo
 }
 
 describe('MCP 工具面的三层分权 (SPEC §10)', () => {
-  it('Manager 看到的是派单方那一组，Worker 的执行工具一个都没有', async () => {
+  it('Manager 看到的是派单方那一组 + Manager 专属组，Worker 的执行工具一个都没有', async () => {
     const client = await connect(manager.token);
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, [...DELEGATOR_MCP_TOOLS].sort() as string[]);
+    // 10 号票起 Manager 在派单方之上多一层专属组（§10 的表就是这么分的）
+    assert.deepEqual(names, [...DELEGATOR_MCP_TOOLS, ...MANAGER_MCP_TOOLS].sort() as string[]);
 
     // 派单方不执行任务：给了 ack/submit 就等于允许它自己接自己的单
     for (const forbidden of ['ack_task', 'submit_task']) {
@@ -145,10 +148,24 @@ describe('MCP 工具面的三层分权 (SPEC §10)', () => {
   });
 
   it('角色 → 工具集是一张明表；认不出的角色按最小权限当 Worker', () => {
-    assert.deepEqual(toolsForRole('manager'), DELEGATOR_MCP_TOOLS);
+    assert.deepEqual(toolsForRole('manager'), [...DELEGATOR_MCP_TOOLS, ...MANAGER_MCP_TOOLS]);
     assert.deepEqual(toolsForRole('leader'), DELEGATOR_MCP_TOOLS);
     assert.deepEqual(toolsForRole('worker'), WORKER_MCP_TOOLS);
     assert.deepEqual(toolsForRole('未来某个新角色'), WORKER_MCP_TOOLS);
+  });
+
+  it('Manager 专属组只给 Manager，Leader 一个都看不到（SPEC §10 的表）', async () => {
+    // 能起进程 = 能花钱（SPEC §2 约束 2：额度按账号共享）。让每个 Leader 都能
+    // spawn_worker 的话，"当前有几个进程在烧额度"就不再有单一负责人。
+    const leader = await env.createAgent({ name: 'lead-1', role: 'leader' });
+    const leaderTools = (await (await connect(leader.token)).listTools()).tools.map((t) => t.name);
+    for (const exclusive of MANAGER_MCP_TOOLS) {
+      assert.ok(!leaderTools.includes(exclusive), `Leader 不该看到 Manager 专属工具 ${exclusive}`);
+    }
+    const managerTools = (await (await connect(manager.token)).listTools()).tools.map((t) => t.name);
+    for (const exclusive of MANAGER_MCP_TOOLS) {
+      assert.ok(managerTools.includes(exclusive), `Manager 工具面缺 ${exclusive}`);
+    }
   });
 });
 

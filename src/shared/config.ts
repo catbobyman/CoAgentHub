@@ -85,10 +85,51 @@ export interface AgentsConfig {
   /**
    * 进程意外退出后最多自动 resume 几次（SPEC §6：有限次重试，仍失败则通知人）。
    * 设 0 表示不自动重试，崩了就直接标异常。
+   *
+   * ## 它数的是"连续失败的回合"，与进程形态无关（10 号票裁决）
+   *
+   * 常驻形态下一次崩溃 = 一个进程没了；一次性形态下一次崩溃 = 一条消息没跑完。
+   * 两者看着不同，但**代价的量纲是一样的**：每一次都要重新拉一个进程、重新
+   * resume 一次会话、并且很可能重新烧一次额度。所以计数口径统一为"连续失败次数"，
+   * 任一回合成功即清零（见 supervisor 的 turn_end 处理）。
+   *
+   * 刻意**不**按形态给两套上限：那会让"我的 Codex Worker 为什么比 Claude 早三倍
+   * 被标异常"变成一个要翻两处配置才答得出的问题。
    */
   maxResumeRetries: number;
   /** 重试退避基数（毫秒），第 n 次等 n × 该值。 */
   resumeBackoffMs: number;
+  /**
+   * 空闲多久自动优雅休眠（SPEC §6：空闲超 idleTimeout 内核优雅终止进程）。
+   *
+   * 0 = 关闭自动休眠。默认 30 分钟：常驻 CLI 进程本身不烧额度，但它占内存、
+   * 占着一份会话存档，而且**平台重启时它是孤儿的来源**。休眠是无损的——
+   * 会话存档还在，下一条定向消息会把它原样唤醒并 resume 回原 cwd。
+   */
+  idleTimeoutMs: number;
+  /**
+   * 内核周期监控的扫描间隔（SPEC §7：周期监控内核化，无 Agent Heartbeat）。
+   *
+   * 这个定时器是**内核**在跑，不是 Agent 在轮询——Agent 只在真有事时才被唤醒，
+   * 因此扫描频率高一点也不烧额度。默认 30 秒。
+   */
+  monitorIntervalMs: number;
+  /**
+   * 任务派出去多久还没被 ack 就算超时（SPEC §7：任务超时由内核定时器发现）。
+   *
+   * 默认 5 分钟。到点内核会构造一条带上下文的催办消息定向唤醒执行者，
+   * 而不是让人对着一个停在 assigned 的任务干等到 `do --wait` 超时。
+   */
+  taskAckTimeoutMs: number;
+  /** 任务进行中但整条线程多久没有任何动静就算停滞。默认 15 分钟。 */
+  taskStallTimeoutMs: number;
+  /**
+   * 同一个任务最多催几次，超了就转人（进收件箱）。
+   *
+   * 必须有上限：一个真的卡死的 Agent 会把每一次催办都变成一次额度支出，
+   * 而无限重试的症状是"账单在涨、任务没动、没人知道"。
+   */
+  maxNudges: number;
   /**
    * 默认静态审批策略。
    *
@@ -288,6 +329,27 @@ function loadAgentsConfig(
       1000,
       'agents.resumeBackoffMs',
     ),
+    idleTimeoutMs: parseCount(
+      env.COAGENTHUB_AGENT_IDLE_TIMEOUT_MS ?? file.idleTimeoutMs,
+      30 * 60_000,
+      'agents.idleTimeoutMs',
+    ),
+    monitorIntervalMs: parseCount(
+      env.COAGENTHUB_AGENT_MONITOR_INTERVAL_MS ?? file.monitorIntervalMs,
+      30_000,
+      'agents.monitorIntervalMs',
+    ),
+    taskAckTimeoutMs: parseCount(
+      env.COAGENTHUB_TASK_ACK_TIMEOUT_MS ?? file.taskAckTimeoutMs,
+      5 * 60_000,
+      'agents.taskAckTimeoutMs',
+    ),
+    taskStallTimeoutMs: parseCount(
+      env.COAGENTHUB_TASK_STALL_TIMEOUT_MS ?? file.taskStallTimeoutMs,
+      15 * 60_000,
+      'agents.taskStallTimeoutMs',
+    ),
+    maxNudges: parseCount(env.COAGENTHUB_TASK_MAX_NUDGES ?? file.maxNudges, 2, 'agents.maxNudges'),
     permissionMode,
     vendors: {
       claudeCode: {

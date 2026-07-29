@@ -129,6 +129,10 @@ export class TaskStore {
       return `$${params.length}`;
     };
     if (filter.status !== undefined) where.push(`status = ${bind(filter.status)}`);
+    // 多状态过滤（内核监控要一次捞出"还在办的"那几种）。与 status 是与关系，
+    // 两个都给时取交集——这不是常见用法，但静默忽略其中一个更糟。
+    if (filter.statuses !== undefined && filter.statuses.length > 0)
+      where.push(`status = ANY(${bind([...filter.statuses])})`);
     if (filter.assigneeAgentId !== undefined)
       where.push(`assignee_agent_id = ${bind(filter.assigneeAgentId)}`);
     if (filter.delegatedBy !== undefined) where.push(`delegated_by = ${bind(filter.delegatedBy)}`);

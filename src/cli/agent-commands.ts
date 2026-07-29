@@ -194,7 +194,9 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
       });
     });
 
-  const agent = program.command('agent').description('Agent 管理（create / list / show / logs / sleep / wake）');
+  const agent = program
+    .command('agent')
+    .description('Agent 管理（create / list / show / logs / sleep / wake / disable / enable）');
 
   addScriptOptions(agent.command('create'))
     .description('注册一个 CLI Agent 并拉起进程')
@@ -239,6 +241,7 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
   addScriptOptions(agent.command('list'))
     .description('列出全部 Agent')
     .option('--state <状态>', '按状态过滤：active / sleeping / disabled / error')
+    .option('--role <角色>', '按角色过滤：manager / leader / worker')
     .option('--vendor <厂商>', '按 CLI 厂商过滤')
     .action(async (_options, command: Command) => {
       const out = scriptOptions(command);
@@ -247,6 +250,7 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
         const { client } = await connect(out, resolveAutoStart(command));
         const params = new URLSearchParams();
         if (opts.state) params.set('state', String(opts.state));
+        if (opts.role) params.set('role', String(opts.role));
         if (opts.vendor) params.set('vendor', String(opts.vendor));
         const query = params.toString();
         const body = await client.get<AgentListResponse>(`/api/agents${query ? `?${query}` : ''}`);
@@ -323,6 +327,56 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
           `/api/agents/${encodeRef(resolveAgentRef(ref))}/wake`,
         );
         printResult(updated, () => `Agent「${updated.name}」已唤醒。\n${renderAgentDetail(updated)}`, out);
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(agent.command('disable'))
+    .description('显式停用：停掉进程，且**消息不再唤醒它**（与 sleep 的区别就在这一句）')
+    .argument('<Agent>', 'id 或名称')
+    .option('--reason <说明>', '为什么停用，会进事件日志')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const opts = command.opts();
+        const { client } = await connect(out, resolveAutoStart(command));
+        const updated = await client.post<AgentView>(
+          `/api/agents/${encodeRef(resolveAgentRef(ref))}/disable`,
+          opts.reason ? { reason: String(opts.reason) } : {},
+        );
+        printResult(
+          updated,
+          () =>
+            `Agent「${updated.name}」已停用。派单与消息都不会再唤醒它（会当场报错，不会静默排队）。\n` +
+            `要让它重新可用：coagent agent enable ${updated.name}`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(agent.command('enable'))
+    .description('解除停用。默认落回休眠态，来消息时自动唤醒；--start 立刻拉起进程')
+    .argument('<Agent>', 'id 或名称')
+    .option('--start', '立刻拉起进程（默认只是解除停用，等消息再唤醒）')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const opts = command.opts();
+        const { client } = await connect(out, resolveAutoStart(command));
+        const updated = await client.post<AgentView>(
+          `/api/agents/${encodeRef(resolveAgentRef(ref))}/enable`,
+          opts.start ? { start: true } : {},
+        );
+        printResult(
+          updated,
+          () =>
+            `Agent「${updated.name}」已启用（状态 ${updated.state}）。\n` +
+            (opts.start
+              ? renderAgentDetail(updated)
+              : '它现在是休眠态——下一条定向消息会把它唤醒并 resume 回原会话原目录。'),
+          out,
+        );
         return EXIT_OK;
       });
     });

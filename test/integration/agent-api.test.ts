@@ -267,3 +267,55 @@ describe('/api/manager：Workspace 单例', () => {
     assert.match(((await res.json()) as any).error.message, /未知字段.*vendour/);
   });
 });
+
+describe('停用 / 启用的 REST 面（SPEC §6 的 Disabled 态，票 010）', () => {
+  it('disable 后消息被拒；enable 回到休眠，可再被消息唤醒', async () => {
+    const created: any = await json(createAgent('w-disable', { autoStart: false }));
+
+    const disabled: any = await json(post(`/api/agents/${created.id}/disable`, { reason: '在改它的目录' }));
+    assert.equal(disabled.state, 'disabled');
+
+    const rejected = await post(`/api/agents/${created.id}/messages`, { text: '在吗' });
+    assert.equal(rejected.status, 412, 'disabled 与 sleeping 的区别就是这一条：消息不唤醒它');
+    assert.equal(((await rejected.json()) as any).error.code, 'precondition_failed');
+
+    const enabled: any = await json(post(`/api/agents/${created.id}/enable`));
+    assert.equal(enabled.state, 'sleeping', '启用默认不拉进程 —— 启用与开始烧额度是两件事');
+    assert.equal(enabled.pid, null);
+
+    const accepted = await post(`/api/agents/${created.id}/messages`, { text: '现在呢' });
+    assert.equal(accepted.status, 202);
+  });
+
+  it('enable --start 立刻拉起进程，响应里带 pid', async () => {
+    const created: any = await json(createAgent('w-enable-start', { autoStart: false }));
+    await post(`/api/agents/${created.id}/disable`);
+    const enabled: any = await json(post(`/api/agents/${created.id}/enable`, { start: true }));
+    assert.equal(enabled.state, 'active');
+    assert.ok(typeof enabled.pid === 'number');
+  });
+
+  it('未知字段与未知查询参数照样被拒（与其他端点同一条纪律）', async () => {
+    const created: any = await json(createAgent('w-strict', { autoStart: false }));
+    const bad = await post(`/api/agents/${created.id}/disable`, { resaon: '拼错了' });
+    assert.equal(bad.status, 400);
+    assert.match(((await bad.json()) as any).error.message, /未知字段.*resaon/);
+
+    // `role` 是本票新加的过滤维度，同样要严格
+    const badQuery = await fetch(`${base}/api/agents?roles=worker`);
+    assert.equal(badQuery.status, 400);
+  });
+
+  it('列表按 role 过滤（Manager 派单前要找可用 Worker）', async () => {
+    await json(createAgent('w-role-1', { autoStart: false }));
+    await json(createAgent('m-role-1', { role: 'manager', autoStart: false }));
+    const workers: any = await json(fetch(`${base}/api/agents?role=worker`));
+    assert.deepEqual(workers.agents.map((a: any) => a.name), ['w-role-1']);
+  });
+
+  it('Agent 记录带上消费游标与最近活动时刻（GUI 要显示"闲了多久"）', async () => {
+    const created: any = await json(createAgent('w-fields', { autoStart: false }));
+    assert.equal(created.deliveredSeq, 0);
+    assert.ok(typeof created.lastActiveAt === 'string' && !Number.isNaN(Date.parse(created.lastActiveAt)));
+  });
+});

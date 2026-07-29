@@ -33,6 +33,8 @@ export interface TaskRecord {
 
 export interface ListTasksFilter {
   status?: TaskStatus;
+  /** 多状态过滤：内核周期监控要一次捞出"还在 Worker 手上"的那几种。 */
+  statuses?: readonly TaskStatus[];
   assigneeAgentId?: string;
   /** 派单方（human / agent:<id>）。派单方工具面靠它列"我派出去的活"。 */
   delegatedBy?: string;

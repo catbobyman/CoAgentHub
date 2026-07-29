@@ -29,6 +29,15 @@ export const TASK_EVENT_TYPES = {
   reviewAccepted: 'task.review.accepted',
   /** 撤单（SPEC §10 cancel_task）。payload.notified 说明执行者是否收到了通知 */
   cancelled: 'task.lifecycle.cancelled',
+
+  /**
+   * 内核催办：定时器发现这个任务卡住了，构造带上下文的消息定向唤醒了执行者
+   * （SPEC §7：周期监控内核化，无 Agent Heartbeat）。
+   *
+   * payload.delivered 必须如实：催办投不出去（Agent 已停用/异常）与"催了它不理"
+   * 是两个完全不同的故障，后续该做的事也不同。
+   */
+  nudged: 'task.monitor.nudged',
 } as const;
 
 /**

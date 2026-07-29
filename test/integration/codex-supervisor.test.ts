@@ -176,12 +176,20 @@ describe('Codex 落进内核：事件与 Claude 同构，退化路径对上层�
     supervisor = buildSupervisor();
     const agent = await supervisor.create({ name: 'cx3', vendor: 'codex', cwd: workDir });
 
+    // 连发三条。第一条当场起进程；后两条落在回合中，按 SPEC §6 排队，
+    // 回合结束后合成**一个**消息包注入 —— 所以这里等的是 2 个回合而不是 3 个。
     for (const text of ['一', '二', '三']) await supervisor.send(agent.id, { text });
     await waitForEvents(
-      (e) => e.filter((x) => x.type === AGENT_EVENT_TYPES.turnEnded).length === 3,
-      '三个回合结束',
+      (e) => e.filter((x) => x.type === AGENT_EVENT_TYPES.turnEnded).length === 2,
+      '两个回合结束（第二个回合带着排队的那两条）',
     );
     await new Promise((r) => setTimeout(r, 300));
+
+    const records = readRecords();
+    assert.equal(records.length, 2, '排队合并之后只该起两次进程，而不是一条消息一个进程');
+    assert.match(records[1]!.prompt, /历史区/, '第二个回合必须是「历史区 + 当前消息」的消息包');
+    assert.match(records[1]!.prompt, /二/);
+    assert.match(records[1]!.prompt, /三/);
 
     const types = (await eventLog.query({ limit: 1000 })).map((e) => e.type);
     assert.ok(!types.includes(AGENT_EVENT_TYPES.processResumed), '正常回合收尾不该触发 resume 重试');

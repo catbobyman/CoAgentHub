@@ -25,6 +25,7 @@
  *   emitRateLimit   'retry' | 'exhausted'
  *   emitUnknownLine 发一行未来版本的未知事件
  *   emitApiError    以 is_api_error_message 形态发平台错误
+ *   turnDelayMs     回合里的文本与 result 之间停这么久（用于验"回合中到达的消息排队"）
  *   ignoreSigterm   收到 SIGTERM 不退（用于验强杀升级）
  *   ignoreStdinEnd  stdin 关闭也不退（用于验优雅终止的超时升级）
  *   mcpStatus       'connected' | 'failed'
@@ -388,6 +389,13 @@ async function handleUserMessage(text) {
   // 崩在这里：文本已经出去了，result 还没发 —— 正是"回合中途进程没了"的形状
   if (behavior.alwaysCrash || behavior.crashOnTurn === turn) {
     process.exit(9);
+  }
+
+  // 让回合"跑一会儿"。用于验 SPEC §6 的排队语义：回合中到达的消息不该打断它，
+  // 而该在 result 之后合成一个「历史区 + 当前消息」的包注入。
+  // 没有这一档的话假 CLI 快到无法制造"回合中"这个窗口，那条语义就测不到。
+  if (behavior.turnDelayMs) {
+    await new Promise((r) => setTimeout(r, behavior.turnDelayMs));
   }
 
   if (behavior.emitRateLimit === 'exhausted') {

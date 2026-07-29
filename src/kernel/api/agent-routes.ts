@@ -5,6 +5,8 @@ import type { ManagerService } from '../agents/manager.js';
 import { MANAGER_MISSING_HINT } from '../agents/manager.js';
 import type { EventLog } from '../events/event-log.js';
 import {
+  agentDisableSchema,
+  agentEnableSchema,
   agentLogsQuerySchema,
   agentMessageSchema,
   createAgentSchema,
@@ -135,6 +137,33 @@ export function registerAgentRoutes(app: Express, options: AgentRoutesOptions): 
     wrap(async (req: Request, res: Response) => {
       parseOrThrow(emptyBodySchema, req.body ?? {}, '请求');
       const agent = await supervisor.wake(String(req.params.ref));
+      res.json({ ...agent, pid: supervisor.processIdOf(agent.id) });
+    }),
+  );
+
+  /**
+   * 显式停用 / 启用（SPEC §6 的 Disabled 态）。
+   *
+   * 与 sleep/wake 是**两组不同的动作**，不是同一组的别名：睡着的会被下一条消息
+   * 唤醒，停用的不会。没有这两个端点的话 §6 的三态就少一态，人想让某个 Agent
+   * 彻底别动只能把它删掉。
+   */
+  app.post(
+    '/api/agents/:ref/disable',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(agentDisableSchema, req.body ?? {}, '请求');
+      const agent = await supervisor.disable(String(req.params.ref), input.reason ?? null);
+      res.json(agent);
+    }),
+  );
+
+  app.post(
+    '/api/agents/:ref/enable',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(agentEnableSchema, req.body ?? {}, '请求');
+      const agent = await supervisor.enable(String(req.params.ref), {
+        ...(input.start !== undefined ? { start: input.start } : {}),
+      });
       res.json({ ...agent, pid: supervisor.processIdOf(agent.id) });
     }),
   );

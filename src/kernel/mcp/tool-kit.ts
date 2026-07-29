@@ -7,6 +7,8 @@ import type { ProjectService } from '../projects/service.js';
 import type { TaskService } from '../tasks/service.js';
 import type { TaskRecord } from '../tasks/types.js';
 import type { AgentRecord } from '../agents/types.js';
+// 只取类型，`import type` 在编译后被完全擦除，因此与 manager-tools 之间不构成运行时循环。
+import type { AgentLifecyclePort } from './manager-tools.js';
 
 /**
  * MCP 工具面的公共件（SPEC §10）。
@@ -19,6 +21,14 @@ import type { AgentRecord } from '../agents/types.js';
 export interface ToolContext {
   agent: Pick<AgentRecord, 'id' | 'name' | 'role'>;
   taskService: TaskService;
+  /**
+   * Agent 生命周期的窄接口（10 号票的 Manager 专属组）。
+   *
+   * 与 projectService 同款理由做成**必填**：可选的话，忘了注入的后果是 Manager
+   * 的工具列表悄悄少五个，而它只会表现为"不知道怎么起 Worker"，不报任何错。
+   * 类型定义在 manager-tools.ts —— 它是这些工具的唯一使用者。
+   */
+  lifecycle: AgentLifecyclePort;
   /**
    * 项目领域服务（08 号票）。
    *

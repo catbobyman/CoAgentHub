@@ -4,7 +4,7 @@ import path from 'node:path';
 import { CoagentError } from '../../shared/errors.js';
 import type { Queryable } from '../db/queryable.js';
 import type { EventLog } from '../events/event-log.js';
-import { ACTOR_KERNEL } from '../events/types.js';
+import { ACTOR_HUMAN, ACTOR_KERNEL } from '../events/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type {
   AgentSession,
@@ -14,9 +14,10 @@ import type {
   SessionExit,
 } from '../adapters/types.js';
 import { composeSystemPrompt } from '../prompts/protocol.js';
+import { renderMessagePacket, type InjectionReason, type PendingMessage } from '../prompts/injection.js';
 import { AgentStore } from './store.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES, toInjectedMessageEvent, toKernelEventInput } from './events.js';
-import type { AgentRecord, CreateAgentInput, ListAgentsFilter } from './types.js';
+import { wakesOnMessage, type AgentRecord, type AgentState, type CreateAgentInput, type ListAgentsFilter } from './types.js';
 
 /**
  * Agent 进程监督者（SPEC §6）。
@@ -59,6 +60,25 @@ export interface SupervisorSettings {
    * 而那个观察者是 09 号票的事，**目前尚未落地**——也就是说眼下这里只有约定。
    */
   additionalDirectories?: string[];
+  /**
+   * 空闲多久自动优雅休眠（SPEC §6），0 = 关闭。由 {@link AgentSupervisor.sleepIdleAgents}
+   * 消费，而调用它的是内核周期监控器（见 agents/monitor.ts）——监督者自己不持有定时器，
+   * 定时器全部集中在监控器里，停机时只有一处要收。
+   */
+  idleTimeoutMs?: number;
+  /**
+   * 一个回合最多允许**完全没有任何输出**多久，超了就当它已经结束并把队列冲出去。
+   *
+   * 量的是"静默时长"而不是"回合总时长"：这个 Agent 只要还在出声（文本、思考、
+   * 工具调用……任意一条归一化事件），时钟就往后推。写成总时长的话，一个跑了半小时、
+   * 一路都在调工具的真实编码回合会被误判成"挂住了"，排队的消息被塞进一个仍在跑的
+   * 回合——正是排队语义要防的串台。
+   *
+   * 兜的是"CLI 不发终结事件"这类故障（钩子挂住、某家 CLI 的流不完整、归一化器
+   * 没认出新版本的终结行）。没有它的话，症状是这个 Agent 从此再也收不到任何消息
+   * ——所有后来的消息都排在一个永不结束的回合后面，而平台一声不吭。0 = 关闭。
+   */
+  turnWatchdogMs?: number;
 }
 
 export interface AgentSupervisorOptions {
@@ -86,9 +106,39 @@ interface RunningAgent {
   session: AgentSession;
   /** true 表示这次退出是我们自己要求的，不该触发 resume 重试 */
   stopping: boolean;
+  /**
+   * 这个 Agent 正在跑一个回合。
+   *
+   * 它是"打断 vs 排队"的判据（SPEC §6）：回合中到达的消息一律排队，回合结束
+   * （`turn_end` 归一化事件）后统一按"历史区 + 当前消息"注入。
+   * 刻意用**归一化事件**判定而不是"进程在不在"——一次性形态的进程在回合间隙
+   * 本来就不在，用进程判会把每条消息都当成"空闲时到达"，排队语义直接失效。
+   */
+  turnInFlight: boolean;
+  /** 当前回合的开始时刻（epoch ms）；回合看门狗据此判定"这个回合是不是挂住了"。 */
+  turnStartedAt: number;
+}
+
+/** {@link AgentSupervisor.sleepIdleAgents} 的结果，供监控器写日志。 */
+export interface IdleSweepResult {
+  slept: string[];
 }
 
 const DEFAULT_PERMISSION: PermissionPolicy = { mode: 'accept-edits' };
+
+/**
+ * 一次补投/排队冲洗最多带多少条历史。
+ *
+ * 有上限是必须的：一个休眠了一整天的 Agent 可能积了上百条消息，全塞进一次注入
+ * 会把上下文撑爆，而"上下文撑爆"的症状是模型开始胡乱回答，比丢消息更难查。
+ * 超出的部分留在游标后面，下一个回合结束时继续投。
+ */
+const MAX_PACKET_MESSAGES = 50;
+
+/** 谁有权打断一个正在跑的回合（SPEC §6：**Agent 间永不互相打断**）。 */
+function mayInterrupt(actor: string): boolean {
+  return actor === ACTOR_HUMAN || actor === ACTOR_KERNEL;
+}
 
 export class AgentSupervisor {
   private readonly store: AgentStore;
@@ -255,19 +305,47 @@ export class AgentSupervisor {
       // 至少要把它标成异常而不是留在"休眠"——休眠意味着"来消息就能唤醒"，
       // 而这条记录并不是。
       const message = error instanceof Error ? error.message : String(error);
+      // 经 transition 而不是直接写 store：不发状态事件的话，`coagent agent logs`
+      // 上只看得到一条 created 然后戛然而止，那句 lastError 只活在 agents 表里。
+      await this.transition(
+        agent.id,
+        ['sleeping', 'active'],
+        'error',
+        `创建时启动失败：${message}`,
+      ).catch(() => undefined);
       await this.store
-        .update(agent.id, { state: 'error', lastError: `创建时启动失败：${message}` })
+        .update(agent.id, { lastError: `创建时启动失败：${message}` })
         .catch(() => undefined);
       throw error;
     }
   }
 
-  /** 优雅休眠（SPEC §6：无进程 + 会话存档，消息可唤醒）。 */
-  async sleep(idOrName: string): Promise<AgentRecord> {
+  /**
+   * 优雅休眠（SPEC §6：无进程 + 会话存档，消息可唤醒）。
+   *
+   * `reason` 会进状态迁移事件。它不是装饰：Manager 的 `sleep_agent` 工具描述里
+   * 写着"会进事件日志"，不接的话那句话就是在对模型撒谎（"设了没生效"）。
+   */
+  async sleep(idOrName: string, reason?: string | null): Promise<AgentRecord> {
     const agent = await this.store.resolve(idOrName);
+    if (agent.state === 'disabled') {
+      throw new CoagentError(
+        'precondition_failed',
+        `Agent "${agent.name}" 已被停用（disabled），它本来就没有进程，不需要休眠。` +
+          `要让它重新可用请执行 \`coagent agent enable ${agent.name}\`。`,
+        { details: { agentId: agent.id, state: agent.state } },
+      );
+    }
     return this.withLock(agent.id, async () => {
       await this.stopProcess(agent.id, 'sleep');
-      return this.transition(agent.id, 'sleeping', '已休眠');
+      // 从 error 也允许睡：一个异常态的 Agent 被人手动"关掉"是合理动作，
+      // 且 sleeping 与 error 都没有进程，这一步只是把它挪出"需人工处理"的队列。
+      return this.transition(
+        agent.id,
+        ['active', 'sleeping', 'error'],
+        'sleeping',
+        reason ? `已休眠：${reason}` : '已休眠',
+      );
     });
   }
 
@@ -277,13 +355,106 @@ export class AgentSupervisor {
     if (agent.state === 'disabled') {
       throw new CoagentError(
         'precondition_failed',
-        `Agent "${agent.name}" 已被显式停用，不会被消息唤醒。请先启用它。`,
+        `Agent "${agent.name}" 已被显式停用，不会被消息唤醒。` +
+          `请先启用它：\`coagent agent enable ${agent.name}\`。`,
         { details: { agentId: agent.id, state: agent.state } },
       );
     }
     return this.withLock(agent.id, async () => {
-      const reset = await this.store.update(agent.id, { resumeAttempts: 0, lastError: null });
-      return this.ensureRunning(reset);
+      // 重试计数与最近错误一起清零：wake 的语义就是"我处理过了，重新来过"。
+      // 不清的话，一个从 error 恢复的 Agent 第一次崩溃就会立刻又被判耗尽。
+      await this.store.update(agent.id, { resumeAttempts: 0, lastError: null, touchActive: true });
+      const fresh = await this.store.require(agent.id);
+      const live = await this.ensureRunning(fresh);
+      // 唤醒之后把欠着的消息补投出去（SPEC §7 断线补收）。没有这一步的话，
+      // `coagent agent wake` 只是"把进程拉起来"，而它崩溃前没收到的那些派单
+      // 会一直躺在事件日志里，任务永远停在 assigned。
+      await this.flushPending(live.id, null, 'redelivered');
+      return this.store.require(live.id);
+    });
+  }
+
+  /**
+   * 显式停用（SPEC §6 的 Disabled 态：**消息不唤醒**，须人工启用）。
+   *
+   * 与 sleep 的区别是唯一且关键的：sleeping 会被下一条定向消息唤醒，disabled 不会。
+   * 没有这条路径的话 SPEC §6 的三态就少一态——人想让某个 Agent 彻底别动
+   * （在改它的 cwd、在排查它、或者纯粹不想让它烧额度）时只能删掉它。
+   */
+  async disable(idOrName: string, reason?: string | null): Promise<AgentRecord> {
+    const agent = await this.store.resolve(idOrName);
+    return this.withLock(agent.id, async () => {
+      await this.stopProcess(agent.id, 'sleep');
+      return this.transition(
+        agent.id,
+        ['active', 'sleeping', 'error', 'disabled'],
+        'disabled',
+        reason ? `已停用：${reason}` : '已停用，消息不会唤醒它',
+      );
+    });
+  }
+
+  /**
+   * 解除停用。
+   *
+   * **默认不拉起进程**（`start: true` 才拉）：启用一个 Agent 与"让它现在就开始烧额度"
+   * 是两件事。落到 sleeping 之后，下一条定向消息会自然唤醒它。
+   */
+  async enable(idOrName: string, options: { start?: boolean } = {}): Promise<AgentRecord> {
+    const agent = await this.store.resolve(idOrName);
+    if (agent.state !== 'disabled') {
+      throw new CoagentError(
+        'precondition_failed',
+        `Agent "${agent.name}" 当前是 ${agent.state}，不是停用态，无需启用。`,
+        { details: { agentId: agent.id, state: agent.state } },
+      );
+    }
+    return this.withLock(agent.id, async () => {
+      const enabled = await this.transition(
+        agent.id,
+        ['disabled'],
+        'sleeping',
+        '已启用（休眠中，来消息会自动唤醒）',
+      );
+      if (options.start !== true) return enabled;
+      const live = await this.ensureRunning(enabled);
+      await this.flushPending(live.id, null, 'redelivered');
+      return this.store.require(live.id);
+    });
+  }
+
+  /**
+   * Agent 请求人介入（SPEC §10 `request_human`）。
+   *
+   * 只做一件事：往事件日志写一条 `notification.*`，于是它出现在人的收件箱里
+   * （SPEC §4：Inbox 是对 notification.* 的投影）。**不改任何状态**——
+   * "暂停/急停/改派"那些真正的介入原语是 15 号票的事，这里不越界替它定语义。
+   */
+  async requestHuman(input: {
+    agentId: string;
+    question: string;
+    context?: string | null;
+    urgency?: 'info' | 'warn' | 'blocker';
+    taskId?: string | null;
+    conversationId?: string | null;
+  }): Promise<void> {
+    const agent = await this.store.require(input.agentId);
+    await this.options.eventLog.append({
+      type: NOTIFICATION_EVENT_TYPES.humanRequested,
+      actor: ACTOR_KERNEL,
+      agentId: agent.id,
+      teamId: agent.teamId,
+      projectId: agent.projectId,
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+      payload: {
+        needsHuman: true,
+        severity: input.urgency ?? 'info',
+        agentName: agent.name,
+        title: `${agent.name} 需要你决定：${input.question.slice(0, 80)}`,
+        detail: input.context ? `${input.question}\n\n${input.context}` : input.question,
+        hint: `回它一句：coagent say agent:${agent.name} "…"`,
+      },
     });
   }
 
@@ -294,8 +465,20 @@ export class AgentSupervisor {
   /**
    * 给 Agent 注入一条消息；休眠中的会先被唤醒并 resume 原会话（SPEC §7）。
    *
-   * 异常态与停用态**不**自动唤醒：前者会把一个反复崩溃的 Agent 变成额度黑洞，
-   * 后者是用户显式表达的意愿。两者都报清晰的前置依赖错误。
+   * ## 三条投递语义，全部在这里执法（SPEC §6）
+   *
+   * 1. **默认排队**：Agent 正在跑一个回合时，消息不打断它，而是记进事件日志、
+   *    等回合结束再按"历史区 + 当前消息"注入（见 {@link flushPending}）。
+   * 2. **Agent 间永不互相打断**：`interrupt` 只有人与内核能用。一个 Agent 想打断
+   *    另一个的话，这里直接报错——静默降级成排队会让调用方以为打断生效了。
+   * 3. **异常态与停用态不自动唤醒**：前者会把一个反复崩溃的 Agent 变成额度黑洞
+   *    （见 types.ts 关于 `error` 的裁决），后者是用户显式表达的意愿。
+   *
+   * ## 事件先落库，再投递
+   *
+   * 顺序不能反。先落库的话，投递失败/进程中途没了时那条消息仍然在日志里，
+   * per-Agent 消费游标会在下次唤醒时把它补投出去；反过来则是彻底丢失。
+   * 12 号票在 Codex 一次性形态上报的"回合中途崩溃 = 消息丢失"，修的就是这一条。
    */
   async send(
     idOrName: string,
@@ -310,58 +493,207 @@ export class AgentSupervisor {
     },
   ): Promise<AgentRecord> {
     const agent = await this.store.resolve(idOrName);
+    const actor = message.actor ?? ACTOR_HUMAN;
 
-    if (agent.state === 'disabled') {
+    if (!wakesOnMessage(agent.state)) {
       throw new CoagentError(
         'precondition_failed',
-        `Agent "${agent.name}" 已被停用，消息不会唤醒它。`,
-        { details: { agentId: agent.id, state: agent.state } },
-      );
-    }
-    if (agent.state === 'error') {
-      throw new CoagentError(
-        'precondition_failed',
-        `Agent "${agent.name}" 处于异常态（${agent.lastError ?? '连续启动失败'}），已停止自动重启。` +
-          `排查后用 \`coagent agent wake ${agent.name}\` 恢复。`,
+        agent.state === 'disabled'
+          ? `Agent "${agent.name}" 已被停用（disabled），消息不会唤醒它。` +
+            `要让它重新可用：\`coagent agent enable ${agent.name}\`。`
+          : `Agent "${agent.name}" 处于异常态（${agent.lastError ?? '连续启动失败'}），已停止自动重启。` +
+            `排查后用 \`coagent agent wake ${agent.name}\` 恢复。`,
         { details: { agentId: agent.id, state: agent.state, lastError: agent.lastError } },
       );
     }
 
-    return this.withLock(agent.id, async () => {
-      const live = await this.ensureRunning(agent);
-      const entry = this.running.get(agent.id);
-      if (entry === undefined) {
-        throw new CoagentError('internal', `Agent ${agent.id} 的进程未能就绪`);
+    if (message.interrupt === true) {
+      // SPEC §6：Agent 间永不互相打断。这是那条规矩的**唯一执法点**。
+      if (!mayInterrupt(actor)) {
+        throw new CoagentError(
+          'invalid_request',
+          `只有人和内核可以打断一个正在跑的回合（SPEC §6：Agent 间永不互相打断）。` +
+            `调用方 ${actor} 的消息会照常排队，在对方这一回合结束后送达。`,
+          { details: { agentId: agent.id, actor } },
+        );
       }
-
-      await this.options.eventLog.append(
-        toInjectedMessageEvent(live, message.text, {
-          ...(message.actor !== undefined ? { actor: message.actor } : {}),
-          ...(message.interrupt !== undefined ? { interrupt: message.interrupt } : {}),
-          ...(message.idempotencyKey !== undefined ? { idempotencyKey: message.idempotencyKey } : {}),
-          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-          ...(message.conversationId !== undefined
-            ? { conversationId: message.conversationId }
-            : {}),
-        }),
-      );
-
-      const capabilities = this.options.registry.get(live.vendor).capabilities;
-      if (message.interrupt && !capabilities.interrupt) {
+      const capabilities = this.options.registry.get(agent.vendor).capabilities;
+      if (!capabilities.interrupt) {
         // 能力不支持就明说，绝不静默降级成"排队"——用户以为打断了，实际没有
         throw new CoagentError(
           'invalid_request',
-          `CLI 厂商 ${live.vendor} 不支持回合中途打断，无法执行 --interrupt。`,
-          { details: { vendor: live.vendor } },
+          `CLI 厂商 ${agent.vendor} 不支持回合中途打断，无法执行 --interrupt。`,
+          { details: { vendor: agent.vendor, agentId: agent.id } },
         );
       }
+    }
 
-      await entry.session.send({
-        text: message.text,
+    // 先落库：这条事件的 seq 就是这条消息在 per-Agent 消费游标上的位置。
+    await this.options.eventLog.append(
+      toInjectedMessageEvent(agent, message.text, {
+        actor,
         ...(message.interrupt !== undefined ? { interrupt: message.interrupt } : {}),
-      });
-      return live;
+        ...(message.idempotencyKey !== undefined ? { idempotencyKey: message.idempotencyKey } : {}),
+        ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+        ...(message.conversationId !== undefined ? { conversationId: message.conversationId } : {}),
+      }),
+    );
+
+    return this.withLock(agent.id, async () => {
+      const fresh = await this.store.require(agent.id);
+      const busy = this.running.get(agent.id)?.turnInFlight === true;
+
+      // 排队：不打断，也不为此拉进程。回合结束时 handleNormalizedEvent 会冲队列。
+      if (busy && message.interrupt !== true) {
+        await this.options.eventLog.append({
+          type: AGENT_EVENT_TYPES.messageQueued,
+          actor: ACTOR_KERNEL,
+          agentId: fresh.id,
+          teamId: fresh.teamId,
+          projectId: fresh.projectId,
+          ...(message.taskId ? { taskId: message.taskId } : {}),
+          ...(message.conversationId ? { conversationId: message.conversationId } : {}),
+          payload: {
+            from: actor,
+            reason: 'turn_in_flight',
+            note: '对方正在跑一个回合；本条消息会在回合结束后按「历史区 + 当前消息」注入',
+          },
+        });
+        return fresh;
+      }
+
+      // 它此刻有没有进程，决定了消息包该说"你刚才在忙"还是"你不在线"。
+      // 判在 ensureRunning **之前**：之后就一律有进程了，措辞会永远是前者，
+      // 而一个刚被唤醒的 Agent 收到"你正在跑上一个回合时…"是句假话。
+      const wasRunning = this.running.has(fresh.id);
+      await this.ensureRunning(fresh);
+      await this.flushPending(
+        fresh.id,
+        message.interrupt === true ? { interrupt: true } : null,
+        wasRunning ? 'queued' : 'redelivered',
+      );
+      return this.store.require(fresh.id);
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // 消费游标与消息包注入（SPEC §6 排队注入 + §7 断线补收）
+  // -------------------------------------------------------------------------
+
+  /**
+   * 把游标之后还没送到的消息一次性注入。**调用方必须持有该 Agent 的锁。**
+   *
+   * ## 一条代码路径同时解决三件事
+   *
+   * - 回合中排队的消息（SPEC §6）；
+   * - 掉线/崩溃期间没送达的消息（SPEC §7 断线补收）；
+   * - 一次性形态"回合中途崩溃"丢掉的那些（12 号票提出的归属问题）。
+   *
+   * 三者的共同形态都是"事件日志里有、CLI 那边没有"，判据只有一个：seq > deliveredSeq。
+   * 做成三条路径的话，"到底哪些算没送到"会在三处慢慢分叉，而分叉的症状是消息偶尔重复
+   * 或偶尔丢失——两种都极难复现。
+   *
+   * ## 补投是"至少一次"，不是"恰好一次"（10 号票裁决）
+   *
+   * 游标是在 `session.send` **兑现之后**才推进的。若内核恰好在 send 成功、游标未落库
+   * 之间被杀，这条消息下次会被补投第二次。这是刻意选的方向：CLI 侧没有任何可用的
+   * "这条我收过了"的应答，要做到恰好一次就得自己发明一套确认协议。而两种失败的代价
+   * 不对称——重复一条派单，Worker 至多多回一句"这个我已经在做了"；丢一条派单，
+   * 任务永远停在 assigned 且没有任何人知道。历史区的格式本身也在帮忙：重复的那条
+   * 会带着原始时间戳出现在历史区里，模型看得出它是旧的。
+   */
+  private async flushPending(
+    agentId: string,
+    current: { interrupt: true } | null,
+    reason: InjectionReason,
+  ): Promise<void> {
+    const entry = this.running.get(agentId);
+    if (entry === undefined) {
+      throw new CoagentError('internal', `Agent ${agentId} 的进程未能就绪`);
+    }
+    const agent = await this.store.require(agentId);
+    const pending = await this.readPending(agent);
+    if (pending.length === 0) return;
+
+    // 最后一条是"当前消息"，前面的进历史区。补投场景（reason=redelivered）下同样
+    // 如此——最后一条就是它该接着做的那件事。
+    const last = pending[pending.length - 1]!;
+    const history = pending.slice(0, -1);
+    const text = renderMessagePacket(history, { text: last.text }, reason);
+
+    // **回合标记必须在 send 之前立起来。** 放在 send 之后曾是一个真实的死锁：
+    // 一个跑得飞快的 CLI 会在 send 兑现之前就把 turn_end 发出来，于是清标记的
+    // onTurnEnded 先跑、立标记的这一行后跑——标记从此永远是 true，之后的每一条
+    // 消息都排进一个永远不会结束的回合，这个 Agent 再也收不到任何东西。
+    entry.turnInFlight = true;
+    entry.turnStartedAt = Date.now();
+    try {
+      await entry.session.send({
+        text,
+        ...(current?.interrupt === true ? { interrupt: true } : {}),
+      });
+    } catch (error) {
+      // 没送进去就不是一个回合。不回滚的话，一次投递失败会把这个 Agent 永久卡住。
+      entry.turnInFlight = false;
+      entry.turnStartedAt = 0;
+      throw error;
+    }
+
+    // send 兑现 = 消息已被 CLI 受理（一次性形态是"已写进 stdin"）。现在才推游标——
+    // 推早了，一次失败的投递会被记成"送到了"，那条消息从此没人会再投。
+    //
+    // 代价说清楚：CLI 快到在 send 兑现之前就跑完整个回合时，下面这条 delivered
+    // 事件的 seq 会排在该回合的输出之后。它是一条记账事件（游标推到哪），
+    // 人看的那条是先落库的 agent.message.user，所以时间流本身不会说谎。
+    await this.store.update(agentId, { deliveredSeq: last.seq, touchActive: true });
+
+    await this.options.eventLog.append({
+      type:
+        reason === 'redelivered'
+          ? AGENT_EVENT_TYPES.messageRedelivered
+          : AGENT_EVENT_TYPES.messageDelivered,
+      actor: ACTOR_KERNEL,
+      agentId,
+      teamId: agent.teamId,
+      projectId: agent.projectId,
+      payload: {
+        count: pending.length,
+        historyCount: history.length,
+        fromSeq: pending[0]!.seq,
+        toSeq: last.seq,
+        interrupt: current?.interrupt === true,
+        reason,
+      },
+    });
+  }
+
+  /**
+   * 这个 Agent 还有没有"记了账但没送到"的消息（内核监控在判"任务卡住"之前先问这一句）。
+   *
+   * 判据与 {@link flushPending} 完全一致（seq > deliveredSeq），所以不会出现
+   * "监控以为送到了、实际还压在队列里"这种两处判据分叉的情况。
+   */
+  async hasPendingMessages(agentId: string): Promise<boolean> {
+    const agent = await this.store.findById(agentId);
+    if (agent === null) return false;
+    return (await this.readPending(agent)).length > 0;
+  }
+
+  /** 读游标之后尚未送达的定向消息，按 seq 升序。 */
+  private async readPending(agent: AgentRecord): Promise<PendingMessage[]> {
+    const events = await this.options.eventLog.query({
+      agentId: agent.id,
+      types: [AGENT_EVENT_TYPES.messageUser],
+      since: agent.deliveredSeq,
+      order: 'asc',
+      limit: MAX_PACKET_MESSAGES,
+    });
+    return events.map((event) => ({
+      seq: event.seq,
+      text: String(event.payload.text ?? ''),
+      actor: event.actor,
+      ts: event.ts,
+    }));
   }
 
   // -------------------------------------------------------------------------
@@ -424,12 +756,24 @@ export class AgentSupervisor {
       this.enqueueEvent(agent.id, () => this.handleNormalizedEvent(agent.id, event));
     });
 
-    this.running.set(agent.id, { session, stopping: false });
-
-    const updated = await this.store.update(agent.id, {
-      state: 'active',
-      sessionId: session.sessionId ?? sessionId,
+    this.running.set(agent.id, {
+      session,
+      stopping: false,
+      // 拉起进程本身不是一个回合：一次性形态此刻根本没有进程，常驻形态也只是
+      // 在等 stdin。把它当成回合在飞的话，紧接着的第一条消息会被误判成"要排队"。
+      turnInFlight: false,
+      turnStartedAt: 0,
     });
+
+    await this.store.update(agent.id, {
+      sessionId: session.sessionId ?? sessionId,
+      touchActive: true,
+    });
+    // active 是状态机的一次迁移，只能经条件更新。从 error 起进程的路径只有 wake，
+    // 而 wake 之前不会清状态，故 error 也在允许的来源里。
+    const updated =
+      (await this.store.transitionState(agent.id, ['sleeping', 'active', 'error'], 'active')) ??
+      (await this.store.require(agent.id));
 
     await this.options.eventLog.append({
       type: reason === 'retry' ? AGENT_EVENT_TYPES.processResumed : AGENT_EVENT_TYPES.processStarted,
@@ -466,8 +810,21 @@ export class AgentSupervisor {
     this.running.delete(agentId);
   }
 
-  private async transition(agentId: string, state: AgentRecord['state'], note: string): Promise<AgentRecord> {
-    const updated = await this.store.update(agentId, { state });
+  /**
+   * 生命周期状态迁移的唯一实现：条件更新 + 事件。
+   *
+   * 条件不满足（`from` 里没有当前状态）时**不当成失败**，而是原样返回当前记录并
+   * 不发事件——这条路径上唯一的并发对手是内核自己（休眠遇上崩溃重试），
+   * 报个 conflict 给用户看毫无意义，而"没有真的迁移却发了迁移事件"会让时间流说谎。
+   */
+  private async transition(
+    agentId: string,
+    from: readonly AgentState[],
+    state: AgentState,
+    note: string,
+  ): Promise<AgentRecord> {
+    const updated = await this.store.transitionState(agentId, from, state);
+    if (updated === null) return this.store.require(agentId);
     await this.options.eventLog.append({
       type: AGENT_EVENT_TYPES.stateChanged,
       actor: ACTOR_KERNEL,
@@ -544,14 +901,53 @@ export class AgentSupervisor {
       }
       // 一个回合正常结束就把重试计数清零：重试上限是防"起不来"，
       // 不该把一个跑了半天、偶尔崩一次的 Agent 累计到上限。
+      // 两种进程形态在这里语义完全一致（见 config.ts 关于 maxResumeRetries 的说明）：
+      // 常驻形态是"进程活过了一个回合"，一次性形态是"这一条消息跑完了"。
       if (event.kind === 'turn_end' && event.ok && agent.resumeAttempts > 0) {
         await this.store.update(agentId, { resumeAttempts: 0, lastError: null });
       }
 
       await this.options.eventLog.append(toKernelEventInput(agent, event));
+
+      // 这个 Agent 只要还在出声，回合看门狗的时钟就往后推。
+      //
+      // 少了这一行，看门狗量的是"从注入到现在"的**总时长**，于是一个跑了半小时、
+      // 一路都在调工具的真实编码回合会被判成"CLI 没发终结事件"，收到一条把排查方向
+      // 引偏的诊断事件，排队的消息还会被塞进一个仍在跑的回合。看门狗要抓的是
+      // **完全没动静**，不是"跑得久"。
+      const live = this.running.get(agentId);
+      if (live !== undefined && live.turnInFlight) live.turnStartedAt = Date.now();
+
+      // 回合结束：把排队的消息按"历史区 + 当前消息"冲出去（SPEC §6）。
+      // 放在事件落库**之后**，时间流上才是"回合结束 → 下一批消息注入"的正确顺序。
+      if (event.kind === 'turn_end') {
+        this.onTurnEnded(agentId);
+      }
     } catch (error) {
       this.options.onError?.(error);
     }
+  }
+
+  /**
+   * 一个回合结束了：清在飞标记，并把攒下的消息冲出去。
+   *
+   * 刻意**不**在事件串行链里 await 冲队列：冲队列要取该 Agent 的锁，而锁可能正被
+   * 一次 `send`（它在等 ensureRunning）持有，那次 send 又在等事件链把 turn_end 处理完
+   * ——死锁。所以这里只登记一个后台任务，由 track/drain 保证停机时等得到它。
+   */
+  private onTurnEnded(agentId: string): void {
+    const entry = this.running.get(agentId);
+    if (entry === undefined) return;
+    entry.turnInFlight = false;
+    entry.turnStartedAt = 0;
+    this.track(
+      this.withLock(agentId, async () => {
+        // 取到锁时局面可能已经变了（进程被休眠了、又起了新回合），重新判一次
+        const live = this.running.get(agentId);
+        if (live === undefined || live.turnInFlight) return;
+        await this.flushPending(agentId, null, 'queued');
+      }),
+    );
   }
 
   /**
@@ -614,7 +1010,9 @@ export class AgentSupervisor {
       const message =
         `Agent "${agent.name}" 连续 ${this.settings.maxResumeRetries} 次 resume 重试后仍无法运行` +
         `（最后一次${describeExit}），已标为异常并停止自动重启。`;
-      await this.store.update(agentId, { state: 'error', lastError: message });
+      await this.store.transitionState(agentId, ['active', 'sleeping'], 'error', {
+        lastError: message,
+      });
 
       await this.options.eventLog.append({
         type: AGENT_EVENT_TYPES.processFailed,
@@ -655,8 +1053,14 @@ export class AgentSupervisor {
       lastError: `第 ${attempt} 次重试：上次${describeExit}`,
     });
 
-    // 线性退避：连续崩溃时别把 CPU 和额度都烧在疯狂重启上
-    await new Promise((resolve) => setTimeout(resolve, this.settings.resumeBackoffMs * attempt));
+    // 线性退避：连续崩溃时别把 CPU 和额度都烧在疯狂重启上。
+    // unref 是必须的：这段等待挂在 track 的在途链上，停机时 drain 会等它跑完，
+    // 而一个不 unref 的定时器会同时把 event loop 顶住 —— 两者叠加就是
+    // "daemon stop 之后进程还在"，正是本项目踩过的那类事故。
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, this.settings.resumeBackoffMs * attempt);
+      timer.unref?.();
+    });
     if (this.shuttingDown) return;
 
     const fresh = await this.store.findById(agentId);
@@ -665,6 +1069,12 @@ export class AgentSupervisor {
     this.options.onLog?.(`Agent ${fresh.name} 意外退出（${describeExit}），第 ${attempt} 次 resume 重试…`);
     try {
       await this.startProcess(fresh, 'retry');
+      // 崩溃时正在跑或还排着队的消息**没有推过游标**，这里补投出去。
+      // 少了这一步，"回合中途崩溃 = 消息丢失"（12 号票在 Codex 一次性形态上报的
+      // 那个问题）就会在两种形态上同时成立：进程续上了，但它永远不知道该干什么。
+      await this.flushPending(agentId, null, 'redelivered').catch((error) =>
+        this.options.onError?.(error),
+      );
     } catch (error) {
       this.options.onError?.(error);
       // 拉不起来（比如 CLI 被卸载了）也要走完重试计数，否则会在这里静默卡死
@@ -677,6 +1087,186 @@ export class AgentSupervisor {
         }),
       );
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // 对账与周期维护（SPEC §6：启动对账 + 低频对账定时器兜底）
+  // -------------------------------------------------------------------------
+
+  /**
+   * 把库里的状态与"这个内核进程里到底有没有它的子进程"对齐。
+   *
+   * 启动时跑一次、之后由监控器低频跑（SPEC §6）。修的是同一种漂移：
+   * **库里写着 active，实际没有进程**。它的来源有两类——
+   *   - 内核被强杀（`kill -9`、断电、`daemon stop` 中途失败）：DB 里的 active 是上一个
+   *     内核进程留下的，子进程早已随之消失或变成孤儿；
+   *   - 进程退出的后处理没跑完内核就停了。
+   *
+   * 处置是**降级为 sleeping，而不是自动重新拉起**。理由是额度（SPEC §2 约束 2）：
+   * 一次崩溃可能牵涉全部 Agent，启动时无差别地把它们全拉起来等于内核一启动就开始
+   * 烧账户额度，而其中大部分可能这一整天都没有活。sleeping 是无损的——任何定向消息
+   * （包括监控器构造的催办）都会把它唤醒并 resume 回原会话原 cwd。
+   *
+   * 这就是"运行中任务不悬死"的落地方式：任务本身由监控器的超时扫描推动，
+   * 一条催办消息即可把执行者唤醒，而唤醒时消费游标会把它欠着的消息一并补投。
+   */
+  async reconcile(trigger: 'startup' | 'periodic'): Promise<{ repaired: string[] }> {
+    const repaired: string[] = [];
+    const agents = await this.store.list({ state: 'active' });
+    for (const agent of agents) {
+      if (this.running.has(agent.id)) continue;
+      const fixed = await this.withLock(agent.id, async () => {
+        // 取到锁之后重新读：等锁期间可能刚好被拉起来了
+        if (this.running.has(agent.id)) return false;
+        const fresh = await this.store.findById(agent.id);
+        if (fresh === null || fresh.state !== 'active') return false;
+        await this.store.transitionState(agent.id, ['active'], 'sleeping', {
+          lastError:
+            trigger === 'startup'
+              ? '内核启动对账：库里写着运行中但没有对应进程，已降级为休眠'
+              : '周期对账：库里写着运行中但没有对应进程，已降级为休眠',
+        });
+        return true;
+      }).catch((error) => {
+        this.options.onError?.(error);
+        return false;
+      });
+      if (!fixed) continue;
+
+      repaired.push(agent.id);
+      await this.options.eventLog
+        .append({
+          type: AGENT_EVENT_TYPES.reconciled,
+          actor: ACTOR_KERNEL,
+          agentId: agent.id,
+          teamId: agent.teamId,
+          projectId: agent.projectId,
+          payload: {
+            trigger,
+            from: 'active',
+            to: 'sleeping',
+            reason: 'no_process',
+            note:
+              '库里写着运行中但这个内核进程里没有它的子进程。已降级为休眠——' +
+              '刻意不自动重启，避免内核一启动就把全部 Agent 拉起来烧额度；' +
+              '任何定向消息都会把它唤醒并 resume 回原会话。',
+            // 没送到的消息数：让"重启丢了多少活"这件事在时间流上是可见的
+            pendingMessages: (await this.readPending(agent)).length,
+          },
+        })
+        .catch((error) => this.options.onError?.(error));
+    }
+    if (repaired.length > 0) {
+      this.options.onLog?.(
+        `${trigger === 'startup' ? '启动' : '周期'}对账：${repaired.length} 个 Agent 从"运行中"修正为休眠。`,
+      );
+    }
+    return { repaired };
+  }
+
+  /**
+   * 空闲超过 idleTimeout 的 Agent 优雅休眠（SPEC §6）。由监控器定时调用。
+   *
+   * 判据是三条**同时**成立：没有回合在飞、没有待投递的消息、`lastActiveAt` 够旧。
+   * 少判任何一条都会睡掉一个正在干活的 Agent——而那在事件流上看起来会像
+   * "Worker 干到一半自己不干了"。
+   */
+  async sleepIdleAgents(now = Date.now()): Promise<IdleSweepResult> {
+    const timeout = this.settings.idleTimeoutMs ?? 0;
+    const slept: string[] = [];
+    if (timeout <= 0) return { slept };
+
+    for (const [agentId, entry] of [...this.running.entries()]) {
+      if (entry.turnInFlight || entry.stopping) continue;
+      const agent = await this.store.findById(agentId);
+      if (agent === null || agent.state !== 'active') continue;
+      if (now - Date.parse(agent.lastActiveAt) < timeout) continue;
+      if ((await this.readPending(agent)).length > 0) continue;
+
+      await this.withLock(agentId, async () => {
+        const live = this.running.get(agentId);
+        if (live === undefined || live.turnInFlight) return;
+        await this.stopProcess(agentId, 'sleep');
+        await this.transition(agentId, ['active'], 'sleeping', '空闲超时，已优雅休眠');
+        slept.push(agentId);
+        await this.options.eventLog.append({
+          type: AGENT_EVENT_TYPES.idleSlept,
+          actor: ACTOR_KERNEL,
+          agentId,
+          teamId: agent.teamId,
+          projectId: agent.projectId,
+          payload: {
+            idleMs: now - Date.parse(agent.lastActiveAt),
+            idleTimeoutMs: timeout,
+            note: '会话已存档，下一条定向消息会把它唤醒并 resume 回原 cwd',
+          },
+        });
+      }).catch((error) => this.options.onError?.(error));
+    }
+    if (slept.length > 0) this.options.onLog?.(`空闲休眠了 ${slept.length} 个 Agent。`);
+    return { slept };
+  }
+
+  /**
+   * 回合看门狗：一个回合"在飞"太久就当它已经结束，把队列冲出去。
+   *
+   * 兜的是"CLI 不发终结事件"这类故障——某家 CLI 的流不完整、Stop hook 挂住、
+   * 归一化器没认出新版本的终结行。没有它的话症状是这个 Agent 从此收不到任何消息：
+   * 后来的每一条都排在一个永不结束的回合后面，而平台一声不吭。
+   *
+   * 这是厂商中立的：它只看"我们最后一次把消息写进去是什么时候"，不看任何厂商字段。
+   */
+  async releaseStuckTurns(now = Date.now()): Promise<{ released: string[] }> {
+    const limit = this.settings.turnWatchdogMs ?? 0;
+    const released: string[] = [];
+    if (limit <= 0) return { released };
+
+    for (const [agentId, entry] of [...this.running.entries()]) {
+      if (!entry.turnInFlight || entry.stopping) continue;
+      if (entry.turnStartedAt === 0 || now - entry.turnStartedAt < limit) continue;
+      const agent = await this.store.findById(agentId);
+      if (agent === null) continue;
+
+      // **必须在锁内动手。** 在锁外直接抹 turnInFlight 的话，可能正好有一次 send
+      // 持着锁停在 `session.send` 上——它刚把标记立起来，看门狗把它抹掉，send 返回后
+      // 标记已是 false，紧接着到达的消息会被判成"空闲时到达"直接投进一个仍在跑的回合。
+      // 那正是排队语义要防的串台，只是换了个入口。
+      const did = await this.withLock(agentId, async () => {
+        const live = this.running.get(agentId);
+        if (live === undefined || !live.turnInFlight || live.stopping) return false;
+        // 取到锁期间回合可能已经有动静了（handleNormalizedEvent 会推这个时钟），
+        // 重新判一次再动手
+        if (live.turnStartedAt === 0 || now - live.turnStartedAt < limit) return false;
+        live.turnInFlight = false;
+        live.turnStartedAt = 0;
+        await this.flushPending(agentId, null, 'queued');
+        return true;
+      }).catch((error) => {
+        this.options.onError?.(error);
+        return false;
+      });
+      if (!did) continue;
+
+      released.push(agentId);
+      await this.options.eventLog
+        .append({
+          type: AGENT_EVENT_TYPES.error,
+          actor: ACTOR_KERNEL,
+          agentId,
+          teamId: agent.teamId,
+          projectId: agent.projectId,
+          payload: {
+            vendor: agent.vendor,
+            detail: 'turn_watchdog_released',
+            message:
+              `这个回合已经 ${Math.round(limit / 1000)} 秒没有产出**任何**输出（连工具调用都没有），` +
+              `内核按"回合已结束"处理并把排队的消息投了进去。` +
+              `若这一家 CLI 经常这样，说明它的终结事件没被归一化器认出来（见 adapters/）。`,
+          },
+        })
+        .catch((error) => this.options.onError?.(error));
+    }
+    return { released };
   }
 
   // -------------------------------------------------------------------------
@@ -693,6 +1283,14 @@ export class AgentSupervisor {
     this.shuttingDown = true;
     const ids = [...this.running.keys()];
     await Promise.all(ids.map((id) => this.stopProcess(id, 'shutdown')));
+    // 干净停机时顺手把状态落成 sleeping。不做的话，DB 会带着一堆 active 过夜，
+    // 下次启动对账会把每一个都报成"上次不是干净停的"——一条本来该刺眼的信号
+    // 就此变成天天都有的噪声，真出事时没人会看。
+    for (const id of ids) {
+      await this.store
+        .transitionState(id, ['active'], 'sleeping', { lastError: null })
+        .catch((error) => this.options.onError?.(error));
+    }
     // 必须等在途的事件落库与退出处置跑完再返回：调用方紧接着就会关数据库连接池，
     // 半路发查询会让停机流程整个挂住（本条曾在测试里表现为"stopAll 之后 close 永不返回"）。
     await this.drain();

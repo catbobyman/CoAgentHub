@@ -9,6 +9,7 @@ import { registerProjectRoutes } from './project-routes.js';
 import { registerTaskRoutes } from './task-routes.js';
 import { registerMcpRoutes } from '../mcp/server.js';
 import type { AgentSupervisor } from '../agents/supervisor.js';
+import type { AgentLifecyclePort } from '../mcp/manager-tools.js';
 import type { AgentStore } from '../agents/store.js';
 import type { ManagerService } from '../agents/manager.js';
 import type { ProjectService } from '../projects/service.js';
@@ -20,6 +21,14 @@ export interface ApiServerOptions {
   version: string;
   /** Agent 监督者；给了就挂上 /api/agents 那一组端点（02 号票） */
   supervisor?: AgentSupervisor;
+  /**
+   * Agent 生命周期端口（Manager 专属组的 spawn_worker / sleep_agent / … 落在它上）。
+   *
+   * 与 supervisor 分成两个字段而不是从它推导：MCP 端点只需要那个**窄接口**，
+   * 而 REST 的 /api/agents 那一组需要完整的监督者。分开之后，只想验工具面的测试
+   * 不必造一个会真的拉子进程的监督者（生产环境里两者传的是同一个对象）。
+   */
+  lifecycle?: AgentLifecyclePort;
   /** Manager 单例服务；与 supervisor 一起给才会挂上 /api/manager（04 号票） */
   managerService?: ManagerService;
   /** 任务领域服务；给了就挂上 /api/work、/api/tasks、/api/conversations、/api/inbox（03 号票） */
@@ -170,10 +179,20 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
 
   if (options.taskService !== undefined) {
     registerTaskRoutes(app, { taskService: options.taskService, eventLog, wrap });
-    if (options.agentStore !== undefined && options.projectService !== undefined) {
+    // MCP 端点要齐四样才挂：任务域、项目域、Agent 记录、Agent 生命周期。
+    // 缺一样就不挂，而不是挂一个少几个工具的——后者的症状是某个角色的 Agent
+    // 静静地少了几个能力，不报任何错（见 tool-kit.ts 关于必填字段的说明）。
+    // AgentSupervisor 在结构上天然满足 AgentLifecyclePort，生产环境两者是同一个对象
+    const lifecycle = options.lifecycle ?? options.supervisor;
+    if (
+      options.agentStore !== undefined &&
+      options.projectService !== undefined &&
+      lifecycle !== undefined
+    ) {
       registerMcpRoutes(app, {
         taskService: options.taskService,
         projectService: options.projectService,
+        lifecycle,
         agentStore: options.agentStore,
         ...(options.onError !== undefined ? { onError: options.onError } : {}),
       });

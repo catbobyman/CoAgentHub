@@ -234,6 +234,12 @@ export function renderTaskEventLine(event: KernelEvent): string | null {
         `${head} 已撤单：${clip(str(payload.reason), 200)}` +
         (payload.notified === false ? '（执行者未收到通知）' : '')
       );
+    case TASK_EVENT_TYPES.nudged:
+      // 催没催到必须分开显示：投不出去（执行者已停用/异常）与"催了它不理"
+      // 是两个完全不同的故障，人下一步该做的事也不同
+      return payload.delivered === true
+        ? `${head} 内核催办（第 ${str(payload.attempt)} 次，${str(payload.kind) === 'ack_timeout' ? '派出去没人接单' : '进行中但没动静'}），已唤醒执行者`
+        : `${head} 内核催办投递失败：${clip(str(payload.reason), 200)}`;
     case NOTIFICATION_TASK_EVENT_TYPES.reviewRequired:
       return `${head} ⚠ 待你验收：${str(payload.title)}\n         ${str(payload.hint)}`;
     case NOTIFICATION_TASK_EVENT_TYPES.blocked:

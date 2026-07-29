@@ -1,5 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { DELEGATOR_MCP_TOOLS, registerDelegatorTools } from './delegator-tools.js';
+import { MANAGER_MCP_TOOLS, registerManagerTools } from './manager-tools.js';
 import { WORKER_MCP_TOOLS, registerWorkerTools } from './worker-tools.js';
 import type { ToolContext } from './tool-kit.js';
 
@@ -9,7 +10,8 @@ import type { ToolContext } from './tool-kit.js';
  * | 角色 | 注册的工具集 | 谁实现 |
  * |---|---|---|
  * | `worker` | {@link WORKER_MCP_TOOLS} | worker-tools.ts（03 号票） |
- * | `leader` / `manager` | {@link DELEGATOR_MCP_TOOLS} | delegator-tools.ts（04 号票） |
+ * | `leader` | {@link DELEGATOR_MCP_TOOLS} | delegator-tools.ts（04 号票） |
+ * | `manager` | 派单方组 **+** {@link MANAGER_MCP_TOOLS} | 再叠一层 manager-tools.ts（10 号票） |
  *
  * ## 分权靠"没注册"，不靠"调了再拒"
  *
@@ -17,17 +19,21 @@ import type { ToolContext } from './tool-kit.js';
  * 额度试错、也不会因为一句"你无权"而开始猜自己该干什么。运行时再拦一道的做法
  * 在多 Agent 场景下代价高得多：模型看见工具就会用，看不见才不会。
  *
- * 后续票在这里加档：
- * - 10 号票的 Manager 专属组（`spawn_worker` / `sleep_agent` / `wake_agent` /
- *   `list_agents` / `request_human`）应当是**在派单方之上再叠一层**，
- *   只给 `manager`，不给 `leader`——§10 的表就是这么分的。
+ * ## 为什么 Manager 那一组是"叠加"而不是"另一套"
  *
- * 08 号票的 `create_project` / `close_project` 已按此叠在派单方那一层
- * （见 delegator-tools.ts），本文件的角色划分不因此改变。
+ * §10 的表把 `spawn_worker` / `sleep_agent` / `wake_agent` / `list_agents` /
+ * `request_human` 只给了 `manager`，而 Manager 同时也是派单方——它要派单要验收。
+ * 做成两套互斥的列表就得把派单方那十一个工具在 manager-tools 里再声明一遍，
+ * 而那份副本迟早与 delegator-tools 分叉。
+ *
+ * 08 号票的 `create_project` / `close_project` 叠在派单方那一层（见 delegator-tools.ts），
+ * Leader 与 Manager 共享；本文件的角色划分不因此改变。
  */
 
 export { WORKER_MCP_TOOLS, registerWorkerTools } from './worker-tools.js';
 export { DELEGATOR_MCP_TOOLS, registerDelegatorTools } from './delegator-tools.js';
+export { MANAGER_MCP_TOOLS, registerManagerTools } from './manager-tools.js';
+export type { AgentLifecyclePort } from './manager-tools.js';
 export type { ToolContext } from './tool-kit.js';
 export type { WorkerToolContext } from './worker-tools.js';
 export type { DelegatorToolContext } from './delegator-tools.js';
@@ -41,6 +47,9 @@ export type { DelegatorToolContext } from './delegator-tools.js';
  */
 const DELEGATOR_ROLES: ReadonlySet<string> = new Set(['manager', 'leader']);
 
+/** Manager 专属那一层（SPEC §10：只给 manager，不给 leader）。 */
+const MANAGER_ROLES: ReadonlySet<string> = new Set(['manager']);
+
 /**
  * 某个角色能看到的工具全集。测试据此钉住分权边界。
  *
@@ -48,11 +57,18 @@ const DELEGATOR_ROLES: ReadonlySet<string> = new Set(['manager', 'leader']);
  * 是 TEXT（后续票新增角色时不改表），出现没见过的取值并非不可能。
  */
 export function toolsForRole(role: string): readonly string[] {
-  return DELEGATOR_ROLES.has(role) ? DELEGATOR_MCP_TOOLS : WORKER_MCP_TOOLS;
+  if (!DELEGATOR_ROLES.has(role)) return WORKER_MCP_TOOLS;
+  return MANAGER_ROLES.has(role)
+    ? [...DELEGATOR_MCP_TOOLS, ...MANAGER_MCP_TOOLS]
+    : DELEGATOR_MCP_TOOLS;
 }
 
 /** 按角色注册工具。与 {@link toolsForRole} 共用同一份角色划分。 */
 export function registerToolsForRole(server: McpServer, ctx: ToolContext): void {
-  if (DELEGATOR_ROLES.has(ctx.agent.role)) registerDelegatorTools(server, ctx);
-  else registerWorkerTools(server, ctx);
+  if (!DELEGATOR_ROLES.has(ctx.agent.role)) {
+    registerWorkerTools(server, ctx);
+    return;
+  }
+  registerDelegatorTools(server, ctx);
+  if (MANAGER_ROLES.has(ctx.agent.role)) registerManagerTools(server, ctx);
 }

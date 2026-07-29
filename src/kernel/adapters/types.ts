@@ -325,9 +325,28 @@ export interface AgentSpawnSpec {
    * 不支持的一家必须声明 `none` 而不是静默忽略本字段。
    */
   additionalDirectories?: string[] | undefined;
-  /** 附加环境变量，与内核进程环境合并。 */
-  env?: Record<string, string> | undefined;
 }
+
+/**
+ * ## 这里**刻意没有** `env`（10 号票删除，别再加回来）
+ *
+ * 曾经有一个 `env?: Record<string, string>`，声明成"附加环境变量，与内核进程环境合并"。
+ * 两家适配器**都不读它**：Claude 与 Codex 传给子进程的都是各自 `CliAdapterOptions.env`
+ * （per-厂商的进程环境），与本结构体上的这个字段毫无关系。也就是说，一个上层调用方
+ * 设了它、编译通过、运行不报错、而它一点效果都没有——正是本项目明令禁止的失败形态
+ * （"设了没生效且不报错"），而且当时有两个实现同时坐实。
+ *
+ * 处置是**删掉**而不是接通，理由是接通它需要先回答三个此刻没有答案的问题：
+ * 谁来决定合并顺序（Agent 的 env 能不能覆盖 `CODEX_HOME` / `CLAUDE_CONFIG_DIR`
+ * 这种关乎凭据的变量）、`env` 算不算一项要在 {@link AdapterCapabilities} 里显式声明的
+ * 能力、以及 Kimi 那家还没实测。为一个没有使用者的字段现在就把这三个问题拍死，
+ * 拍错的概率远大于收益。类型上删掉之后，任何人想设它都会**编译失败**——
+ * 这正是"让非法状态写不出来"的做法。
+ *
+ * 将来真要 per-Agent 环境变量（例如给不同 Worker 配不同的 `GIT_AUTHOR_NAME`），
+ * 正确的加法是：在 `AdapterCapabilities` 加一个维度让三家显式表态，
+ * 在两家适配器里真的合并进 `spawnCli` 的 env，并补一条"哪些变量禁止被覆盖"的白名单。
+ */
 
 /** 注入给 Agent 的一条消息。 */
 export interface AgentInboundMessage {
