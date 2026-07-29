@@ -82,18 +82,36 @@ export interface ListInboxOptions {
 export class InboxProjection {
   constructor(private readonly eventLog: EventLog) {}
 
-  /** 已被处理的通知 id 集合。 */
+  /**
+   * 已被处理的通知 id 集合。
+   *
+   * **必须分页取全，不能只取最近一批。** 早先这里是 `limit: 1000, order: 'desc'`：
+   * 一旦历史上的处理标记超过 1000 条，更早处理掉的那些通知就不在集合里，于是
+   * 在收件箱里**复活成待办**——人已经处理过的条目重新冒出来，而且再点一次
+   * "处理"只是又追加一条标记，下次照样复活。这类失效没有任何报错，只表现为
+   * 收件箱越用越脏。
+   *
+   * 分页游标用 seq（事件日志的严格递增序），比按 id 更贴合它自己的语义。
+   */
   private async resolvedIds(): Promise<Set<string>> {
-    const marks = await this.eventLog.query({
-      types: [INBOX_RESOLVED_EVENT_TYPE],
-      limit: 1000,
-      order: 'desc',
-    });
-    return new Set(
-      marks
-        .map((m) => (typeof m.payload.targetEventId === 'string' ? m.payload.targetEventId : null))
-        .filter((id): id is string => id !== null),
-    );
+    const ids = new Set<string>();
+    const PAGE = 1000;
+    let since = 0;
+    for (;;) {
+      const marks = await this.eventLog.query({
+        types: [INBOX_RESOLVED_EVENT_TYPE],
+        limit: PAGE,
+        order: 'asc',
+        since,
+      });
+      for (const mark of marks) {
+        const target = mark.payload.targetEventId;
+        if (typeof target === 'string') ids.add(target);
+      }
+      if (marks.length < PAGE) break;
+      since = marks[marks.length - 1]!.seq;
+    }
+    return ids;
   }
 
   async list(options: ListInboxOptions = {}): Promise<InboxItem[]> {
@@ -107,6 +125,35 @@ export class InboxProjection {
       // 处理标记本身也以 notification. 开头（它是这一族的一员），但它不是待办
       .filter((e) => e.type !== INBOX_RESOLVED_EVENT_TYPE && !resolved.has(e.id))
       .map(toInboxItem);
+  }
+
+  /**
+   * 待处理条目**总数**（`coagent status` 的工作台摘要用）。
+   *
+   * 不能用 `list({ limit: N }).length` 代替：那个 limit 是展示用的窗口，
+   * 拿它当计数会让条目多于 N 时数字停在 N 不动——而摘要的全部意义就是
+   * 告诉人"还剩多少没处理"。这里分页走完，数的是真数。
+   */
+  async count(): Promise<number> {
+    const resolved = await this.resolvedIds();
+    const PAGE = 1000;
+    let since = 0;
+    let total = 0;
+    for (;;) {
+      const events = await this.eventLog.query({
+        typePrefix: NOTIFICATION_TYPE_PREFIX,
+        limit: PAGE,
+        order: 'asc',
+        since,
+      });
+      for (const event of events) {
+        if (event.type === INBOX_RESOLVED_EVENT_TYPE) continue;
+        if (!resolved.has(event.id)) total += 1;
+      }
+      if (events.length < PAGE) break;
+      since = events[events.length - 1]!.seq;
+    }
+    return total;
   }
 
   /** 按条目 id 取；不是通知事件也报 not_found，避免把任意事件当收件箱条目展示。 */

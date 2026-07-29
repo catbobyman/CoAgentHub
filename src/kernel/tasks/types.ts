@@ -41,6 +41,21 @@ export interface ListTasksFilter {
   teamId?: string;
   projectId?: string;
   limit?: number;
+  /**
+   * 排序。默认 `desc`（新的在前，给人看的列表）。
+   *
+   * 内核周期监控要用 `asc`：它找的是**卡住的**任务，而卡住的多半是老的。
+   * 用 desc 配上 limit 截断，最该被发现的那些恰好永远排在窗口之外。
+   */
+  order?: 'asc' | 'desc';
+  /**
+   * keyset 游标：只返回 id 严格大于（asc）或小于（desc）它的行。
+   *
+   * 存在的理由是"分页遍历必须能走完"。id 是 base36 时间戳前缀且唯一，
+   * 所以按 id 做 keyset 既稳定又不会漏行——用 OFFSET 的话，遍历过程中
+   * 新派的任务会把后面的行往后挤，导致跳过。
+   */
+  afterId?: string;
 }
 
 /**

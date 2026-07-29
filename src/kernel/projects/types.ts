@@ -62,6 +62,14 @@ export interface ProjectTaskPort {
    * 只会有一个明明还在跑活的项目被标成"已完成"。
    */
   countOpenTasks(projectId: string): Promise<number>;
+  /**
+   * 项目下按状态的任务计数（驾驶舱的那排数字，SPEC §12.2）。
+   *
+   * 与 {@link countOpenTasks} 同理走 SQL 聚合：`detail()` 返回的任务清单是
+   * 展示用的、必然带 limit，拿它的长度分组计数会让大项目的驾驶舱报出
+   * 停止增长的数字，而且没有任何症状提示它不准。
+   */
+  countByStatusForProject(projectId: string): Promise<Record<string, number>>;
   /** 把一个既有任务挂进项目；不迁移任务状态，只改归属 */
   assignProject(input: {
     taskId: string;

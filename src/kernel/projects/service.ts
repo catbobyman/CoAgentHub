@@ -183,10 +183,11 @@ export class ProjectService {
   async detail(idOrName: string, activityLimit = 20): Promise<ProjectDetail> {
     const project = await this.projects.resolve(idOrName);
     const tasks = await this.options.tasks.list({ projectId: project.id, limit: 500 });
-    const taskCountByStatus: Record<string, number> = {};
-    for (const task of tasks) {
-      taskCountByStatus[task.status] = (taskCountByStatus[task.status] ?? 0) + 1;
-    }
+    // 计数走 SQL 聚合，**不是**数上面那个列表的长度：列表必然有 limit（这里 500，
+    // 给的是"任务清单"这个展示用途），拿它数数会让超过 500 个任务的项目在驾驶舱上
+    // 报出静静停止增长的数字。同一个坑 close_project 的闸门踩过一次，聚合方法
+    // 就是那次加的，这里直接复用。
+    const taskCountByStatus = await this.options.tasks.countByStatusForProject(project.id);
     const conversationIds = await this.conversations.linkedConversations('project', project.id);
     const activity = await this.activity(project.id, { limit: activityLimit });
     return { project, tasks, taskCountByStatus, conversationIds, activity };

@@ -433,6 +433,16 @@ export class TaskService {
   }
 
   /**
+   * 项目下按状态的任务计数（{@link ProjectTaskPort} 的一员）。
+   *
+   * 同样走 SQL 聚合：驾驶舱那排数字若由带 limit 的任务清单分组得来，
+   * 大项目上会静静地报少，而且看不出它在说谎。
+   */
+  async countByStatusForProject(projectId: string): Promise<Record<string, number>> {
+    return this.tasks.countByStatusForProject(projectId);
+  }
+
+  /**
    * 把一个既有任务挂进项目（08 号票：Task → Project 升格链条的第二步）。
    *
    * 只改归属、不碰状态机——正在跑的任务被升格之后还在跑。事件挂在**任务的串行链**上，
@@ -1829,7 +1839,9 @@ export class TaskService {
   async summary(): Promise<{ total: number; byStatus: Record<string, number>; inbox: number }> {
     const byStatus = await this.tasks.countByStatus();
     const total = Object.values(byStatus).reduce((sum, count) => sum + count, 0);
-    const inbox = (await this.inbox.list({ limit: 1000 })).length;
+    // 与上面那句注释同理：收件箱数也不能靠 list().length，否则待办超过 limit 之后
+    // 摘要里的数字会静静地停住。InboxProjection.count() 分页走完，数的是真数。
+    const inbox = await this.inbox.count();
     return { total, byStatus, inbox };
   }
 }

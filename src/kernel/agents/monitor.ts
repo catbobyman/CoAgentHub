@@ -245,10 +245,28 @@ export class AgentMonitor {
       await supervisor.releaseStuckTurns(this.now).catch((error) => this.options.onError?.(error));
       await supervisor.sleepIdleAgents(this.now).catch((error) => this.options.onError?.(error));
 
-      const open = await taskService.list({ statuses: MONITORED_STATUSES, limit: 200 });
-      for (const task of open) {
-        if (this.stopped) return;
-        await this.checkTask(task, 'timer');
+      // **必须分页走完，而且必须从最老的开始。**
+      //
+      // 原先是 `list({ statuses, limit: 200 })`——默认 desc，于是只看最新的 200 个。
+      // 而 id 是 base36 时间戳前缀（字典序即时间序），所以超过 200 个在办任务时，
+      // 最老的那些永远落在窗口外：不催办、不超时升级、不转 blocked、收件箱里也没有。
+      // 偏偏监控器的全部意义就是发现卡住的任务，而卡住的恰恰是老的——截断方向
+      // 与目的正好相反。
+      const PAGE = 200;
+      let afterId: string | undefined;
+      for (;;) {
+        const page = await taskService.list({
+          statuses: MONITORED_STATUSES,
+          order: 'asc',
+          limit: PAGE,
+          ...(afterId === undefined ? {} : { afterId }),
+        });
+        for (const task of page) {
+          if (this.stopped) return;
+          await this.checkTask(task, 'timer');
+        }
+        if (page.length < PAGE) break;
+        afterId = page[page.length - 1]!.id;
       }
     } finally {
       this.sweeping = false;
@@ -395,18 +413,28 @@ export class AgentMonitor {
    * 于是变成静默的无限催办。这里读的是事件类型与 actor，两者都是结构，不是约定。
    */
   private async countNudges(task: TaskRecord, targetAgentId: string): Promise<number> {
+    // **倒着读，遇到第一个重置点就停。**
+    //
+    // 原先是 asc + limit 200，读的是这条任务线程**最早**的 200 条事件。一个话多的
+    // 任务（工具调用、进度播报都在同一条线程上）轻易就超过 200，于是催办计数永远
+    // 从远古事件算出来、看不到近期的 nudge——上限数不到，就是这段注释上面说的那种
+    // "静默的无限催办"，只是换了个原因重新出现。
+    //
+    // 倒序读则只关心"最近一次重置之后又催了几回"，语义与正序等价（重置点之前的
+    // 计数本来就该丢弃），而且天然有界：正常情况下几条就撞到重置点。
     const events = await this.options.eventLog.query({
       taskId: task.id,
       types: [TASK_EVENT_TYPES.statusChanged, TASK_EVENT_TYPES.nudged, TASK_EVENT_TYPES.message],
       limit: 200,
-      order: 'asc',
+      order: 'desc',
     });
     const target = actorForAgent(targetAgentId);
     let count = 0;
     for (const event of events) {
+      // 重置点：状态动过（活推进了），或被催方在线程里说过话（它有回应）
+      if (event.type === TASK_EVENT_TYPES.statusChanged) break;
+      if (event.type === TASK_EVENT_TYPES.message && event.actor === target) break;
       if (event.type === TASK_EVENT_TYPES.nudged) count += 1;
-      else if (event.type === TASK_EVENT_TYPES.statusChanged) count = 0;
-      else if (event.actor === target) count = 0;
     }
     return count;
   }
@@ -478,11 +506,22 @@ export class AgentMonitor {
    */
   async blockTasksOfFailedAgent(agentId: string): Promise<void> {
     const agent = await this.options.supervisor.get(agentId).catch(() => null);
-    const tasks = await this.options.taskService.list({
-      assigneeAgentId: agentId,
-      statuses: OPEN_STATUSES,
-      limit: 200,
-    });
+    // 分页走完：漏掉的任务会永远停在原状态，而它的执行者已经确定跑不起来了。
+    const tasks: TaskRecord[] = [];
+    const PAGE = 200;
+    let afterId: string | undefined;
+    for (;;) {
+      const page = await this.options.taskService.list({
+        assigneeAgentId: agentId,
+        statuses: OPEN_STATUSES,
+        order: 'asc',
+        limit: PAGE,
+        ...(afterId === undefined ? {} : { afterId }),
+      });
+      tasks.push(...page);
+      if (page.length < PAGE) break;
+      afterId = page[page.length - 1]!.id;
+    }
     for (const task of tasks) {
       await this.options.taskService
         .blockForAgentFailure({

@@ -382,3 +382,67 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
     );
   });
 });
+
+/**
+ * 列表的 keyset 分页（审查修复的回归防线）。
+ *
+ * 内核周期监控原先用 `list({ statuses, limit: 200 })` 捞在办任务，而 list 默认
+ * `ORDER BY id DESC`——任务 id 是 base36 时间戳前缀，字典序即时间序，于是在办任务
+ * 超过 200 个时，**最老的那些永远落在窗口外**：不催办、不超时升级、不转 blocked。
+ * 而监控器的全部意义就是发现卡住的任务，卡住的恰恰是老的，截断方向与目的正好相反。
+ *
+ * 这里用小页长把"分页必须走得完"这件事钉死，不必真造 200 个任务。
+ */
+describe('list 的 keyset 分页', () => {
+  it('order=asc 时最老的排在最前', async () => {
+    const first = await delegate({ title: '第一个' });
+    const second = await delegate({ title: '第二个' });
+    const third = await delegate({ title: '第三个' });
+
+    const asc = await service.list({ order: 'asc', limit: 10 });
+    assert.deepEqual(
+      asc.map((t) => t.id),
+      [first.id, second.id, third.id],
+      'asc 应当按创建顺序返回',
+    );
+
+    const desc = await service.list({ limit: 10 });
+    assert.equal(desc[0]!.id, third.id, '默认 desc 仍是最新在前');
+  });
+
+  it('afterId 排除游标自身，分页能走完全部——一个都不漏', async () => {
+    const created: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      created.push((await delegate({ title: `任务 ${i}` })).id);
+    }
+
+    // 页长 2、总数 5：必须走三页才能取完，正是原先被截断掉的那种局面
+    const PAGE = 2;
+    const walked: string[] = [];
+    let afterId: string | undefined;
+    for (;;) {
+      const page = await service.list({
+        order: 'asc',
+        limit: PAGE,
+        ...(afterId === undefined ? {} : { afterId }),
+      });
+      walked.push(...page.map((t) => t.id));
+      if (page.length < PAGE) break;
+      afterId = page[page.length - 1]!.id;
+    }
+
+    assert.deepEqual(walked, created, '分页遍历必须恰好覆盖全部任务，不重复也不遗漏');
+  });
+
+  it('afterId 在 desc 方向取更小的 id', async () => {
+    const first = await delegate({ title: 'A' });
+    const second = await delegate({ title: 'B' });
+
+    const page = await service.list({ limit: 10, afterId: second.id });
+    assert.deepEqual(
+      page.map((t) => t.id),
+      [first.id],
+      'desc + afterId 应当只返回比游标更早的行',
+    );
+  });
+});

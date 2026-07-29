@@ -737,6 +737,31 @@ export class AgentSupervisor {
     // 并在 CLI 报告"没连上"时产生错误事件——否则症状会是"Worker 干完活但从不 submit"。
     const mcpConfig = await this.options.mcpConfigFor?.(agent);
 
+    // 能力分支：声明 `none` 的适配器**不能**收到这个字段。
+    //
+    // AdapterCapabilities 的第一原则是"能力可以声明为没有，上层照它分支"，而
+    // additionalDirectories 的类型注释写得更死："`none` 不是随便反正忽略掉……
+    // 上层必须据此改用别的落地方式，而不是照常派单再收获一串无解的权限错误。"
+    // 在此之前没有任何代码读这个能力——照常传、适配器默默丢掉，正是本项目
+    // 明令禁止的"设了没生效且不报错"。真实代价已经付过一次：任务目录没被放行时，
+    // Worker 读不到 spec.md 也写不了 result.md，症状只是任务停在 assigned 直到超时，
+    // 而那正是第一次真实端到端跑通前挡在路上的两个硬阻断之一。
+    const wantedDirs = this.settings.additionalDirectories ?? [];
+    const dirsSupported = adapter.capabilities.additionalDirectories === 'flag';
+    if (wantedDirs.length > 0 && !dirsSupported) {
+      // 不静默降级：这家 CLI 的 Worker 注定读不到任务目录，与其派单后收获
+      // 一串无解的权限错误，不如在拉进程之前就说清楚是哪一家、缺哪个能力。
+      throw new CoagentError(
+        'internal',
+        `厂商 ${agent.vendor} 的适配器声明不支持放行 cwd 之外的目录` +
+          `（capabilities.additionalDirectories = "none"），` +
+          `但内核需要放行任务目录 ${wantedDirs.join('、')}。` +
+          `这家 CLI 的 Worker 将读不到 spec.md 也写不了 result.md。` +
+          `请为该适配器接通对应旗标，或改用"把任务目录直接设成该 Agent 的 cwd"的落地方式。`,
+        { details: { vendor: agent.vendor, additionalDirectories: wantedDirs } },
+      );
+    }
+
     const spec: AgentSpawnSpec = {
       agentId: agent.id,
       cwd: agent.cwd,
@@ -744,9 +769,7 @@ export class AgentSupervisor {
         ? { mode: 'resume', sessionId }
         : { mode: 'new', sessionId },
       permission: this.settings.defaultPermission ?? DEFAULT_PERMISSION,
-      ...(this.settings.additionalDirectories?.length
-        ? { additionalDirectories: this.settings.additionalDirectories }
-        : {}),
+      ...(wantedDirs.length > 0 ? { additionalDirectories: wantedDirs } : {}),
       ...(systemPrompt !== null ? { appendSystemPrompt: systemPrompt } : {}),
       ...(mcpConfig !== undefined ? { mcpConfig } : {}),
       ...(model !== null && model !== undefined ? { model } : {}),

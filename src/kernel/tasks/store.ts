@@ -139,11 +139,18 @@ export class TaskStore {
     if (filter.teamId !== undefined) where.push(`team_id = ${bind(filter.teamId)}`);
     if (filter.projectId !== undefined) where.push(`project_id = ${bind(filter.projectId)}`);
 
+    const order = filter.order === 'asc' ? 'ASC' : 'DESC';
+    // keyset 游标：asc 取更大的 id，desc 取更小的。两者都排除游标自身，
+    // 所以调用方拿上一页最后一行的 id 接着传即可，不会重复也不会漏。
+    if (filter.afterId !== undefined) {
+      where.push(`id ${order === 'ASC' ? '>' : '<'} ${bind(filter.afterId)}`);
+    }
+
     const limit = Math.min(Math.max(1, filter.limit ?? 200), 1000);
     const { rows } = await this.db.query<TaskRow>(
       `SELECT ${COLUMNS} FROM tasks
        ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
-       ORDER BY id DESC
+       ORDER BY id ${order}
        LIMIT ${bind(limit)}`,
       params,
     );
