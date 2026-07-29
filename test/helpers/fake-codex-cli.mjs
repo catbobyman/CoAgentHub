@@ -197,6 +197,8 @@ async function runWorkerFlow(text, nextItemId) {
   }
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function runTurn(prompt) {
   if (behavior.recordFile) {
     fs.appendFileSync(
@@ -256,6 +258,10 @@ async function runTurn(prompt) {
     });
   }
 
+  // 慢回合：真 Codex 一个回合动辄几分钟，而"注入消息不该等回合跑完"这条性质
+  // 在几百毫秒的假回合上是测不出来的（等不等都很快）
+  if (behavior.holdTurnMs) await sleep(behavior.holdTurnMs);
+
   emit(agentMessage(`收到第 ${turn} 条：${prompt}`, nextItemId()));
 
   if (mcpUrl && behavior.worker) {
@@ -266,13 +272,15 @@ async function runTurn(prompt) {
     }
   }
 
+  // 顶层错误行是**回合中途**的事件，不是终结行——放在崩溃之前发，正好构造出
+  // "中途报了个错、然后进程没了"的形状
+  if (behavior.emitTopLevelError) {
+    emit({ type: 'error', message: behavior.emitTopLevelError });
+  }
+
   // 崩在这里：文本已经出去了，turn.completed 还没发 —— 正是"回合中途进程没了"的形状
   if (behavior.alwaysCrash || behavior.crashOnTurn === turn) {
     process.exit(9);
-  }
-
-  if (behavior.emitTopLevelError) {
-    emit({ type: 'error', message: behavior.emitTopLevelError });
   }
 
   if (behavior.turnFailed) {

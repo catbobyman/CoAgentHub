@@ -64,6 +64,7 @@ interface Behavior {
   ignoreStdinEnd?: boolean;
   ignoreSigterm?: boolean;
   loggedOut?: boolean;
+  holdTurnMs?: number;
 }
 
 function adapterWith(behavior: Behavior = {}) {
@@ -276,17 +277,14 @@ describe('Codex 一次性进程形态（SPEC §6 退化路径）', () => {
   });
 
   it('第二个回合一律 exec resume 续接，且回同一个 cwd（SPEC §2 约束 4）', async () => {
-    const { sink, waitFor } = collector();
+    const { sink, waitFor, countOf } = collector();
     const session = await adapterWith().start(spec(), sink);
     openSessions.push(session);
 
     await session.send({ text: '一' });
     await waitFor((e) => e.kind === 'turn_end', '第一回合');
     await session.send({ text: '二' });
-    await waitFor(
-      (e) => e.kind === 'turn_end' && e.numTurns === 2,
-      '第二回合',
-    );
+    await waitFor(() => countOf('turn_end') === 2, '第二回合');
 
     const records = readRecords();
     assert.equal(records.length, 2);
@@ -319,14 +317,14 @@ describe('Codex 一次性进程形态（SPEC §6 退化路径）', () => {
   });
 
   it('平台协议层拼进首个回合的 prompt（Codex 没有 --append-system-prompt），续接时不重发', async () => {
-    const { sink, waitFor } = collector();
+    const { sink, waitFor, countOf } = collector();
     const session = await adapterWith().start(spec({ appendSystemPrompt: 'CoAgenthub 平台协议（Worker）' }), sink);
     openSessions.push(session);
 
     await session.send({ text: '干活' });
     await waitFor((e) => e.kind === 'turn_end', '第一回合');
     await session.send({ text: '继续' });
-    await waitFor((e) => e.kind === 'turn_end' && e.numTurns === 2, '第二回合');
+    await waitFor(() => countOf('turn_end') === 2, '第二回合');
 
     const records = readRecords();
     assert.match(records[0]!.prompt, /CoAgenthub 平台协议（Worker）/, '首轮必须带上协议层');
@@ -337,26 +335,57 @@ describe('Codex 一次性进程形态（SPEC §6 退化路径）', () => {
     );
   });
 
-  it('注入消息不等这一回合跑完就返回（回合可能几分钟，上游是 MCP 调用与 REST 请求）', async () => {
-    const { sink, waitFor } = collector();
-    const session = await adapterWith().start(spec(), sink);
+  /**
+   * 这一条守的是一条**会挂死内核请求链**的性质，所以必须用一个真的慢回合来测。
+   *
+   * `AgentSupervisor.send` 是持着该 Agent 的锁 `await` 适配器的 `send` 的，而它的
+   * 调用方是 `TaskService` 里的 `delegate_task` / `submit_task`——另一个 Agent 正在
+   * 等响应的 MCP 工具调用。send 只要多等一秒，上游就多挂一秒。
+   *
+   * 用快回合（假 CLI 默认几百毫秒）测这条等于没测：等不等都很快就返回了。
+   */
+  it('注入消息不等这一回合跑完就返回（空闲态）', async () => {
+    const { sink, waitFor, events } = collector();
+    const session = await adapterWith({ holdTurnMs: 4000 }).start(spec(), sink);
     openSessions.push(session);
 
     const before = Date.now();
     await session.send({ text: '一' });
     const injectMs = Date.now() - before;
-    // 回合还没结束（turn_end 还没到）时 send 就已经返回了
-    assert.ok(injectMs < 3000, `注入耗时 ${injectMs}ms，说明 send 在等整个回合`);
-    await waitFor((e) => e.kind === 'turn_end', '回合结束');
+
+    assert.ok(injectMs < 1500, `注入耗时 ${injectMs}ms，说明 send 在等整个回合`);
+    assert.ok(
+      !events.some((e) => e.kind === 'turn_end'),
+      'send 兑现时这一回合还没结束——这正是要守的性质',
+    );
+    await waitFor((e) => e.kind === 'turn_end', '回合结束', 20_000);
   });
 
-  it('回合在跑时到来的消息排队，绝不并发起第二个进程抢同一份会话存档', async () => {
+  it('回合正在跑时到来的消息**入队即受理**，不把调用方挂在那儿等', async () => {
     const { sink, waitFor } = collector();
+    const session = await adapterWith({ holdTurnMs: 4000 }).start(spec(), sink);
+    openSessions.push(session);
+
+    await session.send({ text: '一' });
+    const before = Date.now();
+    await session.send({ text: '二' });
+    const queuedMs = Date.now() - before;
+    assert.ok(queuedMs < 1500, `排队消息等了 ${queuedMs}ms，说明它在等前一个回合跑完`);
+
+    await waitFor(
+      (e) => e.kind === 'text' && e.text.includes('二'),
+      '第二条真的被投递了',
+      30_000,
+    );
+  });
+
+  it('排队的消息串行执行，绝不并发起第二个进程抢同一份会话存档', async () => {
+    const { sink, waitFor, countOf } = collector();
     const session = await adapterWith().start(spec(), sink);
     openSessions.push(session);
 
     await Promise.all([session.send({ text: '一' }), session.send({ text: '二' }), session.send({ text: '三' })]);
-    await waitFor((e) => e.kind === 'turn_end' && e.numTurns === 3, '三个回合都跑完');
+    await waitFor(() => countOf('turn_end') === 3, '三个回合都跑完');
 
     const records = readRecords();
     assert.equal(records.length, 3);
@@ -453,7 +482,7 @@ describe('Codex 归一化事件与 Claude 同构', () => {
 
 describe('Codex 会话终止的语义（12/14 号票最容易写错的一条）', () => {
   it('正常回合收尾不兑现 exited —— 否则监督者会当成崩溃去重试', async () => {
-    const { sink, waitFor } = collector();
+    const { sink, waitFor, countOf } = collector();
     const session = await adapterWith().start(spec(), sink);
     openSessions.push(session);
 
@@ -463,7 +492,7 @@ describe('Codex 会话终止的语义（12/14 号票最容易写错的一条）'
     });
 
     for (const text of ['一', '二', '三']) await session.send({ text });
-    await waitFor((e) => e.kind === 'turn_end' && e.numTurns === 3, '三个回合');
+    await waitFor(() => countOf('turn_end') === 3, '三个回合');
     await new Promise((r) => setTimeout(r, 200));
 
     assert.equal(exited, false, '三个正常回合之后会话必须仍然有效');
@@ -497,6 +526,25 @@ describe('Codex 会话终止的语义（12/14 号票最容易写错的一条）'
     await session.send({ text: '干活' });
     const exit = await session.exited;
     assert.equal(exit.intentional, false, '意外退出必须让监督者看得见');
+    assert.equal(exit.code, 9);
+  });
+
+  it('回合中途报了额度错误、随后进程崩掉 —— 仍然算崩，exited 必须兑现', async () => {
+    // 这条守的是"回合终结的判据不能从事件 kind 反推"：rate_limit 既可能来自
+    // turn.failed（是终结），也可能来自回合中途的一行错误（不是终结）。
+    // 反推的话，中途报一次 429 之后进程真崩了会被当成"正常结束"，
+    // exited 永不兑现，监督者从此不知道这个 Agent 已经没了。
+    const { sink, waitFor } = collector();
+    const session = await adapterWith({
+      emitTopLevelError: '429 too many requests',
+      crashOnTurn: 1,
+    }).start(spec(), sink);
+    openSessions.push(session);
+
+    await session.send({ text: '干活' });
+    await waitFor((e) => e.kind === 'rate_limit', '中途的额度事件');
+    const exit = await session.exited;
+    assert.equal(exit.intentional, false, '中途的 rate_limit 不该把崩溃掩盖成正常收尾');
     assert.equal(exit.code, 9);
   });
 

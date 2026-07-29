@@ -175,6 +175,26 @@ function parseCount(value: string | number | undefined, fallback: number, label:
 const PERMISSION_MODES = ['default', 'accept-edits', 'plan', 'bypass'] as const;
 
 /**
+ * 解析布尔配置项。
+ *
+ * **看不懂的值一律抛错，绝不当成 false。** 写 `=1` / `=yes` 却静默变成 false 是
+ * "设了没生效且不报错"，而这一项恰好管着 Worker 能看到哪些 MCP server——
+ * 想收紧工具面的人会以为自己收紧了。
+ */
+function parseBoolean(value: unknown, fallback: boolean, label: string): boolean {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (typeof value === 'boolean') return value;
+  const text = String(value).trim().toLowerCase();
+  if (['true', '1', 'yes', 'on'].includes(text)) return true;
+  if (['false', '0', 'no', 'off'].includes(text)) return false;
+  throw new CoagentError(
+    'invalid_request',
+    `${label} 必须是布尔值（true / false / 1 / 0 / yes / no），实得 "${String(value)}"`,
+    { details: { value } },
+  );
+}
+
+/**
  * Agent 相关配置（SPEC §6）。
  *
  * 全部有默认值——守护进程必须在零配置下就能拉起一个 Claude Code Agent，
@@ -262,8 +282,11 @@ function loadAgentsConfig(
         ),
         model: env.COAGENTHUB_CODEX_MODEL ?? codex.model ?? null,
         windowsSandbox,
-        ignoreUserConfig:
-          (env.COAGENTHUB_CODEX_IGNORE_USER_CONFIG ?? String(codex.ignoreUserConfig ?? false)) === 'true',
+        ignoreUserConfig: parseBoolean(
+          env.COAGENTHUB_CODEX_IGNORE_USER_CONFIG ?? codex.ignoreUserConfig,
+          false,
+          'agents.vendors.codex.ignoreUserConfig',
+        ),
       },
     },
   };

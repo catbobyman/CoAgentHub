@@ -158,13 +158,27 @@ function actionPreview(item: Record<string, unknown>): string {
 
 export interface CodexNormalizerOptions {
   /**
-   * 回合时长与序号的来源。
+   * 本回合已跑了多久。
    *
-   * Codex 的 `turn.completed` 只给 token 用量，既不给时长也不给回合号——而
-   * {@link NormalizedEvent} 的 turn_end 有这两个字段。适配器自己是知道的
-   * （它就是那个起进程的人），所以由它注入，而不是在这里编一个或留空。
+   * Codex 的 `turn.completed` 只给 token 用量，不给时长——而 {@link NormalizedEvent}
+   * 的 turn_end 有这个字段。适配器自己是知道的（它就是那个起进程的人），
+   * 所以由它注入，而不是在这里留空。
+   *
+   * 刻意**没有** numTurns：Claude 的 `num_turns` 是"一次 run 里的模型回合数"，
+   * Codex 没有对应物。拿"这个会话对象跑过几个进程"去填同一个字段，会让同名字段
+   * 跨厂商不同义（而且休眠唤醒后还会归零），比留 null 更糟。
    */
-  turnMeta?: () => { durationMs: number | null; numTurns: number | null };
+  turnDurationMs?: () => number | null;
+  /**
+   * 见到**回合终结行**（`turn.completed` / `turn.failed`）时回调。
+   *
+   * 存在的理由：适配器要靠"有没有见过终结事件"判断进程退出是正常收尾还是崩了，
+   * 而这个判据**不能靠归一化事件的 kind 反推**——`turn.failed` 命中额度时产出的是
+   * `rate_limit`，可 `rate_limit` 也可能来自回合**中途**的一条错误行。把中途的
+   * rate_limit 当成终结，之后进程真崩了就会被当成"正常结束"，`exited` 永不兑现，
+   * 监督者从此不知道这个 Agent 已经没了。
+   */
+  onTurnTerminal?: (ok: boolean) => void;
 }
 
 export type CodexNormalizer = (line: string) => NormalizedEvent[];
@@ -180,20 +194,18 @@ export function createCodexNormalizer(options: CodexNormalizerOptions = {}): Cod
   /** 见过 item.started 的条目 id，用来判断 completed 要不要补一条 tool_use。 */
   const startedItems = new Set<string>();
 
-  const turnEnd = (ok: boolean, reason: string, text: string | null): NormalizedEvent => {
-    const meta = options.turnMeta?.() ?? { durationMs: null, numTurns: null };
-    return {
-      kind: 'turn_end',
-      ok,
-      text,
-      sessionId: threadId,
-      // Codex 只报 token 数，不报金额。编一个换算出来比留空更糟。
-      costUsd: null,
-      durationMs: meta.durationMs,
-      numTurns: meta.numTurns,
-      reason,
-    };
-  };
+  const turnEnd = (ok: boolean, reason: string, text: string | null): NormalizedEvent => ({
+    kind: 'turn_end',
+    ok,
+    text,
+    sessionId: threadId,
+    // Codex 只报 token 数，不报金额。编一个换算出来比留空更糟。
+    costUsd: null,
+    durationMs: options.turnDurationMs?.() ?? null,
+    // Codex 没有"一次 run 里的模型回合数"这个概念，如实留空（见 CodexNormalizerOptions）
+    numTurns: null,
+    reason,
+  });
 
   const normalizeItem = (envelope: string, item: Record<string, unknown>, phase: string): NormalizedEvent[] => {
     const id = asString(item.id) ?? '';
@@ -292,8 +304,12 @@ export function createCodexNormalizer(options: CodexNormalizerOptions = {}): Cod
         lastText = null;
         return [];
       case 'turn.completed':
+        options.onTurnTerminal?.(true);
         return [turnEnd(true, 'completed', lastText)];
       case 'turn.failed': {
+        // 无论下面产出的是 turn_end 还是 rate_limit，**这一行都是回合终结行**。
+        // 适配器靠这个回调判"进程退出是收尾还是崩了"，不能靠事件 kind 反推。
+        options.onTurnTerminal?.(false);
         const message =
           asString(asRecord(record.error)?.message) ?? asString(record.message) ?? '(Codex 未给出失败原因)';
         const quota = toRateLimit(message);

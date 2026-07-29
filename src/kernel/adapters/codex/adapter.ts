@@ -88,6 +88,8 @@ const INSTALL_HINT =
 
 /** 停机时给正在跑的回合多少时间自己收尾，超了就精确杀进程树。 */
 const DEFAULT_STOP_GRACE_MS = 3000;
+/** 强杀之后再等多久确认它真的没了。 */
+const KILL_GRACE_MS = 2000;
 const STDERR_TAIL_LIMIT = 8192;
 
 /**
@@ -192,12 +194,17 @@ export function buildPermissionArgs(
   };
 }
 
-/** 一条排队中的注入消息。 */
+/**
+ * 一条排队中的注入消息。
+ *
+ * `accepted` / `rejected` 只有**队首那一条**才有：它是当场就要起进程的那一条，
+ * 起不来（CLI 被卸载了、目录没了）时调用方应该当场知道。排在后面的那些
+ * **入队即受理**，绝不能让调用方等一个可能几分钟的回合——见 {@link CodexSession.send}。
+ */
 interface QueuedMessage {
   text: string;
-  /** 进程真的起来了（消息已投进去）才兑现；起不来则拒绝，让调用方当场知道 */
-  accepted: () => void;
-  rejected: (error: unknown) => void;
+  accepted?: () => void;
+  rejected?: (error: unknown) => void;
 }
 
 class CodexSession implements AgentSession {
@@ -212,6 +219,8 @@ class CodexSession implements AgentSession {
   private settled = false;
   private turnCount = 0;
   private stderrTail = '';
+  /** 最近一个回合进程的真实退出码/信号，供 stop() 如实上报。 */
+  private lastExit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   private notifiedDegradation = false;
   private readonly pending: QueuedMessage[] = [];
   private running = false;
@@ -260,14 +269,19 @@ class CodexSession implements AgentSession {
   /**
    * 注入一条消息。
    *
-   * **不等这一回合跑完就返回**：兑现的语义是"消息已经投进去了"。
-   * 一个 Codex 回合动辄几分钟，而调用链上游是 MCP 工具调用与 REST 请求
-   * （`delegate_task` → 投给 Worker、`submit_task` → 投给验收方），
-   * 在那里挂几分钟会把内核的整条请求链拖死。
+   * **兑现的语义是"消息已受理"，绝不是"这一回合跑完了"。**
    *
-   * 回合正在跑时新消息**排队**，上一回合结束后再起下一个进程——
-   * 这正是 SPEC §6 说的"新消息默认排队，回合结束后注入"，
-   * 而且 Codex 同一会话并发跑两个进程会抢同一份会话存档。
+   * 这一条是硬要求，不是优化：`AgentSupervisor.send` 是**持着该 Agent 的锁**
+   * `await` 这个 promise 的，而它的调用方是 `TaskService` 里的 `delegate_task` /
+   * `submit_task` —— 也就是另一个 Agent 正在等响应的 MCP 工具调用，以及 REST 请求。
+   * 一个真实 Codex 回合动辄几分钟；在这里多等一秒，上游就多挂一秒。
+   *
+   * 所以分两种情形：
+   * - **空闲**：当场起进程，起不来（CLI 被卸载、目录没了）就拒绝，让调用方立刻知道。
+   *   写进 stdin 之后就返回，不等回合跑完。
+   * - **正忙**：入队即兑现。上一回合结束后由 {@link pump} 接着起下一个进程。
+   *   这正是 SPEC §6 说的"新消息默认排队，回合结束后注入"；而且 Codex 同一会话
+   *   并发跑两个进程会抢同一份会话存档，串行是必须的。
    */
   send(message: AgentInboundMessage): Promise<void> {
     if (message.interrupt) {
@@ -285,6 +299,11 @@ class CodexSession implements AgentSession {
       return Promise.reject(
         new CoagentError('precondition_failed', `Agent ${this.agentId} 的 Codex 会话已停止，无法注入消息`),
       );
+    }
+
+    if (this.running || this.pending.length > 0) {
+      this.pending.push({ text: message.text });
+      return Promise.resolve();
     }
 
     return new Promise<void>((resolve, reject) => {
@@ -305,14 +324,30 @@ class CodexSession implements AgentSession {
       child = this.spawnTurn(next.text);
     } catch (error) {
       this.running = false;
-      next.rejected(error);
+      if (next.rejected !== undefined) {
+        next.rejected(error);
+      } else {
+        // 排队中的那些消息早就兑现过了，没人再等这个错误——只能经事件日志说出来，
+        // 否则就是一条被静默吃掉的派单
+        this.emit({
+          kind: 'error',
+          message: `排队中的消息未能起进程：${error instanceof Error ? error.message : String(error)}`,
+          detail: 'spawn_failed',
+        });
+      }
       queueMicrotask(() => this.pump());
       return;
     }
     this.child = child;
     // 消息已经投进去了；这一回合在后台跑，事件经 sink 流出
-    next.accepted();
-    void this.driveTurn(child);
+    next.accepted?.();
+    void this.driveTurn(child).catch((error) => {
+      this.emit({
+        kind: 'error',
+        message: `跟读 Codex 回合时出错：${error instanceof Error ? error.message : String(error)}`,
+        detail: 'drive_turn_failed',
+      });
+    });
   }
 
   /**
@@ -324,8 +359,6 @@ class CodexSession implements AgentSession {
    */
   private spawnTurn(text: string): ChildProcess {
     const firstTurnOfThisProcess = this.turnCount === 0;
-    this.turnCount += 1;
-
     if (firstTurnOfThisProcess) this.notifyDegradations();
 
     const resuming = this.established && this.threadIdValue !== null;
@@ -353,11 +386,6 @@ class CodexSession implements AgentSession {
     }
     // 新会话则**省略** prompt 位——实测缺省即从 stdin 读。两条路径都只用实测过的写法。
 
-    this.config.onLog?.(
-      `拉起 Codex：cwd=${this.spec.cwd} 第 ${this.turnCount} 回合` +
-        (resuming ? `（resume ${this.threadIdValue}）` : '（新会话）'),
-    );
-
     const child = spawnCli({
       command: this.config.command,
       args: [...this.config.commandArgs, ...args],
@@ -367,6 +395,17 @@ class CodexSession implements AgentSession {
       env: this.config.env,
       installHint: INSTALL_HINT,
     });
+
+    // **进程真的起来了才算一个回合。** 早一行加的话，首条消息若因 CLI 被卸载而
+    // spawn 失败，turnCount 就已经是 1 了；下一条消息的 firstTurnOfThisProcess 变成
+    // false，而此时又还没拿到 thread id（resuming 也是 false）——于是开出一个
+    // **没有平台协议层**的新会话，Worker 从此不知道要 ack、要写 result.md、要 submit。
+    this.turnCount += 1;
+
+    this.config.onLog?.(
+      `拉起 Codex：cwd=${this.spec.cwd} 第 ${this.turnCount} 回合` +
+        (resuming ? `（resume ${this.threadIdValue}）` : '（新会话）'),
+    );
 
     // 平台协议层（SPEC §9.2）：Codex 没有 --append-system-prompt，只能拼进首个回合的
     // prompt。判据是"这段会话是不是新开的"而**不是**"这个进程是不是第一次起"——
@@ -412,17 +451,24 @@ class CodexSession implements AgentSession {
   /** 跟完一个回合：读流、等退出、判定这是"正常收尾"还是"会话挂了"。 */
   private async driveTurn(child: ChildProcess): Promise<void> {
     const startedAt = Date.now();
+    /**
+     * 见过回合终结行（`turn.completed` / `turn.failed`）没有——它才是"回合跑完了"的
+     * 权威判据。由归一化器**显式回调**告知，不从事件 kind 反推：`rate_limit` 既可能
+     * 由终结行产出，也可能来自回合中途的一条错误行，反推会把中途的额度告警当成收尾，
+     * 之后进程真崩了却被判成"正常结束"，`exited` 永不兑现。
+     */
+    let sawTerminal = false;
     const normalize = createCodexNormalizer({
-      turnMeta: () => ({ durationMs: Date.now() - startedAt, numTurns: this.turnCount }),
+      turnDurationMs: () => Date.now() - startedAt,
+      onTurnTerminal: () => {
+        sawTerminal = true;
+      },
     });
     const split = createLineSplitter();
-    /** 见过终结事件（turn.completed / turn.failed）没有——它才是"回合跑完了"的权威判据 */
-    let sawTerminal = false;
 
     const handleLine = (line: string): void => {
       for (const event of normalize(line)) {
         if (event.kind === 'session') this.threadIdValue = event.sessionId;
-        if (event.kind === 'turn_end' || event.kind === 'rate_limit') sawTerminal = true;
         this.emit(event);
       }
     };
@@ -447,6 +493,9 @@ class CodexSession implements AgentSession {
 
     this.child = null;
     this.running = false;
+    // stop() 也要报真实的退出码：往事件日志里写死 code=0 等于说"它干净地退了"，
+    // 而实际可能是被强杀的。日志说谎比日志缺失更贵。
+    this.lastExit = exit;
 
     if (this.stopping || this.settled) return;
 
@@ -476,12 +525,25 @@ class CodexSession implements AgentSession {
   private resolveExitOnce(exit: SessionExit): void {
     if (this.settled) return;
     this.settled = true;
-    // 队列里没跑的消息不能默默消失：调用方还在等这个 promise
+    // 队列里没跑的消息不能默默消失。队首那条还有人等着 promise，直接拒绝；
+    // 其余的早就"入队即受理"了，只能经事件日志说出来——否则就是一批被静默吃掉的派单。
     const dropped = this.pending.splice(0, this.pending.length);
+    let silentlyDropped = 0;
     for (const item of dropped) {
-      item.rejected(
-        new CoagentError('precondition_failed', `Agent ${this.agentId} 的 Codex 会话已结束，排队中的消息未能投递`),
-      );
+      if (item.rejected !== undefined) {
+        item.rejected(
+          new CoagentError('precondition_failed', `Agent ${this.agentId} 的 Codex 会话已结束，排队中的消息未能投递`),
+        );
+      } else {
+        silentlyDropped += 1;
+      }
+    }
+    if (silentlyDropped > 0) {
+      this.emit({
+        kind: 'error',
+        message: `Codex 会话结束时还有 ${silentlyDropped} 条已受理的消息没来得及投递，它们不会被自动重投。`,
+        detail: 'queued_messages_dropped',
+      });
     }
     this.resolveExit(exit);
   }
@@ -497,30 +559,51 @@ class CodexSession implements AgentSession {
     if (this.settled) return this.exited;
     this.stopping = true;
 
-    const child = this.child;
-    if (child === null) {
-      this.resolveExitOnce({ code: 0, signal: null, intentional: true, stderrTail: this.stderrTail.trim() });
+    const finish = (): Promise<SessionExit> => {
+      this.child = null;
+      this.resolveExitOnce({
+        // 报**真实**的退出码（没起过进程时是 null）。写死 0 等于在事件日志里说
+        // "它干净地退了"，而它可能是被强杀的——日志说谎比日志缺失更贵。
+        code: this.lastExit?.code ?? null,
+        signal: this.lastExit?.signal ?? null,
+        intentional: true,
+        stderrTail: this.stderrTail.trim(),
+      });
       return this.exited;
-    }
+    };
+
+    const child = this.child;
+    if (child === null) return finish();
 
     const closed = new Promise<void>((resolve) => child.on('close', () => resolve()));
     const graceMs = options.timeoutMs ?? DEFAULT_STOP_GRACE_MS;
-    const raced = await Promise.race([
-      closed.then(() => 'closed' as const),
-      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), graceMs)),
-    ]);
 
-    if (raced === 'timeout') {
+    if ((await raceWithTimeout(closed, graceMs)) === 'timeout') {
       killProcessTree(child);
-      await Promise.race([
-        closed,
-        new Promise<void>((resolve) => setTimeout(resolve, 2000)),
-      ]);
+      await raceWithTimeout(closed, KILL_GRACE_MS);
     }
+    return finish();
+  }
+}
 
-    this.child = null;
-    this.resolveExitOnce({ code: 0, signal: null, intentional: true, stderrTail: this.stderrTail.trim() });
-    return this.exited;
+/**
+ * 等一个 promise，超时就返回 'timeout'——**并且把定时器清掉**。
+ *
+ * 裸写 `Promise.race([p, new Promise(r => setTimeout(r, ms))])` 的问题是：p 先赢时
+ * 那个定时器还挂在事件循环上。每个 Agent 停一次就吊住若干秒，`coagent daemon stop`
+ * 要为此白等。
+ */
+async function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<'done' | 'timeout'> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise.then(() => 'done' as const),
+      new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -627,6 +710,10 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): CliAdapte
         platform: process.platform,
         windowsSandbox,
       });
+      // 降级要在**建 Agent 那一刻**就出现在守护进程日志里。归一化的 error 事件要等
+      // 第一条消息才发（见 notifyDegradations），而做"要不要建这个 Codex Worker"
+      // 这个决定的人，正是在这一刻。
+      if (permission.degradation !== null) options.onLog?.(permission.degradation);
 
       return new CodexSession(spec, sink, {
         command,

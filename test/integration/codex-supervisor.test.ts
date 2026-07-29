@@ -126,6 +126,21 @@ describe('Codex 落进内核：事件与 Claude 同构，退化路径对上层�
     assert.equal(sessionEvent.payload.vendor, 'codex', '11 号票按厂商分池冻结全靠它');
   });
 
+  it('Windows 上的沙箱降级真的进了事件日志（SPEC §2 约束 1：降级不许静默）', { skip: process.platform !== 'win32' }, async () => {
+    supervisor = buildSupervisor();
+    const agent = await supervisor.create({ name: 'cx-sandbox', vendor: 'codex', cwd: workDir });
+
+    await supervisor.send(agent.id, { text: '干活' });
+    const events = await waitForEvents(
+      (e) => e.some((x) => x.type === AGENT_EVENT_TYPES.error && x.payload.detail === 'sandbox_unavailable_on_platform'),
+      '沙箱降级的错误事件',
+    );
+    const degraded = events.find((e) => e.payload.detail === 'sandbox_unavailable_on_platform')!;
+    assert.equal(degraded.agentId, agent.id);
+    assert.equal(degraded.payload.vendor, 'codex');
+    assert.match(String(degraded.payload.message), /worktree|隔离/);
+  });
+
   it('会话 id 由 CLI 报出来后落库，休眠再唤醒时用它 resume（SPEC §2 约束 4、§6）', async () => {
     supervisor = buildSupervisor();
     const agent = await supervisor.create({ name: 'cx2', vendor: 'codex', cwd: workDir });

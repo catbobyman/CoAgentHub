@@ -67,14 +67,51 @@ describe('Codex 归一化：会话与回合', () => {
     assert.match(String(end.text), /model not supported/);
   });
 
-  it('回合号与时长由适配器计（Codex 事件流不给），如实填进 turn_end', () => {
-    const normalize = createCodexNormalizer({ turnMeta: () => ({ durationMs: 1234, numTurns: 7 }) });
+  it('时长由适配器计（Codex 事件流不给）；numTurns 没有对应物就留 null', () => {
+    const normalize = createCodexNormalizer({ turnDurationMs: () => 1234 });
     const events = normalize('{"type":"turn.completed","usage":{}}');
     const end = events[0];
     assert.equal(end?.kind, 'turn_end');
     if (end?.kind !== 'turn_end') return;
     assert.equal(end.durationMs, 1234);
-    assert.equal(end.numTurns, 7);
+    // Claude 的 num_turns 是"一次 run 里的模型回合数"，Codex 没有这个概念。
+    // 拿别的数去填同名字段，会让跨厂商统计静默算错。
+    assert.equal(end.numTurns, null);
+  });
+
+  /**
+   * 适配器靠"见没见过回合终结行"判断进程退出是收尾还是崩了。这个判据**不能**从
+   * 归一化事件的 kind 反推：`rate_limit` 既可能由 `turn.failed` 产出（是终结），
+   * 也可能来自回合中途的一条错误行（不是终结）。反推的后果是：中途报一次额度告警，
+   * 之后进程真崩了却被当成"正常结束"，`exited` 永不兑现，监督者从此不知道它没了。
+   */
+  describe('回合终结的判据由显式回调给出，不靠事件 kind 反推', () => {
+    function terminals(lines: string[]): boolean[] {
+      const seen: boolean[] = [];
+      const normalize = createCodexNormalizer({ onTurnTerminal: (ok) => seen.push(ok) });
+      for (const line of lines) normalize(line);
+      return seen;
+    }
+
+    it('turn.completed / turn.failed 才回调', () => {
+      assert.deepEqual(terminals(['{"type":"turn.completed","usage":{}}']), [true]);
+      assert.deepEqual(terminals(['{"type":"turn.failed","error":{"message":"x"}}']), [false]);
+    });
+
+    it('turn.failed 命中额度时产出 rate_limit，但仍然是回合终结', () => {
+      assert.deepEqual(
+        terminals(['{"type":"turn.failed","error":{"message":"You\'ve hit your usage limit."}}']),
+        [false],
+      );
+    });
+
+    it('回合中途的错误行产出 rate_limit，但**不是**回合终结', () => {
+      assert.deepEqual(terminals(['{"type":"error","message":"429 too many requests"}']), []);
+      assert.deepEqual(
+        terminals(['{"type":"item.completed","item":{"id":"i0","type":"error","message":"rate limit"}}']),
+        [],
+      );
+    });
   });
 });
 

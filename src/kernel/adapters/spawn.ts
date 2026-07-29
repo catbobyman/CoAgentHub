@@ -237,9 +237,15 @@ export function execCli(options: {
     });
     child.stdin?.end();
 
+    // 超时要能与"跑完了但退出码非 0"区分开：两者的排查方向完全不同
+    // （前者是 CLI 卡住/网络问题，后者是命令本身不认），而杀掉之后从 close 拿到的
+    // 退出码长得一模一样。
+    let timedOut = false;
+    const timeoutMs = options.timeoutMs ?? 20_000;
     const timer = setTimeout(() => {
+      timedOut = true;
       killProcessTree(child);
-    }, options.timeoutMs ?? 20_000);
+    }, timeoutMs);
 
     child.on('error', (error) => {
       clearTimeout(timer);
@@ -247,6 +253,10 @@ export function execCli(options: {
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      if (timedOut) {
+        reject(new Error(`执行超时（${timeoutMs}ms）后已终止`));
+        return;
+      }
       resolve({ code, stdout, stderr });
     });
   });
@@ -265,23 +275,23 @@ export function execCli(options: {
  * Windows 上用 `taskkill /pid <pid> /T`（/T = 连同子孙）；POSIX 上进程组不可用时
  * 退回单进程信号——POSIX 上的 CLI 是直接 exec 的，没有垫片这一层。
  */
-export function killProcessTree(child: ChildProcess, options: { force?: boolean } = {}): void {
+export function killProcessTree(child: ChildProcess): void {
   const pid = child.pid;
-  if (pid === undefined) return;
+  // 已经退了就别再对这个 pid 动手：pid 会被系统回收，晚一步的 taskkill /T
+  // 有可能打在一个刚好复用了同一个号的无关进程上
+  if (pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
 
   if (process.platform === 'win32') {
-    const args = ['/pid', String(pid), '/T'];
     // 控制台程序不响应 WM_CLOSE，不加 /F 的 taskkill 对它们等于没发生
-    if (options.force !== false) args.push('/F');
-    try {
-      const killer = spawn('taskkill', args, { windowsHide: true, stdio: 'ignore' });
-      // taskkill 自己失败（进程已经没了）不该把内核带崩
-      killer.on('error', () => undefined);
-    } catch {
-      child.kill('SIGKILL');
-    }
+    const args = ['/pid', String(pid), '/T', '/F'];
+    const killer = spawn('taskkill', args, { windowsHide: true, stdio: 'ignore' });
+    // taskkill 起不来（PATH 被改坏、系统精简版）时 spawn **不会同步抛**，
+    // 只发一个异步 error 事件。吞掉它就等于"停机成功了，但那个还在烧订阅额度的
+    // CLI 进程仍然活着"——这正是本函数存在的理由。所以这里必须退回单进程强杀，
+    // 至少把我们直接持有的那个 pid 干掉。
+    killer.on('error', () => child.kill('SIGKILL'));
     return;
   }
 
-  child.kill(options.force === false ? 'SIGTERM' : 'SIGKILL');
+  child.kill('SIGKILL');
 }
