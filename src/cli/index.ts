@@ -62,6 +62,19 @@ function daemonSummaryFields(state: DaemonState, uptimeSec?: number): Field[] {
 }
 
 /**
+ * 内核替用户做过的决定，附在摘要之后。
+ *
+ * 单独成块而不是塞进字段表：这些是整句的解释（"你配的端口被系统保留了，
+ * 已改用 45432 并写回配置"），压进 `标签  值` 的两列里会被截得看不懂。
+ * 不显示它的话，用户看到的就只是一个与自己配置对不上的端口，且毫无线索。
+ */
+function daemonNoticeBlock(state: DaemonState): string {
+  const notices = state.notices ?? [];
+  if (notices.length === 0) return '';
+  return `\n\n本次启动内核替你做了这些决定：\n${notices.map((n) => `  · ${n}`).join('\n')}`;
+}
+
+/**
  * 保证守护进程在跑，并给出访问内核的客户端。
  *
  * 所有需要访问内核的命令都从这里拿客户端——命令处理器里不该再各写一遍
@@ -206,9 +219,12 @@ function registerDaemonCommands(program: Command): void {
             pgContainer: state.pgContainer,
             pgUrl: state.pgUrl,
             pgStorage: state.pgStorage ?? null,
+            notices: state.notices ?? [],
             logFile: state.logFile,
           },
-          () => `守护进程：运行中\n${formatFields(daemonSummaryFields(state, probe.health?.uptimeSec))}`,
+          () =>
+            `守护进程：运行中\n${formatFields(daemonSummaryFields(state, probe.health?.uptimeSec))}` +
+            daemonNoticeBlock(state),
           out,
         );
         return EXIT_OK;
@@ -287,9 +303,18 @@ async function startOrReuseDaemon(
   });
 
   printResult(
-    { started: true, alreadyRunning: false, pid: state.pid, host: state.host, port: state.port },
+    {
+      started: true,
+      alreadyRunning: false,
+      pid: state.pid,
+      host: state.host,
+      port: state.port,
+      // 脚本也要拿得到：--json 的使用者同样需要知道端口被换过、容器被重建过
+      notices: state.notices ?? [],
+    },
     () =>
-      `守护进程已启动（pid ${state.pid}）。\n${formatFields(daemonSummaryFields(state))}`,
+      `守护进程已启动（pid ${state.pid}）。\n${formatFields(daemonSummaryFields(state))}` +
+      daemonNoticeBlock(state),
     out,
   );
   return { state, exitCode: EXIT_OK };

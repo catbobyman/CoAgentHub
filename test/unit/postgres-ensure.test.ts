@@ -62,6 +62,8 @@ function volumeMount(name: string): Array<Record<string, unknown>> {
 interface FakeDockerOptions {
   /** `docker run` 抛这个错（模拟端口绑不上、名字冲突等） */
   runFailure?: { stderr: string; leavesContainer: boolean };
+  /** `docker rm` 以非零退出码失败，stderr 是这段（allowFailure 下不抛错，只回退出码） */
+  rmFails?: string;
 }
 
 function makeDocker(initial: FakeContainer | null, options: FakeDockerOptions = {}) {
@@ -98,6 +100,9 @@ function makeDocker(initial: FakeContainer | null, options: FakeDockerOptions = 
     }
 
     if (cmd === 'rm') {
+      if (options.rmFails !== undefined) {
+        return { stdout: '', stderr: options.rmFails, exitCode: 1 };
+      }
       container = null;
       return ok();
     }
@@ -268,7 +273,7 @@ describe('ensurePostgres：容器复用与重建（缺陷 2）', () => {
     const result = await ensurePostgres({ ...baseOptions(), run: docker.run });
 
     assert.equal(result.created, false);
-    assert.equal(result.recreated, null);
+    assert.equal(result.recreateReason, null);
     assert.ok(!docker.called('rm'), '幂等复用绝不能删容器');
     assert.ok(!docker.called('run'), '幂等复用绝不能重建容器');
   });
@@ -292,7 +297,7 @@ describe('ensurePostgres：容器复用与重建（缺陷 2）', () => {
 
     assert.ok(docker.called('rm', '-f', pg.containerName), '不一致的容器必须先删掉');
     assert.equal(result.created, true);
-    assert.notEqual(result.recreated, null, '重建的理由要带回给调用方');
+    assert.notEqual(result.recreateReason, null, '重建的理由要带回给调用方');
     assert.equal(docker.container?.hostPort, 45432, '新容器要绑用户要的那个端口');
     assert.equal(result.postgres.hostPort, 45432);
 
@@ -426,17 +431,69 @@ describe('ensurePostgres：端口自动避让（缺陷 1 接线）', () => {
     assert.ok(!/自动改用/.test(logs.join('\n')));
   });
 
-  it('没有写回钩子时（端口来自环境变量）如实说明本次只是临时生效', async () => {
+  it('没有写回钩子时如实说明本次只是临时生效，原因用调用方给的那句（不自己猜）', async () => {
     const docker = makeDocker(null);
     const logs: string[] = [];
+    const result = await ensurePostgres({
+      ...baseOptions(),
+      probePort: probeWith([55432]),
+      persistSkipNotice: '端口由环境变量 COAGENTHUB_PG_PORT 钉死',
+      run: docker.run,
+      log: (m) => logs.push(m),
+    });
+    assert.equal(result.hostPortChange?.persisted, false);
+    assert.match(logs.join('\n'), /临时生效/);
+    assert.match(logs.join('\n'), /COAGENTHUB_PG_PORT/);
+  });
+
+  it('不给原因就不编一个：只说"没有写回途径"，不假称端口来自环境变量', async () => {
+    const docker = makeDocker(null);
+    const logs: string[] = [];
+    await ensurePostgres({
+      ...baseOptions(),
+      probePort: probeWith([55432]),
+      run: docker.run,
+      log: (m) => logs.push(m),
+    });
+    assert.ok(
+      !/COAGENTHUB_PG_PORT/.test(logs.join('\n')),
+      'ensurePostgres 无从知道端口从哪来，猜一个说出来就是对用户撒谎',
+    );
+  });
+
+  /**
+   * 回归：端口被环境变量钉死（因而避让结果不写回配置）时，每次启动都会重建容器。
+   *
+   * 链条是：配置端口 P 不可用 → 避让到 X 建容器 → 不写回 → 下次启动配置仍是 P，
+   * 而容器在 X 上 → 判为"端口不一致" → 删掉重建。启动一次一个样，
+   * 正是这张票要根除的症状，只是换了个形态。
+   */
+  it('配置端口仍不可用、而容器上的端口可用时，采纳容器的端口而不是每次都重建', async () => {
+    const docker = makeDocker({
+      running: true,
+      hostIp: '127.0.0.1',
+      hostPort: 45432,
+      mounts: bindMount(pgdataDir),
+    });
+    const logs: string[] = [];
+
+    // 配置（来自环境变量）仍写着不可用的 55432
     const result = await ensurePostgres({
       ...baseOptions(),
       probePort: probeWith([55432]),
       run: docker.run,
       log: (m) => logs.push(m),
     });
-    assert.equal(result.hostPortChange?.persisted, false);
-    assert.match(logs.join('\n'), /本次|临时/);
+
+    assert.equal(result.created, false, '不该重建：容器上的 45432 本来就是上次避让的结果');
+    assert.ok(!docker.called('rm'), '不该删容器');
+    assert.equal(result.postgres.hostPort, 45432);
+    assert.match(result.postgres.connectionString, /:45432\//);
+    assert.equal(result.hostPortChange?.to, 45432);
+
+    const said = logs.join('\n');
+    assert.match(said, /55432/, '要说配置里那个端口为什么用不了');
+    assert.match(said, /45432/, '要说这次实际用的是哪个');
   });
 });
 
@@ -496,6 +553,34 @@ describe('ensurePostgres：创建失败即清理，不留孤儿（缺陷 3）', 
 
     await assert.rejects(() => ensurePostgres({ ...baseOptions(), run: docker.run }));
     assert.ok(!docker.called('rm'), '别人的容器绝不能被我们删掉');
+  });
+
+  /**
+   * 回归：`docker rm -f` 失败时若放它过去，接下来的 `docker run` 会撞容器名冲突，
+   * 而名字冲突恰好是唯一不做清理的分支——用户拿到一句原始英文，外加一个仍然挡路的
+   * 旧容器。删不掉必须当场停下并说清怎么手工处理。
+   */
+  it('删旧容器失败时当场停下并给出手工处理办法，不带着一个删不掉的容器往下走', async () => {
+    const docker = makeDocker(
+      { running: true, hostIp: '127.0.0.1', hostPort: 55432, mounts: bindMount(pgdataDir) },
+      { rmFails: 'Error response from daemon: cannot remove container: device or resource busy' },
+    );
+
+    await assert.rejects(
+      () =>
+        ensurePostgres({
+          ...baseOptions(),
+          postgres: withPgHostPort(BASE, 45432),
+          run: docker.run,
+        }),
+      (error: CoagentError) => {
+        assert.equal(error.code, 'precondition_failed');
+        assert.match(error.message, /docker rm -f coagenthub-test-unit-pg/, '要给一条能照抄的命令');
+        assert.match(error.message, /数据/, '要安抚：数据不在容器里');
+        return true;
+      },
+    );
+    assert.ok(!docker.called('run'), '删不掉就绝不能往下建，那只会撞名字冲突');
   });
 
   it('容器起来了但迟迟不可用 → 同样清理干净后再抛错', async () => {

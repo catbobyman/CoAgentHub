@@ -150,7 +150,9 @@ describe('端口自动避让（缺陷 1 的修复）', () => {
     });
     assert.equal(result.port, 55432);
     assert.equal(result.changed, false);
-    assert.equal(result.notice, null, '没换端口就不该有"我给你换了"的噪声');
+    // 判别联合：没换端口时压根没有 notice 字段可读，也就没法出现
+    // `resolution.notice ?? ''` 那种"用空串顶掉一句本该有的话"的兜底
+    assert.ok(!('notice' in result), '没换端口就不该有"我给你换了"的噪声');
   });
 
   it('落在系统保留区间时换到**动态端口区间之外**——否则下次重启又要换一次', async () => {
@@ -160,7 +162,7 @@ describe('端口自动避让（缺陷 1 的修复）', () => {
       system: system(reserved),
     });
 
-    assert.equal(result.changed, true);
+    assert.ok(result.changed);
     assert.equal(result.reason, 'reserved');
     assert.ok(
       result.port < DEFAULT_DYNAMIC_PORT_START,
@@ -176,7 +178,8 @@ describe('端口自动避让（缺陷 1 的修复）', () => {
       probe: fakeProbe(reserved),
       system: system(reserved),
     });
-    const notice = result.notice ?? '';
+    assert.ok(result.changed);
+    const notice = result.notice;
     assert.match(notice, /55432/, '要说原端口');
     assert.match(notice, new RegExp(String(result.port)), '要说换到了哪个端口');
     assert.match(notice, /55373-55472/, '要说清是哪一段被系统保留了');
@@ -189,10 +192,10 @@ describe('端口自动避让（缺陷 1 的修复）', () => {
       probe: fakeProbe([], [45432]),
       system: system([]),
     });
-    assert.equal(result.changed, true);
+    assert.ok(result.changed);
     assert.equal(result.reason, 'in-use');
     assert.equal(result.port, 45433, '占用是暂时的，隔壁端口就行');
-    assert.match(result.notice ?? '', /占用/);
+    assert.match(result.notice, /占用/);
   });
 
   it('候选端口也在保留区间里时继续往下找，直到找到真正可用的', async () => {

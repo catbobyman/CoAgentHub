@@ -265,7 +265,7 @@ describe('真 Docker PostgreSQL 容器托管 (01 票核心验收项)', { skip: f
     });
 
     assert.equal(result.created, true, '端口对不上的容器必须被重建');
-    assert.notEqual(result.recreated, null, '重建的理由要带回给调用方');
+    assert.notEqual(result.recreateReason, null, '重建的理由要带回给调用方');
     assert.match(logs.join('\n'), /重建/, '删容器这么重的动作必须明说');
 
     const after = await runDocker(['inspect', '-f', '{{.Id}}', CONTAINER]);

@@ -135,6 +135,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
 
   let pgContainer: string | null = null;
   let pgStorage: { mode: 'bind' | 'volume'; source: string } | null = null;
+  /** 本次启动里内核替用户做的决定，会写进 daemon.json 并由 CLI 转述 */
+  const startupNotices: string[] = [];
   // 空串必须等同于"没给"：环境变量在 shell / CI / docker-compose 里经常是空值而非未定义，
   // 而 `?? ` 只挡 null/undefined。此前这里用 ?? 取连接串、却用真值判断选分支，
   // 结果是"走 Docker 托管容器，却拿空连接串去连"——pg 退化成连 Unix socket，
@@ -154,15 +156,25 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       postgres: config.postgres,
       pgdataDir: config.paths.pgdata,
       configFile: config.paths.configFile,
-      // 端口被环境变量钉死时不写回：写了也会被环境变量盖掉，只会制造假象
+      // 端口被环境变量钉死时不写回：写了也会被环境变量盖掉，只会制造假象。
+      // 原因由这里给——docker 那一层无从知道端口是从哪来的，猜一个说出来就是撒谎。
       ...(portPinnedByEnv
-        ? {}
+        ? { persistSkipNotice: '端口由环境变量 COAGENTHUB_PG_PORT 钉死，写回配置文件也会被它盖掉' }
         : { persistHostPort: (port: number) => persistPgHostPort(config.paths, port) }),
       log: (message) => logger.info(message),
     });
     postgres = result.postgres;
     pgContainer = result.containerName;
     pgStorage = { mode: result.storage.mode, source: result.storage.source };
+    // 内核替用户做的决定要一路带到 CLI 输出上。只写日志等于没说：日志文件用户不会去看，
+    // 而"配置写着 A、实际跑在 B"正需要这句话来解释。
+    if (result.hostPortChange !== null) startupNotices.push(result.hostPortChange.notice);
+    if (result.recreateReason !== null) {
+      startupNotices.push(
+        `已重建 PostgreSQL 容器 ${result.containerName}：${result.recreateReason}。` +
+          `数据目录（${result.storage.source}）未动，库里的数据不受影响。`,
+      );
+    }
     logger.info(
       result.created
         ? `PostgreSQL 容器 ${result.containerName} 创建完成`
@@ -377,6 +389,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       pgContainer,
       pgUrl: externalPostgresUrl ? '(外部 PostgreSQL)' : postgres.displayUrl,
       pgStorage,
+      ...(startupNotices.length > 0 ? { notices: startupNotices } : {}),
       logFile: config.paths.daemonLogFile,
     });
 

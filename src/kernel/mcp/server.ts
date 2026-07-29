@@ -2,7 +2,6 @@ import type { Express, Request, Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/errors.js';
-import { installChineseZodMessages } from '../../shared/zod-i18n.js';
 import { VERSION } from '../../shared/version.js';
 import type { AgentStore } from '../agents/store.js';
 import type { ProjectService } from '../projects/service.js';
@@ -59,11 +58,6 @@ async function handleMcpRequest(
     res.status(error.httpStatus).json(toErrorPayload(error));
     return;
   }
-
-  // 工具入参由 MCP SDK 自己拿我们声明的 zod schema 去 parse，报错直接回给模型，
-  // 我们插不进去——只能把中文映射装成 zod 的全局默认。REST/WS 那一路不依赖这个开关，
-  // 它在 parseOrThrow 里显式传 errorMap。
-  installChineseZodMessages();
 
   const server = new McpServer(
     { name: MCP_SERVER_NAME, version: VERSION },

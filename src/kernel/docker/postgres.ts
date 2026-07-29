@@ -3,8 +3,10 @@ import { runDocker, assertDockerAvailable, type DockerRunner } from './docker-cl
 import {
   isContainerNameConflict,
   isPortBindFailure,
+  portUnavailableSummary,
   probeHostPort,
   resolveHostPort,
+  WINDOWS_PORT_TROUBLESHOOTING,
   type HostPortProbe,
   type SystemPortInfo,
 } from './host-port.js';
@@ -164,6 +166,13 @@ export interface EnsurePostgresOptions {
    * 写回 config.json 也会被环境变量盖掉，落盘只会制造"配置写着 A、实际用 B"的假象。
    */
   persistHostPort?: (port: number) => void | Promise<void>;
+  /**
+   * 没给 {@link persistHostPort} 时的原因，会原样转述给用户。
+   *
+   * 由调用方给而不是本模块猜：本模块无从知道端口是被环境变量钉死的、还是调用方
+   * 压根没打算落盘。猜一个说出来就是在对用户撒谎，而这张票整篇都在反对这件事。
+   */
+  persistSkipNotice?: string;
   /** 端口探测，测试注入 */
   probePort?: HostPortProbe;
   /** 本机端口保留信息；不给则现读（Windows 上会调 netsh） */
@@ -197,8 +206,8 @@ export interface EnsurePostgresResult {
   postgres: PostgresConfig;
   /** 端口有变动时的说明；null = 没变 */
   hostPortChange: HostPortChange | null;
-  /** 本次重建了既有容器时的原因；null = 没重建 */
-  recreated: string | null;
+  /** 本次重建了既有容器时的原因；null = 没重建。是原因文本而不是布尔——只说"重建了"没法转述给用户 */
+  recreateReason: string | null;
 }
 
 type ContainerState = 'missing' | 'running' | 'stopped';
@@ -291,7 +300,8 @@ async function inspectContainerDetails(
 
 export type ReuseDecision =
   | { action: 'reuse'; warning: string | null }
-  | { action: 'recreate'; reason: string };
+  /** cause 区分两类不一致：端口对不上还有救（也许该反过来采纳容器的端口），绑错地址没得商量 */
+  | { action: 'recreate'; cause: 'port-mismatch' | 'bind-address'; reason: string };
 
 /**
  * 既有容器还能不能直接用（22 号票缺陷 2）。
@@ -321,6 +331,7 @@ export function decideContainerReuse(
   if (found.hostPort !== pg.hostPort) {
     return {
       action: 'recreate',
+      cause: 'port-mismatch',
       reason:
         `既有容器 ${pg.containerName} 把数据库映射在宿主端口 ${found.hostPort} 上，` +
         `而当前配置要求的是 ${pg.hostPort}`,
@@ -330,6 +341,7 @@ export function decideContainerReuse(
   if (found.hostIp !== null && found.hostIp !== '127.0.0.1') {
     return {
       action: 'recreate',
+      cause: 'bind-address',
       reason:
         `既有容器 ${pg.containerName} 把数据库端口绑在 ${found.hostIp} 上（对局域网可见），` +
         '而本平台是单机单用户的，数据库只应绑回环地址 127.0.0.1',
@@ -401,9 +413,45 @@ export async function ensurePostgres(
   const found = await inspectContainerDetails(pg.containerName, run);
   let storage = configured;
   let recreateReason: string | null = null;
+  let hostPortChange: HostPortChange | null = null;
+
+  /** 换到某个端口，并把"为什么换、写没写回"一次说清。 */
+  const moveTo = async (port: number, why: string): Promise<void> => {
+    const persist = options.persistHostPort;
+    const tail =
+      persist === undefined
+        ? `本次仅临时生效：调用方没有提供写回配置的途径${options.persistSkipNotice === undefined ? '' : `（${options.persistSkipNotice}）`}，下次启动会重新探测。`
+        : `新端口已写回${options.configFile === undefined ? '配置文件' : ` ${options.configFile}`} 的 postgres.hostPort，下次启动会直接复用它。`;
+    // notice 存**完整**那句（含写没写回），调用方要原样转述给用户，
+    // 拿半句去拼第二遍只会拼出两个版本
+    const notice = `${why}${tail}`;
+    log(notice);
+    if (persist !== undefined) await persist(port);
+    hostPortChange = { from: pg.hostPort, to: port, notice, persisted: persist !== undefined };
+    pg = withPgHostPort(pg, port);
+  };
 
   if (found.state !== 'missing') {
-    const decision = decideContainerReuse(pg, found);
+    let decision = decideContainerReuse(pg, found);
+
+    // 配置端口现在用不了、而容器上那个端口好好的：容器上的端口本来就是上一次避让的
+    // 结果，删掉重建只会把它换个地方再换回来。最典型的触发者是 COAGENTHUB_PG_PORT
+    // 钉死了一个不可用端口——钉死时避让结果不写回配置，不这么处理就会**每次启动都
+    // 重建一次容器**，而"启动一次一个样"正是这张票要根除的症状，只是换了个形态。
+    if (decision.action === 'recreate' && decision.cause === 'port-mismatch' && found.hostPort !== null) {
+      const wanted = await probePort(pg.hostPort);
+      const existingUsable =
+        found.state === 'running' || (await probePort(found.hostPort)).available;
+      if (!wanted.available && existingUsable) {
+        await moveTo(
+          found.hostPort,
+          `配置要求的宿主端口 ${pg.hostPort} 现在${portUnavailableSummary(wanted.reason ?? 'unknown')}，` +
+            `而既有容器 ${pg.containerName} 上的 ${found.hostPort} 可用——那正是上一次自动避让的结果，` +
+            '本次沿用它，不重建容器。',
+        );
+        decision = { action: 'reuse', warning: null };
+      }
+    }
 
     if (decision.action === 'reuse') {
       if (decision.warning !== null) log(decision.warning);
@@ -411,7 +459,7 @@ export async function ensurePostgres(
       if (found.state === 'running') {
         log(`PostgreSQL 容器 ${pg.containerName} 已在运行`);
         await awaitReady(pg, run);
-        return done(pg, storage, false, null, null);
+        return ensureResult({ postgres: pg, storage, created: false, hostPortChange });
       }
 
       // 停着的容器：映射与配置一致，但它停着的这段时间里端口可能被别人拿走了。
@@ -421,11 +469,11 @@ export async function ensurePostgres(
         log(`PostgreSQL 容器 ${pg.containerName} 已存在但未运行，正在启动…`);
         await run(['start', pg.containerName], { timeoutMs: 60_000 });
         await awaitReady(pg, run);
-        return done(pg, storage, false, null, null);
+        return ensureResult({ postgres: pg, storage, created: false, hostPortChange });
       }
       recreateReason =
         `既有容器 ${pg.containerName} 映射的宿主端口 ${pg.hostPort} 现在已不可用` +
-        `（${probe.reason === 'in-use' ? '被本机其他程序占用' : '被系统保留'}），无法原样启动`;
+        `（${portUnavailableSummary(probe.reason ?? 'unknown')}），无法原样启动`;
     } else {
       recreateReason = decision.reason;
     }
@@ -441,7 +489,29 @@ export async function ensurePostgres(
       `${recreateReason}，将删除该容器并按当前配置重建。` +
         `数据不会丢：数据目录（${storage.source}）不动，重建后原样挂回去。`,
     );
-    await run(['rm', '-f', pg.containerName], { allowFailure: true, timeoutMs: 60_000 });
+    const removed = await run(['rm', '-f', pg.containerName], {
+      allowFailure: true,
+      timeoutMs: 60_000,
+    });
+    // 删失败必须当场停下。放它过去的话，接下来的 `docker run` 会撞上容器名冲突，
+    // 而名字冲突恰好是 createContainer **唯一不做清理**的分支——用户拿到的会是一句
+    // 原始英文，外加一个仍然挡路的旧容器。
+    if (removed.exitCode !== 0) {
+      throw new CoagentError(
+        'precondition_failed',
+        `需要重建 PostgreSQL 容器 ${pg.containerName}（原因：${recreateReason}），但删除它失败了：` +
+          `${firstLine(removed.stderr) || `docker rm 退出码 ${removed.exitCode}`}。\n` +
+          `请手工执行 \`docker rm -f ${pg.containerName}\` 后重试。` +
+          `数据在 ${storage.source}，不会随容器一起消失。`,
+        {
+          details: {
+            containerName: pg.containerName,
+            exitCode: removed.exitCode,
+            stderr: removed.stderr,
+          },
+        },
+      );
+    }
     // 刚删掉的容器可能还占着端口一瞬间。只有它**在跑**时才需要等——停着的容器本来
     // 就没占端口，等下去只会白白拖慢启动。
     if (found.state === 'running' && found.hostPort === pg.hostPort) {
@@ -455,26 +525,7 @@ export async function ensurePostgres(
     ...(options.system !== undefined ? { system: options.system } : {}),
     ...(options.configFile !== undefined ? { configFile: options.configFile } : {}),
   });
-
-  let hostPortChange: HostPortChange | null = null;
-  if (resolution.changed) {
-    const persist = options.persistHostPort;
-    pg = withPgHostPort(pg, resolution.port);
-    log(
-      `${resolution.notice ?? ''}${
-        persist === undefined
-          ? `本次仅临时生效——端口来自环境变量 COAGENTHUB_PG_PORT，写回配置文件也会被它盖掉。`
-          : `新端口已写回${options.configFile === undefined ? '配置文件' : ` ${options.configFile}`} 的 postgres.hostPort，下次启动会直接复用它。`
-      }`,
-    );
-    if (persist !== undefined) await persist(resolution.port);
-    hostPortChange = {
-      from: resolution.requested,
-      to: resolution.port,
-      notice: resolution.notice ?? '',
-      persisted: persist !== undefined,
-    };
-  }
+  if (resolution.changed) await moveTo(resolution.port, resolution.notice);
 
   log(storage.reason);
   await ensureImage(pg.image, { run, log });
@@ -502,12 +553,18 @@ export async function ensurePostgres(
       };
       log(fallback.reason);
       await createContainer(pg, fallback, run, awaitReady, options.configFile);
-      return done(pg, fallback, true, hostPortChange, recreateReason);
+      return ensureResult({
+        postgres: pg,
+        storage: fallback,
+        created: true,
+        hostPortChange,
+        recreateReason,
+      });
     }
     throw error;
   }
 
-  return done(pg, storage, true, hostPortChange, recreateReason);
+  return ensureResult({ postgres: pg, storage, created: true, hostPortChange, recreateReason });
 }
 
 /**
@@ -531,21 +588,27 @@ async function waitForPortRelease(
   }
 }
 
-function done(
-  postgres: PostgresConfig,
-  storage: ResolvedPgStorage,
-  created: boolean,
-  hostPortChange: HostPortChange | null,
-  recreated: string | null,
-): EnsurePostgresResult {
+/** 拼返回值。容器名恒等于配置里的那个，不必让每个 return 各写一遍。 */
+function ensureResult(parts: {
+  postgres: PostgresConfig;
+  storage: ResolvedPgStorage;
+  created: boolean;
+  hostPortChange: HostPortChange | null;
+  recreateReason?: string | null;
+}): EnsurePostgresResult {
   return {
-    storage,
-    created,
-    containerName: postgres.containerName,
-    postgres,
-    hostPortChange,
-    recreated,
+    storage: parts.storage,
+    created: parts.created,
+    containerName: parts.postgres.containerName,
+    postgres: parts.postgres,
+    hostPortChange: parts.hostPortChange,
+    recreateReason: parts.recreateReason ?? null,
   };
+}
+
+/** 取多行输出的第一行非空内容，用于把 docker 的原始报错压成一句。 */
+function firstLine(text: string): string {
+  return text.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? '';
 }
 
 /**
@@ -621,9 +684,7 @@ function translateCreateFailure(
       `处理办法：\n` +
       `  1. 直接重试一次 \`coagent daemon start\`——内核会重新探测并自动避让；\n` +
       `  2. 想固定用某个端口，就把它写进 ${configFile ?? '~/.coagenthub/config.json'} 的 \`postgres.hostPort\`；\n` +
-      `  3. Windows 上可用 \`netsh interface ipv4 show excludedportrange protocol=tcp\` ` +
-      `查看被系统保留的端口区间——这些区间由 Hyper-V / WSL2 动态保留、每次重启都会变，` +
-      `挑一个落在区间之外、且小于动态端口区间起点（默认 49152）的端口最稳妥。`,
+      `  3. Windows 上：${WINDOWS_PORT_TROUBLESHOOTING}`,
     {
       details: { containerName: pg.containerName, hostPort: pg.hostPort, reason: 'pg_port_bind_failed' },
       cause: error,

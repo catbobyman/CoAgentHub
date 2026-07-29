@@ -3,6 +3,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { EventLog } from '../events/event-log.js';
 import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/errors.js';
+import { installChineseZodMessages } from '../../shared/zod-i18n.js';
 import { appendEventSchema, eventQuerySchema, parseOrThrow } from './schemas.js';
 import { registerAgentRoutes } from './agent-routes.js';
 import { registerProjectRoutes } from './project-routes.js';
@@ -103,6 +104,12 @@ const wrap =
 export function createApiServer(options: ApiServerOptions): ApiServer {
   const { eventLog, version } = options;
   const startedAt = Date.now();
+
+  // MCP 工具面的入参由 SDK 自己拿我们声明的 zod schema 去 parse，报错直接回给模型，
+  // 我们插不进去——只能把中文映射装成 zod 的全局默认，且只在这里装一次。
+  // REST / WS 那一路不依赖这个开关：parseOrThrow 显式传 errorMap。
+  installChineseZodMessages();
+
   const app = express();
 
   app.disable('x-powered-by');

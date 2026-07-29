@@ -139,6 +139,9 @@ export interface SystemPortInfo {
 
 const EMPTY_SYSTEM_PORT_INFO: SystemPortInfo = { excludedRanges: [], dynamicPortRange: null };
 
+/** netsh 读不到时假定的动态端口区间。 */
+const ASSUMED_DYNAMIC_PORT_RANGE: PortRange = { start: DEFAULT_DYNAMIC_PORT_START, end: 65535 };
+
 function runNetsh(args: string[]): Promise<string | null> {
   return new Promise((resolve) => {
     execFile(
@@ -169,10 +172,12 @@ export async function readSystemPortInfo(
 
   return {
     excludedRanges: excluded === null ? [] : parseExcludedPortRanges(excluded),
+    // Windows 上就算 netsh 读不出来也要给一个假定值：动态端口区间的边界决定了避让
+    // 往哪个方向找，没有它就只能就近挪一格，而那正是"每次重启换一个端口"的老路。
     dynamicPortRange:
       dynamic === null
-        ? { start: DEFAULT_DYNAMIC_PORT_START, end: 65535 }
-        : (parseDynamicPortRange(dynamic) ?? { start: DEFAULT_DYNAMIC_PORT_START, end: 65535 }),
+        ? ASSUMED_DYNAMIC_PORT_RANGE
+        : (parseDynamicPortRange(dynamic) ?? ASSUMED_DYNAMIC_PORT_RANGE),
   };
 }
 
@@ -220,19 +225,46 @@ export interface ResolveHostPortOptions {
   maxCandidates?: number;
 }
 
-export interface HostPortResolution {
-  /** 最终要用的端口 */
-  port: number;
-  /** 原始配置端口 */
-  requested: number;
-  changed: boolean;
-  /** 原端口不可用的原因；changed=false 时为 null */
-  reason: PortUnavailableReason | null;
-  /** 命中的系统保留区间（探到才有） */
-  excludedRange: PortRange | null;
-  /** 面向用户的中文说明；changed=false 时为 null */
-  notice: string | null;
+/**
+ * 避让结果。
+ *
+ * 做成判别联合而不是"一堆可空字段"：没换端口时 reason / notice / excludedRange
+ * 本来就无从谈起，留成 null 只会逼调用方写 `resolution.notice ?? ''` 这种兜底，
+ * 而"用空串顶掉一句本该有的话"正是上一轮代码审查专门清掉的形状。
+ */
+export type HostPortResolution =
+  | { changed: false; port: number; requested: number }
+  | {
+      changed: true;
+      /** 最终要用的端口 */
+      port: number;
+      /** 原始配置端口 */
+      requested: number;
+      reason: PortUnavailableReason;
+      /** 命中的系统保留区间；netsh 读不到时为 null */
+      excludedRange: PortRange | null;
+      /** 面向用户的中文说明 */
+      notice: string;
+    };
+
+/** 端口为什么用不了，一个短语。整句说明与容器复用那边的文案共用它。 */
+export function portUnavailableSummary(reason: PortUnavailableReason): string {
+  if (reason === 'reserved') return '被系统保留';
+  if (reason === 'in-use') return '被本机其他程序占用';
+  return '无法绑定';
 }
+
+/**
+ * Windows 上"我该怎么自己挑一个端口"的排障建议。
+ *
+ * 抽成常量是因为它有两个出口：避让彻底失败时（本文件），以及避让成功了但
+ * `docker run` 仍然绑不上时（docker/postgres.ts）。抄两份的话，迟早只有一处
+ * 会跟着系统行为的变化更新。
+ */
+export const WINDOWS_PORT_TROUBLESHOOTING =
+  '`netsh interface ipv4 show excludedportrange protocol=tcp` 能列出当前被系统保留的端口区间——' +
+  '这些区间由 Hyper-V / WSL2 动态保留、每次重启都会变，' +
+  `挑一个落在这些区间之外、且小于系统动态端口区间起点（默认 ${DEFAULT_DYNAMIC_PORT_START}）的端口最稳妥。`;
 
 function describeReason(
   requested: number,
@@ -247,8 +279,7 @@ function describeReason(
       '这些区间每次重启都会变，而 Docker Desktop 正是跑在 WSL2 上'
     );
   }
-  if (reason === 'in-use') return `宿主端口 ${requested} 已被本机其他程序占用`;
-  return `宿主端口 ${requested} 无法绑定`;
+  return `宿主端口 ${requested} ${portUnavailableSummary(reason)}`;
 }
 
 /**
@@ -268,28 +299,21 @@ export async function resolveHostPort(
   // 端口没问题时就走人，**不读系统信息**：那要 spawn 两次 netsh，而绝大多数启动
   // 根本用不上它——它只在真要避让时用来把话说具体、并一次跳过整段保留区间。
   const first = await probe(requested);
-  if (first.available) {
-    return {
-      port: requested,
-      requested,
-      changed: false,
-      reason: null,
-      excludedRange: null,
-      notice: null,
-    };
-  }
+  if (first.available) return { changed: false, port: requested, requested };
 
   const system = options.system ?? (await readSystemPortInfo());
   const dynamicStart = system.dynamicPortRange?.start ?? DEFAULT_DYNAMIC_PORT_START;
   const reason = first.reason ?? 'unknown';
   const excludedRange = findPortRange(requested, system.excludedRanges);
 
-  let tried = 0;
+  // 只数**真探测过**的候选。把"已知落在保留区间、直接跳过"的也计进预算的话，
+  // 撞上一段上百个端口的保留区间就会在还没试过任何一个真候选时先耗尽额度。
+  let probed = 0;
   for (const candidate of candidatePorts(requested, reason, dynamicStart)) {
-    if (tried >= maxCandidates) break;
-    tried++;
+    if (probed >= maxCandidates) break;
     // 已知的保留区间直接跳过，省掉一堆注定失败的 bind
     if (findPortRange(candidate, system.excludedRanges) !== null) continue;
+    probed++;
     const result = await probe(candidate);
     if (!result.available) continue;
 
@@ -298,9 +322,9 @@ export async function resolveHostPort(
         ? `——它在系统动态端口区间（${dynamicStart} 起）之外，不会再被系统随机征用`
         : '';
     return {
+      changed: true,
       port: candidate,
       requested,
-      changed: true,
       reason,
       excludedRange,
       notice: `${describeReason(requested, reason, excludedRange)}，已自动改用 ${candidate}${stable}。`,
@@ -309,12 +333,11 @@ export async function resolveHostPort(
 
   throw new CoagentError(
     'precondition_failed',
-    `${describeReason(requested, reason, excludedRange)}，且在 ${tried} 个候选端口里也没找到可用的替代端口。\n` +
+    `${describeReason(requested, reason, excludedRange)}，且在 ${probed} 个候选端口里也没找到可用的替代端口。\n` +
       `请手工挑一个空闲端口，写进 ${options.configFile ?? '~/.coagenthub/config.json'} 的 ` +
       '`postgres.hostPort` 字段后重试。\n' +
-      '排查提示：`netsh interface ipv4 show excludedportrange protocol=tcp` 能列出当前被系统保留的端口区间，' +
-      '挑一个落在这些区间之外、且小于系统动态端口区间起点的端口最稳妥。',
-    { details: { requested, reason, excludedRange, tried } },
+      `排查提示：${WINDOWS_PORT_TROUBLESHOOTING}`,
+    { details: { requested, reason, excludedRange, probed } },
   );
 }
 
