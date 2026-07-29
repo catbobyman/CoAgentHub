@@ -185,6 +185,10 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         resumeBackoffMs: config.agents.resumeBackoffMs,
         defaultPermission: { mode: config.agents.permissionMode },
         defaultModelByVendor: { 'claude-code': config.agents.vendors.claudeCode.model },
+        // SPEC §8.1/§8.2：spec.md、plan.md、progress/、result.md 都由 Agent 直接读写，
+        // 而它们在 ~/.coagenthub/tasks/ 下，跟 Agent 的 cwd 不是一棵树。
+        // 不放行的话 CLI 会以"安全阻断"拒掉所有任务目录的读写，Worker 干不成任何活。
+        additionalDirectories: [config.paths.tasks],
       },
       // 每个 Agent 拿到指向自己那条 URL 的 MCP 配置：端点共用，身份靠 token 区分。
       mcpConfigFor: async (agent) => {

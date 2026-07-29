@@ -84,6 +84,17 @@ describe(
   },
   () => {
     it('真实命令行被接受，真实输出被归一化，进程在回合之间存活', async () => {
+      // 未登录时跑这条是**有害**的：CLI 会在认证那一步就短路，
+      // 额度事件、工具调用、真实回合统统不出现，于是"零条 unrecognized"
+      // 之类的断言全部空转通过，把缺口盖住。历史上正是这样漏掉了
+      // rate_limit_event 归一化缺失（11 号票整张票的输入）。
+      const auth = await authStatus();
+      assert.ok(
+        auth.loggedIn,
+        '本机 claude 未登录：未登录状态下这条真实验证会空转通过并掩盖缺陷，拒绝以此充当证据。' +
+          '请先登录，或不要设 COAGENTHUB_TEST_REAL_CLAUDE=1。',
+      );
+
       const events: NormalizedEvent[] = [];
       const session = await adapter().start(
         {
@@ -122,8 +133,15 @@ describe(
         assert.equal(sessionEvent.sessionId, session.sessionId, '我们预先指定的会话 id 应被采纳');
       }
 
+      // 注意别把普通的 rate_limit 当成"回合结束"：真实输出里每回合刚开头就会播报
+      // 一条 `rate_limit_event`（status=allowed），拿它当收尾信号会让断言在
+      // 模型还没开口时就往下跑，症状是"已登录却收不到助手文本"。只有确认耗尽
+      // （exhausted）才是真的没有后文了。
       await waitFor(
-        (e) => e.kind === 'turn_end' || e.kind === 'error' || e.kind === 'rate_limit',
+        (e) =>
+          e.kind === 'turn_end' ||
+          e.kind === 'error' ||
+          (e.kind === 'rate_limit' && e.exhausted),
         '回合收尾',
       );
       assert.equal(
@@ -133,15 +151,39 @@ describe(
           JSON.stringify(events.filter((e) => e.kind === 'unrecognized').slice(0, 3)),
       );
 
-      const { loggedIn } = await authStatus();
-      if (loggedIn) {
-        // 只有登录了才谈得上"模型真的答了话"
-        assert.ok(
-          events.some((e) => e.kind === 'text'),
-          '已登录时应当收到助手文本',
+      // 失败时必须把收到了什么一并说出来：真 CLI 的用例跑一次要花额度，
+      // 一条只说"应当收到助手文本"的断言会逼人再烧一次去看到底收到了什么。
+      const summary = (): string =>
+        JSON.stringify(
+          events.map((e) =>
+            e.kind === 'turn_end'
+              ? { kind: e.kind, ok: e.ok, reason: e.reason, text: e.text?.slice(0, 200) ?? null }
+              : e.kind === 'text' || e.kind === 'thinking'
+                ? { kind: e.kind, text: e.text.slice(0, 200) }
+                : e.kind === 'tool_use'
+                  ? { kind: e.kind, name: e.name }
+                  : e,
+          ),
         );
-        const end = events.find((e) => e.kind === 'turn_end');
-        assert.ok(end && end.kind === 'turn_end' && end.ok, '已登录时回合应当成功');
+      assert.ok(
+        events.some((e) => e.kind === 'text'),
+        `已登录时应当收到助手文本；实际收到：${summary()}`,
+      );
+      const end = events.find((e) => e.kind === 'turn_end');
+      assert.ok(
+        end && end.kind === 'turn_end' && end.ok,
+        `已登录时回合应当成功；实际收到：${summary()}`,
+      );
+
+      // 额度事件只在已登录时才出现，所以这条断言只有在登录后才有意义。
+      // 不硬性要求它出现（CLI 不保证每回合都播报），但只要出现就必须解得开——
+      // 解不开意味着 11 号票拿到的是一条什么都说明不了的空事件。
+      for (const quotaEvent of events.filter((e) => e.kind === 'rate_limit')) {
+        if (quotaEvent.kind !== 'rate_limit') continue;
+        assert.ok(
+          quotaEvent.quota != null || quotaEvent.retryAfterMs !== null,
+          `额度事件既没解析出额度快照也不是退避重试，字段可能已漂移：${JSON.stringify(quotaEvent)}`,
+        );
       }
 
       // 常驻：一个回合之后进程还活着，能接第二条

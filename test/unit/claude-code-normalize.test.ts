@@ -313,6 +313,115 @@ describe('Claude Code stream-json 归一化', () => {
       });
     });
 
+    /**
+     * 以下两条是**已登录**（Max 订阅）状态下真跑一次采集到的原始行。
+     *
+     * 未登录时它们压根不出现——这正是"未登录的真实验证具有误导性"的实例：
+     * 早先在未登录状态下测出的「零条 unrecognized」掩盖了这个缺口。
+     */
+    it('rate_limit_event → rate_limit 事件，带上 11 号票要的窗口类型/解冻时刻/超额包状态', () => {
+      // 真实原始行（字段名照抄，勿凭想象改写）：外层 rate_limit_event，内层 rate_limit_info
+      const event = one(
+        JSON.stringify({
+          type: 'rate_limit_event',
+          rate_limit_info: {
+            status: 'allowed',
+            resetsAt: 1785316800,
+            rateLimitType: 'five_hour',
+            overageStatus: 'rejected',
+            overageDisabledReason: 'out_of_credits',
+            isUsingOverage: false,
+          },
+          uuid: 'b1a0f0c2-0000-4000-8000-000000000009',
+          session_id: 's1',
+        }),
+      );
+      assert.equal(event.kind, 'rate_limit');
+      if (event.kind !== 'rate_limit') return;
+      assert.equal(event.reason, 'five_hour');
+      assert.equal(event.resetAtEpochSec, 1785316800);
+      assert.equal(event.exhausted, false, 'status=allowed 说明还能派，不该当成耗尽');
+      assert.deepEqual(event.quota, {
+        windowType: 'five_hour',
+        status: 'allowed',
+        overageStatus: 'rejected',
+        overageDisabledReason: 'out_of_credits',
+        usingOverage: false,
+      });
+    });
+
+    it('rate_limit_event 的 status=rejected → exhausted，11 号票据此冻结厂商池', () => {
+      const event = one(
+        JSON.stringify({
+          type: 'rate_limit_event',
+          rate_limit_info: {
+            status: 'rejected',
+            resetsAt: 1785316800,
+            rateLimitType: 'seven_day',
+            overageStatus: 'rejected',
+            overageDisabledReason: 'out_of_credits',
+            isUsingOverage: true,
+          },
+          session_id: 's1',
+        }),
+      );
+      assert.partialDeepStrictEqual(event, {
+        kind: 'rate_limit',
+        reason: 'seven_day',
+        exhausted: true,
+        resetAtEpochSec: 1785316800,
+      });
+    });
+
+    it('rate_limit_event 缺了 rate_limit_info → 仍不落 unrecognized，但如实报告字段缺失', () => {
+      // 厂商改字段名时要能一眼看出是"这类事件我们认得、但内容读不出来"，
+      // 而不是退化成一条什么都说明不了的 unrecognized。
+      const event = one(JSON.stringify({ type: 'rate_limit_event', session_id: 's1' }));
+      assert.partialDeepStrictEqual(event, {
+        kind: 'rate_limit',
+        reason: 'rate_limit',
+        exhausted: false,
+        resetAtEpochSec: null,
+        quota: null,
+      });
+    });
+
+    it('system/notification(stop-hook-error) → notice(error)，不再落 unrecognized', () => {
+      // 真实原始行。这条正是"Worker 的 Stop hook 出错了"的唯一可编程信号，
+      // 吞掉它等于把用户全局 hooks 造成的故障藏起来。
+      const event = one(
+        JSON.stringify({
+          type: 'system',
+          subtype: 'notification',
+          key: 'stop-hook-error',
+          text: 'Stop hook error occurred · ctrl+o to see',
+          priority: 'immediate',
+          uuid: 'b1a0f0c2-0000-4000-8000-00000000000a',
+          session_id: 's1',
+        }),
+      );
+      assert.deepEqual(event, {
+        kind: 'notice',
+        severity: 'error',
+        code: 'stop-hook-error',
+        text: 'Stop hook error occurred · ctrl+o to see',
+      });
+    });
+
+    it('普通 system/notification → notice(info)，不虚报成错误', () => {
+      const event = one(
+        JSON.stringify({
+          type: 'system',
+          subtype: 'notification',
+          key: 'new-version-available',
+          text: '有新版本可用',
+          priority: 'low',
+          session_id: 's1',
+        }),
+      );
+      assert.partialDeepStrictEqual(event, { kind: 'notice', severity: 'info', code: 'new-version-available' });
+    });
+
     it('init 的 mcp_servers 带 status，只有 connected 才算真的接上了', () => {
       // 实测：刚启动时状态是 pending，失败时是 failed。只看"名字在不在"
       // 会把"MCP 没连上"误判成"工具面已就绪"。
@@ -337,6 +446,21 @@ describe('Claude Code stream-json 归一化', () => {
   it('空行与纯空白行被忽略', () => {
     assert.deepEqual(normalizeClaudeCodeLine(''), []);
     assert.deepEqual(normalizeClaudeCodeLine('   \t '), []);
+  });
+
+  it('system/thinking_tokens 计数被丢弃（真实输出里每回合几十条，会淹掉未识别信号）', () => {
+    assert.deepEqual(
+      normalizeClaudeCodeLine(
+        JSON.stringify({
+          type: 'system',
+          subtype: 'thinking_tokens',
+          estimated_tokens: 126,
+          estimated_tokens_delta: 76,
+          session_id: 's1',
+        }),
+      ),
+      [],
+    );
   });
 
   it('stream_event 增量分片被丢弃（token 级增量不进事件日志）', () => {

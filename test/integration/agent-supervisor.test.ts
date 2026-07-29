@@ -146,6 +146,24 @@ describe('Agent 监督者：创建与对话', () => {
     assert.equal(created.agentId, agent.id, '事件必须带 agentId 投影维度，否则 watch agent:<id> 看不到');
   });
 
+  it('任务目录被放行给 CLI —— 它不在 Agent 的 cwd 这棵树下', async () => {
+    // 真 CLI 实测：不放行的话任务目录的读写会被安全阻断，Worker 读不到 spec.md、
+    // 写不出 result.md，只能回一句"我被挡住了"就收工；而平台侧只看得到
+    // "任务一直停在 assigned"，根因离症状极远。假 CLI 不带沙箱，测不出那个症状，
+    // 所以这里钉的是**参数确实传下去了**这条唯一可离线验证的事实。
+    const tasksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-sup-tasks-'));
+    try {
+      supervisor = await makeSupervisor({}, { additionalDirectories: [tasksRoot] });
+      await createAgent();
+      const record = (await waitForRecords(1))[0]!;
+      const argv: string[] = record.argv;
+      assert.ok(argv.includes('--add-dir'), `argv 里没有 --add-dir：${argv.join(' ')}`);
+      assert.equal(argv[argv.indexOf('--add-dir') + 1], tasksRoot);
+    } finally {
+      removeTempDir(tasksRoot);
+    }
+  });
+
   it('say 注入消息 → 归一化事件带 agentId 落进同一条事件日志', async () => {
     supervisor = await makeSupervisor();
     const agent = await createAgent();

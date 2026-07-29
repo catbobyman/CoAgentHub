@@ -49,10 +49,31 @@ export interface VendorCliConfig {
   /** 默认模型；null = 用 CLI 自己的默认 */
   model: string | null;
   /**
-   * 显式声明加载哪些设置来源。
+   * 显式声明加载哪些设置来源（Claude Code 的 `--setting-sources`，取值
+   * `user` / `project` / `local` 的逗号组合）。
    *
    * SPEC §2 约束 6：Claude Code 的 `--bare` 将成为 `-p` 的默认行为，届时设置、
    * MCP、hooks 都不再自动发现。显式传参是唯一不受这次翻转影响的做法。
+   *
+   * ## 默认含 `user`，意味着平台 spawn 的 Agent **会继承用户个人的全局设置**
+   *
+   * 包括 `~/.claude/settings.json` 里的 hooks、model、env、权限白名单。这是刻意的：
+   * SPEC §1.2 的产品定位是"复用各 CLI 自己的登录态"，而对**用 apiKeyHelper 取凭据**
+   * 的用户来说，凭据恰恰就写在 user 级设置里——去掉 `user` 会直接把他们的 Agent
+   * 打成认证失败。（OAuth / keychain 那一路不受本参数影响，只有 `--bare` 会切断。）
+   *
+   * 代价是真实存在的，本机实测到过一例：用户配了 11 类 hooks，其中一个 Stop hook
+   * 的 timeout 是 86400 秒。平台 spawn 的每个 Worker 都会执行它们，实测每回合
+   * 产生一条 `stop-hook-error`。这类 hook 面向的是用户自己的交互式终端，
+   * 挂在无人值守的平台 Worker 上既无意义又有挂起风险。
+   *
+   * 所以处置是**保持继承 + 让故障可见 + 留出隔离开关**，而不是默认切断：
+   *   - 可见：hook 失败经 `system/notification` 归一化成 `notice` 事件入库
+   *     （见 adapters/claude-code/normalize.ts），`coagent agent logs` 直接能看到；
+   *   - 隔离：把本项设成 `project,local`（或经 `COAGENTHUB_CLAUDE_SETTING_SOURCES`）
+   *     即可让 Worker 不再继承个人 hooks，代价是同时失去 user 级的权限白名单、
+   *     env 与 apiKeyHelper。**别用 `--safe-mode` 代替**：它会连 `--mcp-config`
+   *     之外的定制一起关掉，波及面远大于此。
    */
   settingSources: string;
 }

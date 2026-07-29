@@ -46,6 +46,18 @@ export interface SupervisorSettings {
    * 而"设了没生效且不报错"正是本项目明令禁止的失败形态。
    */
   defaultModelByVendor?: Partial<Record<string, string | null>>;
+  /**
+   * 每个 Agent 在自己 cwd 之外还必须能读写的目录（SPEC §8.1：内容落盘，Agent 直接读写）。
+   *
+   * 实际内容是任务目录根 `~/.coagenthub/tasks/`。为什么给的是**根**而不是
+   * "当前这个任务的目录"：Claude Code 的可访问目录只能在拉进程时定死，
+   * 而进程是常驻的、先于任何派单存在（SPEC §6）。逐任务收窄就得每次派单都重启
+   * Agent，既毁掉常驻形态也毁掉会话上下文。
+   *
+   * 越权访问别的任务目录由 SPEC §8.2 那条"约定 + 观察者警告"负责，
+   * 与 spec.md 的所有权执法是同一套机制——这里不是执法点。
+   */
+  additionalDirectories?: string[];
 }
 
 export interface AgentSupervisorOptions {
@@ -399,6 +411,11 @@ export class AgentSupervisor {
         ? { mode: 'resume', sessionId }
         : { mode: 'new', sessionId },
       permission: this.settings.defaultPermission ?? DEFAULT_PERMISSION,
+      // 任务目录不在 cwd 这棵树下，不显式放行的话 Worker 连 spec.md 都读不到
+      // （CLI 报的是安全阻断，不是缺参数，极难从症状反推）。
+      ...(this.settings.additionalDirectories?.length
+        ? { additionalDirectories: this.settings.additionalDirectories }
+        : {}),
       ...(systemPrompt !== null ? { appendSystemPrompt: systemPrompt } : {}),
       ...(mcpConfig !== undefined ? { mcpConfig } : {}),
       ...(model !== null && model !== undefined ? { model } : {}),

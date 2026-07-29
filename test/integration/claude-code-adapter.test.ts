@@ -271,6 +271,53 @@ describe('Claude Code 适配器：版本陷阱防御（SPEC §2 约束 6）', ()
     assert.ok(argv.includes('--print') && argv.includes('--verbose'));
   });
 
+  /**
+   * 以下两条钉住的是**真实闭环第一次跑通前挡在路上的两个硬阻断**（真 CLI 实测）。
+   * 两者都属于"平台自己注入了能力、却忘了同时授权"的同一类失误。
+   */
+  it('内核工具面被自动加进 allowedTools —— 平台自己注入的工具不该再等人批准', async () => {
+    const { sink, waitFor } = collector();
+    const session = await start(
+      adapterWith(),
+      spec({ mcpConfig: { mcpServers: { coagenthub: { type: 'http', url: 'http://127.0.0.1:1/mcp' } } } }),
+      sink,
+    );
+    openSessions.push(session);
+    await session.send({ text: 'hi' });
+    await waitFor((e) => e.kind === 'session', 'session');
+
+    const argv: string[] = readRecords()[0]!.argv;
+    const allowed = argv[argv.indexOf('--allowedTools') + 1] ?? '';
+    // 实测：不加这一条，Worker 调 ack_task 会收到
+    // "Claude requested permissions to use mcp__coagenthub__ack_task, but you haven't granted it yet."
+    // 而无头模式下根本没有人能批准 —— 任务状态机从此一步也走不动。
+    assert.ok(
+      allowed.split(',').includes('mcp__coagenthub'),
+      `内核 MCP 工具面必须在 allowedTools 里，实得 ${JSON.stringify(allowed)}`,
+    );
+  });
+
+  it('额外可访问目录经 --add-dir 传入 —— 任务目录不在 cwd 这棵树下', async () => {
+    const { sink, waitFor } = collector();
+    const taskDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-adapter-tasks-'));
+    try {
+      const session = await start(adapterWith(), spec({ additionalDirectories: [taskDir] }), sink);
+      openSessions.push(session);
+      await session.send({ text: 'hi' });
+      await waitFor((e) => e.kind === 'session', 'session');
+
+      const argv: string[] = readRecords()[0]!.argv;
+      // 实测：任务目录在 ~/.coagenthub/tasks/ 下，与 Agent 的 cwd 不同源。
+      // 不传 --add-dir 时 CLI 硬阻断：
+      // "…was blocked. For security, Claude Code may only access files in the allowed working directories"
+      // 症状是 Worker 读不到 spec.md、写不了 result.md，只能回一句"我被挡住了"然后收工。
+      assert.ok(argv.includes('--add-dir'), '必须显式传 --add-dir');
+      assert.equal(argv[argv.indexOf('--add-dir') + 1], taskDir);
+    } finally {
+      removeTempDir(taskDir);
+    }
+  });
+
   it('注入了 MCP 但 CLI 报告没连上 → 报错误事件，不静默跑一个残废 Agent', async () => {
     const { sink, waitFor } = collector();
     const session = await start(

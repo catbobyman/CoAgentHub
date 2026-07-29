@@ -1,4 +1,4 @@
-import type { NormalizedEvent, ParentToolUseId } from '../types.js';
+import type { NormalizedEvent, ParentToolUseId, RateLimitQuota } from '../types.js';
 
 /**
  * Claude Code `--output-format stream-json` 的归一化（SPEC §2 约束 3）。
@@ -78,6 +78,102 @@ function detectExhaustedQuota(text: string | null): NormalizedEvent | null {
     exhausted: true,
     detail: truncate(text, 500),
   };
+}
+
+/**
+ * 可编程的额度事件（SPEC §2 约束 2 说的那一个；11 号票整张票建立在解析它之上）。
+ *
+ * 真实原始行（2.1.220，**已登录**状态下每回合播报一次）：
+ *
+ * ```json
+ * {"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1785316800,
+ *  "rateLimitType":"five_hour","overageStatus":"rejected",
+ *  "overageDisabledReason":"out_of_credits","isUsingOverage":false},"uuid":"…","session_id":"…"}
+ * ```
+ *
+ * 两处容易想当然、而想错了后果很重的地方：
+ *
+ * 1. **外层类型是 `rate_limit_event`，内层字段在 `rate_limit_info` 里**，两者名字不同。
+ *    按 `type:"rate_limit"` 去匹配是匹配不上的。
+ * 2. **它绝大多数时候是"一切正常"的播报**（`status: "allowed"`）。把本事件一律当成
+ *    "耗尽了"会让平台在额度充足时集体停派。该不该停派只看 `status === "rejected"`。
+ *
+ * 未登录时这一行压根不出现——这正是"未登录状态下的真实验证具有误导性"的实例。
+ */
+function normalizeRateLimitEvent(record: Record<string, unknown>): NormalizedEvent[] {
+  const info = asRecord(record.rate_limit_info);
+  if (info === null) {
+    // 认得这类事件、但读不出内容。仍然产出 rate_limit（而不是 unrecognized）：
+    // 落成 unrecognized 会让 11 号票以为"这家没有额度事件"，而事实是字段漂移了。
+    return [
+      {
+        kind: 'rate_limit',
+        reason: 'rate_limit',
+        resetAtEpochSec: null,
+        retryAfterMs: null,
+        exhausted: false,
+        detail: `额度事件缺少 rate_limit_info 字段（CLI 可能已改字段名）：${truncate(JSON.stringify(record), 500)}`,
+        quota: null,
+      },
+    ];
+  }
+
+  const status = asString(info.status);
+  const windowType = asString(info.rateLimitType);
+  const quota: RateLimitQuota = {
+    windowType,
+    status,
+    overageStatus: asString(info.overageStatus),
+    overageDisabledReason: asString(info.overageDisabledReason),
+    usingOverage: typeof info.isUsingOverage === 'boolean' ? info.isUsingOverage : null,
+  };
+
+  return [
+    {
+      kind: 'rate_limit',
+      // 分类取窗口类型：11 号票是按"哪个窗口打满了"决定冻多久的
+      reason: windowType ?? 'rate_limit',
+      resetAtEpochSec: asNumber(info.resetsAt),
+      retryAfterMs: null,
+      // 只有明确被拒才算耗尽。allowed / allowed_warning 都还能派。
+      exhausted: status === 'rejected',
+      detail:
+        `额度窗口 ${windowType ?? '未知'}：${status ?? '未知'}` +
+        `；超额包 ${quota.overageStatus ?? '未知'}` +
+        (quota.overageDisabledReason ? `（${quota.overageDisabledReason}）` : ''),
+      quota,
+    },
+  ];
+}
+
+/**
+ * `system/notification`：CLI 的带外提示。
+ *
+ * 真实原始行（2.1.220）：
+ *
+ * ```json
+ * {"type":"system","subtype":"notification","key":"stop-hook-error",
+ *  "text":"Stop hook error occurred · ctrl+o to see","priority":"immediate","uuid":"…","session_id":"…"}
+ * ```
+ *
+ * 严重度按 `key` 上的关键词判定，判不出就退到 info。**故意做成"宁可低报"**：
+ * 把升级提醒误报成 error 会让人对错误事件脱敏，而真正的错误（hook 失败）
+ * 本来就带着 error/fail 字样。
+ */
+const NOTICE_ERROR_PATTERN = /error|fail|denied|expired/i;
+const NOTICE_WARNING_PATTERN = /warn|deprecat|limit/i;
+
+function normalizeNotification(record: Record<string, unknown>, raw: string): NormalizedEvent[] {
+  const text = asString(record.text);
+  if (text === null) return [{ kind: 'unrecognized', raw }];
+  const code = asString(record.key);
+  const probe = code ?? text;
+  const severity = NOTICE_ERROR_PATTERN.test(probe)
+    ? 'error'
+    : NOTICE_WARNING_PATTERN.test(probe)
+      ? 'warning'
+      : 'info';
+  return [{ kind: 'notice', severity, code, text: truncate(text, 2000) }];
 }
 
 function normalizeMessageContent(
@@ -176,6 +272,14 @@ function normalizeSystem(record: Record<string, unknown>, raw: string): Normaliz
         },
       ];
     }
+    case 'notification':
+      return normalizeNotification(record, raw);
+    case 'thinking_tokens':
+      // 思考 token 的实时计数（每几百毫秒一条）。与 stream_event 同类：
+      // 没有协作语义，逐条入库只会把事件日志和 GUI 时间流淹掉。
+      // 更要紧的是它会稀释 `unrecognized` 的信号价值——那一族事件存在的意义
+      // 是"CLI 升级了、该改适配器了"的早期预警，混进几百条计数就没人会看了。
+      return [];
     default:
       return [{ kind: 'unrecognized', raw }];
   }
@@ -279,6 +383,8 @@ export function normalizeClaudeCodeLine(line: string): NormalizedEvent[] {
       return normalizeMessageContent(asRecord(record.message)?.content, parentToolUseId);
     case 'result':
       return normalizeResult(record);
+    case 'rate_limit_event':
+      return normalizeRateLimitEvent(record);
     case 'stream_event':
       // token 级增量（--include-partial-messages）。逐 token 写事件日志毫无意义
       // 且会把库撑爆；GUI 要打字机效果的话应当另开一条不落库的实时通道。

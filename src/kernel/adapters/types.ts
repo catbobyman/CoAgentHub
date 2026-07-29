@@ -116,11 +116,32 @@ export type NormalizedEventKind =
   | 'tool_result'
   | 'turn_end'
   | 'rate_limit'
+  | 'notice'
   | 'error'
   | 'unrecognized';
 
 /** 子代理归属：顶层回合为 null；子代理产生的消息带其父工具调用 id。 */
 export type ParentToolUseId = string | null;
+
+/**
+ * 厂商给出的结构化额度快照（11 号票「厂商分池与额度冻结」的输入）。
+ *
+ * 字段一律**可为 null**：厂商随时可能改字段名，读不到时如实报 null 远好过
+ * 猜一个默认值——`overageStatus` 猜成 'allowed' 会让平台在余额早已耗尽时
+ * 继续派单，而症状只是一连串莫名其妙的失败回合。
+ */
+export interface RateLimitQuota {
+  /** 额度窗口类型（Claude Code：`five_hour` / `seven_day` …）。 */
+  windowType: string | null;
+  /** 当前窗口的判定：`allowed` / `allowed_warning` / `rejected` …。 */
+  status: string | null;
+  /** 超额包（按量付费兜底）的判定。 */
+  overageStatus: string | null;
+  /** 超额包不可用的原因，如 `out_of_credits`。 */
+  overageDisabledReason: string | null;
+  /** 当前这一轮是不是正在吃超额包。 */
+  usingOverage: boolean | null;
+}
 
 export type NormalizedEvent =
   /** 会话已建立/已确认 id。监督者据此持久化 sessionId，供日后 resume。 */
@@ -167,16 +188,46 @@ export type NormalizedEvent =
    * 额度受限（SPEC §2 约束 2）。11 号票据此把该厂商池置冻结态。
    *
    * `resetAtEpochSec` 有值时说明能算出解冻时刻；为 null 时上层只能退避重试。
+   *
+   * **注意 `exhausted === false` 也会产生本事件**：厂商周期性播报"当前窗口还剩多少"
+   * 时同样走这里（Claude Code 的 `rate_limit_event`）。11 号票要的是完整的额度视图，
+   * 只在耗尽那一刻才报的话，冻结与解冻都只能靠猜。判定该不该停派一律看 `exhausted`。
    */
   | {
       kind: 'rate_limit';
-      /** 厂商给出的分类：rate_limit / overloaded / billing_error … */
+      /** 厂商给出的分类：rate_limit / overloaded / five_hour / billing_error … */
       reason: string;
       resetAtEpochSec: number | null;
       retryAfterMs: number | null;
-      /** true = 已确认耗尽（该停派）；false = 仅是一次可重试的退避 */
+      /** true = 已确认耗尽（该停派）；false = 仅是一次可重试的退避，或只是一次额度播报 */
       exhausted: boolean;
       detail: string;
+      /**
+       * 厂商给出的结构化额度快照；拿不到就不带这个字段（或为 null）。
+       *
+       * 刻意做成可选：三家里只有 Claude Code 有可编程的额度事件
+       * （见 {@link RateLimitSignal}），另两家只能靠退出码/输出探测，
+       * 硬要求这个字段等于逼它们编造数据。
+       */
+      quota?: RateLimitQuota | null;
+    }
+  /**
+   * CLI 的带外提示（不是 Agent 说的话，也不一定是错误）。
+   *
+   * 存在的理由是一条真实故障：Claude Code 把"Stop hook 出错了"这件事只经
+   * `system/notification` 播报一次。归成 `text` 会让 GUI 显示成 Agent 的发言，
+   * 丢弃则等于把平台自己 spawn 出来的进程的健康问题藏起来——而这类问题的
+   * 典型症状恰恰是"Worker 一直不结束回合"，没有这条线索几乎无法定位。
+   *
+   * 三家都有带外提示（升级提醒、配置告警、钩子失败），"我这家没有"用
+   * 「从不产出本事件」表达即可。
+   */
+  | {
+      kind: 'notice';
+      severity: 'info' | 'warning' | 'error';
+      /** 厂商给的稳定标识（Claude Code 的 `key`，如 `stop-hook-error`），可用于按类过滤。 */
+      code: string | null;
+      text: string;
     }
   /** CLI 报出的错误（不是进程崩溃，进程崩溃由监督者产出）。 */
   | { kind: 'error'; message: string; detail: string | null }
@@ -245,6 +296,20 @@ export interface AgentSpawnSpec {
   permission: PermissionPolicy;
   /** MCP 配置（内核工具面）。适配器按 capabilities.mcpInjection 决定怎么送进去。 */
   mcpConfig?: Record<string, unknown> | undefined;
+  /**
+   * cwd 之外还允许读写的目录（SPEC §8.2 任务目录、§8.4 worktree）。
+   *
+   * **不是可选的优化，是闭环的前提**：任务目录在 `~/.coagenthub/tasks/` 下，
+   * 与 Agent 的 cwd 根本不在一棵树上，而 spec.md / plan.md / progress/ / result.md
+   * 全在那里。CLI 默认只放行 cwd，实测会硬阻断：
+   * 「was blocked. For security, Claude Code may only access files in the allowed
+   * working directories for this session」。症状是 Worker 读不到需求、写不出结果，
+   * 只能回一句"我被挡住了"就收工，而平台侧看到的只是"任务一直没人提交"。
+   *
+   * 12/14 号票：Codex 用 `--add-dir` 同名参数，Kimi 若没有等价能力必须在
+   * capabilities 上显式表达，而不是静默忽略这个字段。
+   */
+  additionalDirectories?: string[] | undefined;
   /** 附加环境变量，与内核进程环境合并。 */
   env?: Record<string, string> | undefined;
 }

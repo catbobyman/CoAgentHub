@@ -35,8 +35,15 @@ export const AGENT_EVENT_TYPES = {
 
   turnEnded: 'agent.turn.ended',
 
-  /** 额度受限（SPEC §2 约束 2 的一等故障态，11 号票据此冻结厂商池） */
+  /**
+   * 额度状态播报（SPEC §2 约束 2 的一等故障态，11 号票据此冻结厂商池）。
+   *
+   * **不等于"已经耗尽"**：厂商每回合播报一次当前窗口状态时也走这个类型，
+   * 该不该停派一律看 payload 里的 `exhausted`。
+   */
   quotaLimited: 'agent.quota.limited',
+  /** CLI 的带外提示（钩子失败、升级提醒…）。severity 在 payload 里 */
+  streamNotice: 'agent.stream.notice',
   /** CLI 报出的错误（认证失败、MCP 没连上…），不等于进程崩溃 */
   error: 'agent.error',
   /** 没认出来的输出行——CLI 升级的早期预警信号，刻意入库而不是丢弃 */
@@ -62,6 +69,7 @@ const KIND_TO_TYPE: Record<NormalizedEventKind, string> = {
   tool_result: AGENT_EVENT_TYPES.toolResult,
   turn_end: AGENT_EVENT_TYPES.turnEnded,
   rate_limit: AGENT_EVENT_TYPES.quotaLimited,
+  notice: AGENT_EVENT_TYPES.streamNotice,
   error: AGENT_EVENT_TYPES.error,
   unrecognized: AGENT_EVENT_TYPES.streamUnrecognized,
 };
@@ -146,6 +154,20 @@ export function toKernelEventInput(agent: AgentRecord, event: NormalizedEvent): 
           resetAtEpochSec: event.resetAtEpochSec,
           retryAfterMs: event.retryAfterMs,
           detail: event.detail,
+          // 结构化快照原样入库：11 号票靠它区分"五小时窗口满了"与"余额没了"，
+          // 两者的处置完全不同（前者等解冻，后者等人充值）。
+          quota: event.quota ?? null,
+        },
+      };
+    case 'notice':
+      return {
+        ...base,
+        actor: ACTOR_KERNEL,
+        payload: {
+          vendor: agent.vendor,
+          severity: event.severity,
+          code: event.code,
+          text: event.text,
         },
       };
     case 'error':

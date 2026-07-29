@@ -148,9 +148,13 @@ function buildInvocation(
 
   const permissionMode = mapPermissionMode(spec.permission.mode);
   if (permissionMode !== null) args.push('--permission-mode', permissionMode);
-  if (spec.permission.allowedTools?.length) {
-    args.push('--allowedTools', spec.permission.allowedTools.join(','));
+
+  // cwd 之外的可访问目录（任务目录、worktree）。见 AgentSpawnSpec.additionalDirectories：
+  // 少了它 Worker 连 spec.md 都读不到，而 CLI 报的是"安全阻断"而不是"缺参数"。
+  for (const dir of spec.additionalDirectories ?? []) {
+    args.push('--add-dir', dir);
   }
+
   if (spec.permission.disallowedTools?.length) {
     args.push('--disallowedTools', spec.permission.disallowedTools.join(','));
   }
@@ -179,6 +183,27 @@ function buildInvocation(
     args.push('--strict-mcp-config');
     const servers = (spec.mcpConfig as { mcpServers?: Record<string, unknown> }).mcpServers;
     expectedMcpServers = servers ? Object.keys(servers) : [];
+  }
+
+  /**
+   * 内核工具面**自动进 allowedTools**。
+   *
+   * 这不是放宽安全策略，而是修一个逻辑上说不通的状态：这些工具是平台自己
+   * 刚刚经 `--mcp-config` 注入进去的，注入完再要求"等人批准"——而无头模式下
+   * 压根没有人在场——等于平台把自己的控制通道锁死。实测症状是
+   * 「Claude requested permissions to use mcp__coagenthub__ack_task, but you
+   * haven't granted it yet.」，任务状态机一步也走不动，最终表现为 `do --wait` 超时。
+   *
+   * 授权范围严格限于我们注入的那几个 server（`mcp__<server>` 是 CLI 认的整服授权
+   * 写法），用户机器上别的 MCP 已被 `--strict-mcp-config` 挡在门外。
+   * 文件读写、Bash 之类的**内建**工具不在此列，仍受 permission.mode 管辖。
+   */
+  const allowedTools = [
+    ...(spec.permission.allowedTools ?? []),
+    ...expectedMcpServers.map((name) => `mcp__${name}`),
+  ];
+  if (allowedTools.length > 0) {
+    args.push('--allowedTools', [...new Set(allowedTools)].join(','));
   }
 
   return { args, expectedMcpServers, tempFiles };
