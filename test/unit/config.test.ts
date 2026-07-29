@@ -69,6 +69,77 @@ describe('内核配置', () => {
   });
 });
 
+describe('Codex 厂商配置（票 012）', () => {
+  it('零配置也能用：命令名与两个取舍项都有默认值', () => {
+    const codex = loadConfig(base).agents.vendors.codex;
+    assert.equal(codex.command, 'codex');
+    assert.deepEqual(codex.commandArgs, []);
+    assert.equal(codex.model, null);
+    assert.equal(codex.windowsSandbox, 'bypass');
+    assert.equal(codex.ignoreUserConfig, false);
+  });
+
+  it('config.json 与环境变量都能覆写，环境变量优先', () => {
+    const cfg = loadConfig({
+      ...base,
+      env: { COAGENTHUB_CODEX_COMMAND: 'D:/bin/codex.cmd' },
+      readFile: () =>
+        JSON.stringify({
+          agents: {
+            vendors: {
+              codex: { command: 'codex', model: 'gpt-5.6-sol', windowsSandbox: 'as-requested', ignoreUserConfig: true },
+            },
+          },
+        }),
+    });
+    assert.equal(cfg.agents.vendors.codex.command, 'D:/bin/codex.cmd');
+    assert.equal(cfg.agents.vendors.codex.model, 'gpt-5.6-sol');
+    assert.equal(cfg.agents.vendors.codex.windowsSandbox, 'as-requested');
+    assert.equal(cfg.agents.vendors.codex.ignoreUserConfig, true);
+  });
+
+  it('windowsSandbox 取值非法时报错，不静默取默认', () => {
+    assert.throws(
+      () => loadConfig({ ...base, env: { COAGENTHUB_CODEX_WINDOWS_SANDBOX: 'yolo' } }),
+      (err: any) => err.code === 'invalid_request' && /windowsSandbox/.test(String(err.message)),
+    );
+  });
+
+  /**
+   * 这一项管着"用户自己的全部 MCP server 要不要进 Worker 的工具面"。
+   * 写了 `=1` 却静默变成 false 的话，想收紧工具面的人会以为自己收紧了，
+   * 而实际上 Worker 还拿着浏览器自动化那一套在跑。
+   */
+  it('ignoreUserConfig 接受常见布尔写法，看不懂的一律报错而不是当成 false', () => {
+    for (const [raw, expected] of [
+      ['1', true],
+      ['true', true],
+      ['yes', true],
+      ['0', false],
+      ['false', false],
+    ] as const) {
+      const cfg = loadConfig({ ...base, env: { COAGENTHUB_CODEX_IGNORE_USER_CONFIG: raw } });
+      assert.equal(cfg.agents.vendors.codex.ignoreUserConfig, expected, `"${raw}" 解析错了`);
+    }
+    assert.throws(
+      () => loadConfig({ ...base, env: { COAGENTHUB_CODEX_IGNORE_USER_CONFIG: '开' } }),
+      (err: any) => err.code === 'invalid_request' && /ignoreUserConfig/.test(String(err.message)),
+    );
+  });
+
+  it('commandArgs 必须是 JSON 数组，写错了当场报错并给出正确写法', () => {
+    const cfg = loadConfig({
+      ...base,
+      env: { COAGENTHUB_CODEX_COMMAND_ARGS: '["--foo","--bar"]' },
+    });
+    assert.deepEqual(cfg.agents.vendors.codex.commandArgs, ['--foo', '--bar']);
+    assert.throws(
+      () => loadConfig({ ...base, env: { COAGENTHUB_CODEX_COMMAND_ARGS: '--foo --bar' } }),
+      (err: any) => err.code === 'invalid_request' && /JSON 字符串数组/.test(String(err.message)),
+    );
+  });
+});
+
 describe('首次启动生成配置文件', () => {
   const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-cfg-'));
 

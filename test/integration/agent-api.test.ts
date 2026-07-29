@@ -113,8 +113,9 @@ describe('/api/agents 写入端的严格校验', () => {
   });
 
   it('未实现的厂商被显式拒绝，不静默回退到 Claude Code', async () => {
-    // 静默回退最坏：用户以为自己在跑 Codex Worker，实际在烧 Claude 的额度
-    const res = await createAgent('z', { vendor: 'codex' });
+    // 静默回退最坏：用户以为自己在跑 Kimi Worker，实际在烧 Claude 的额度。
+    // （codex 曾经也在这一档，12 号票实现之后换成了 kimi——14 号票落地时这条要再换。）
+    const res = await createAgent('z', { vendor: 'kimi' });
     assert.equal(res.status, 400);
     const body: any = await res.json();
     assert.match(body.error.message, /暂不支持|claude-code/);

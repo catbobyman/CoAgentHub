@@ -171,6 +171,12 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         commandArgs: config.agents.vendors.claudeCode.commandArgs,
         settingSources: config.agents.vendors.claudeCode.settingSources,
       },
+      codex: {
+        command: config.agents.vendors.codex.command,
+        commandArgs: config.agents.vendors.codex.commandArgs,
+        windowsSandbox: config.agents.vendors.codex.windowsSandbox,
+        ignoreUserConfig: config.agents.vendors.codex.ignoreUserConfig,
+      },
       onLog: (message) => logger.info(message),
     });
     // 内核工具面的地址要等 API 真的 listen 之后才知道（端口可以是 0 = 系统分配），
@@ -187,7 +193,10 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         maxResumeRetries: config.agents.maxResumeRetries,
         resumeBackoffMs: config.agents.resumeBackoffMs,
         defaultPermission: { mode: config.agents.permissionMode },
-        defaultModelByVendor: { 'claude-code': config.agents.vendors.claudeCode.model },
+        defaultModelByVendor: {
+          'claude-code': config.agents.vendors.claudeCode.model,
+          codex: config.agents.vendors.codex.model,
+        },
         // 任务目录根。理由见 SupervisorSettings.additionalDirectories。
         additionalDirectories: [config.paths.tasks],
       },

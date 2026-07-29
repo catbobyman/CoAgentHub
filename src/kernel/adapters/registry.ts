@@ -1,5 +1,6 @@
 import { CoagentError } from '../../shared/errors.js';
 import { createClaudeCodeAdapter } from './claude-code/adapter.js';
+import { createCodexAdapter, type WindowsSandboxPolicy } from './codex/adapter.js';
 import type { CliAdapter, VendorId } from './types.js';
 
 /**
@@ -15,6 +16,10 @@ import type { CliAdapter, VendorId } from './types.js';
  *   4. `kernel/daemon.ts`：把上面那份配置传进 createAdapterRegistry。
  * （`api/schemas.ts` 的 vendorSchema 已经把三家都列上了，不用再动。）
  *
+ * **12 号票的实测结论：这份清单是准的。** 接 Codex 只动了上面四处 + 一行 CLI 帮助
+ * 文案；监督者、事件映射、任务服务、REST、WS 一行没改——尽管 Codex 是一次性进程、
+ * 会话 id 内核指定不了、没有系统提示词旗标、Windows 上没有沙箱。
+ *
  * 未登记的厂商一律显式报错——静默回退到 Claude Code 会让用户以为自己在跑
  * Codex Worker，实际上在烧 Claude 的额度。
  */
@@ -25,6 +30,15 @@ export interface AdapterRegistryOptions {
     command?: string;
     commandArgs?: string[];
     settingSources?: string;
+    env?: NodeJS.ProcessEnv;
+  };
+  codex?: {
+    command?: string;
+    commandArgs?: string[];
+    /** Windows 上 OS 沙箱不可用时怎么办，见 codex/adapter.ts */
+    windowsSandbox?: WindowsSandboxPolicy;
+    /** 是否给 Worker 加 --ignore-user-config（连带屏蔽用户自己的 MCP server） */
+    ignoreUserConfig?: boolean;
     env?: NodeJS.ProcessEnv;
   };
   onLog?: (message: string) => void;
@@ -56,7 +70,23 @@ export function createAdapterRegistry(options: AdapterRegistryOptions): AdapterR
     }),
   );
 
-  // 12 号票在此登记 codex，14 号票在此登记 kimi。
+  adapters.set(
+    'codex',
+    createCodexAdapter({
+      ...(options.codex?.command !== undefined ? { command: options.codex.command } : {}),
+      ...(options.codex?.commandArgs !== undefined ? { commandArgs: options.codex.commandArgs } : {}),
+      ...(options.codex?.windowsSandbox !== undefined
+        ? { windowsSandbox: options.codex.windowsSandbox }
+        : {}),
+      ...(options.codex?.ignoreUserConfig !== undefined
+        ? { ignoreUserConfig: options.codex.ignoreUserConfig }
+        : {}),
+      ...(options.codex?.env !== undefined ? { env: options.codex.env } : {}),
+      ...(options.onLog !== undefined ? { onLog: options.onLog } : {}),
+    }),
+  );
+
+  // 14 号票在此登记 kimi。
 
   return {
     get(vendor: VendorId): CliAdapter {

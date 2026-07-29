@@ -4,7 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createLineSplitter } from '../../src/kernel/adapters/jsonl.js';
-import { buildCmdShellInvocation, needsCmdShell, spawnCli } from '../../src/kernel/adapters/spawn.js';
+import {
+  buildCmdShellInvocation,
+  needsCmdShell,
+  resolveExecutable,
+  spawnCli,
+} from '../../src/kernel/adapters/spawn.js';
 
 /**
  * 子进程外壳的两块通用逻辑（三家适配器共用，12/14 号票直接复用）。
@@ -50,6 +55,48 @@ describe('NDJSON 行拆分', () => {
     );
     // 缓冲区里剩下的也必须已经收在上限内
     assert.ok(split.flush().every((line) => line.length <= 32));
+  });
+});
+
+/**
+ * npm 全局安装在同一个目录里放**两个**同名文件：给 POSIX shell 用的无扩展名 sh 脚本
+ * （`codex`）和给 Windows 用的批处理垫片（`codex.cmd`）。12 号票在真机上踩到：
+ * 先试无扩展名会命中那个 sh 脚本，Node 直接 spawn 它必然失败，症状是
+ * "CLI 明明装了却起不来"，而 probe 那一关还是过的（execFile 走的是同一条错路）。
+ */
+describe('PATH 解析：Windows 上 PATHEXT 必须先于无扩展名', () => {
+  it('同目录下同时有 codex 与 codex.cmd 时，Windows 上选 .cmd', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-pathext-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'codex'), '#!/bin/sh\nexec node x\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'codex.cmd'), '@echo off\r\n', 'utf8');
+      const env = { PATH: dir, PATHEXT: '.COM;.EXE;.BAT;.CMD' };
+
+      // 扩展名的大小写照抄 PATHEXT（Windows 文件系统不区分大小写，不影响调起）
+      assert.equal(
+        resolveExecutable('codex', env, 'win32')?.toLowerCase(),
+        path.join(dir, 'codex.cmd').toLowerCase(),
+      );
+      // POSIX 上恰恰相反：那里只有无扩展名的那个是可执行文件
+      assert.equal(resolveExecutable('codex', env, 'linux'), path.join(dir, 'codex'));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('命令本身已带扩展名时照样找得到（无扩展名兜底那一档）', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-pathext2-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'foo.cmd'), '@echo off\r\n', 'utf8');
+      const env = { PATH: dir, PATHEXT: '.COM;.EXE;.BAT;.CMD' };
+      assert.equal(resolveExecutable('foo.cmd', env, 'win32'), path.join(dir, 'foo.cmd'));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('找不到就返回 null，由调用方翻译成"CLI 没装"', () => {
+    assert.equal(resolveExecutable('绝不会存在的命令-xyz', { PATH: '' }, 'linux'), null);
   });
 });
 

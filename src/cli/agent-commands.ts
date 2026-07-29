@@ -197,9 +197,9 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
   const agent = program.command('agent').description('Agent 管理（create / list / show / logs / sleep / wake）');
 
   addScriptOptions(agent.command('create'))
-    .description('注册一个 CLI Agent 并拉起常驻进程')
+    .description('注册一个 CLI Agent 并拉起进程')
     .argument('<名称>', '便利别名，可用于 `coagent say agent:<名称>`')
-    .option('--vendor <厂商>', 'CLI 厂商：claude-code', 'claude-code')
+    .option('--vendor <厂商>', 'CLI 厂商：claude-code / codex', 'claude-code')
     .option('--cwd <目录>', 'Agent 的工作目录；会话按此目录作用域，resume 必回这里', '.')
     .option('--role <角色>', 'manager / leader / worker', 'worker')
     .option('--model <模型>', '指定模型，默认用 CLI 自己的默认')
