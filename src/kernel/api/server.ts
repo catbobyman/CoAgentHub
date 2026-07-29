@@ -9,6 +9,7 @@ import { registerTaskRoutes } from './task-routes.js';
 import { registerMcpRoutes } from '../mcp/server.js';
 import type { AgentSupervisor } from '../agents/supervisor.js';
 import type { AgentStore } from '../agents/store.js';
+import type { ManagerService } from '../agents/manager.js';
 import type { TaskService } from '../tasks/service.js';
 import { WsHub } from './ws.js';
 
@@ -17,6 +18,8 @@ export interface ApiServerOptions {
   version: string;
   /** Agent 监督者；给了就挂上 /api/agents 那一组端点（02 号票） */
   supervisor?: AgentSupervisor;
+  /** Manager 单例服务；与 supervisor 一起给才会挂上 /api/manager（04 号票） */
+  managerService?: ManagerService;
   /** 任务领域服务；给了就挂上 /api/work、/api/tasks、/api/conversations、/api/inbox（03 号票） */
   taskService?: TaskService;
   /**
@@ -148,7 +151,12 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
   );
 
   if (options.supervisor !== undefined) {
-    registerAgentRoutes(app, { supervisor: options.supervisor, eventLog, wrap });
+    registerAgentRoutes(app, {
+      supervisor: options.supervisor,
+      eventLog,
+      wrap,
+      ...(options.managerService !== undefined ? { managerService: options.managerService } : {}),
+    });
   }
 
   if (options.taskService !== undefined) {

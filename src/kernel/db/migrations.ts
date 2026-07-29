@@ -210,4 +210,30 @@ ALTER TABLE agents ALTER COLUMN mcp_token SET NOT NULL;
 CREATE UNIQUE INDEX agents_mcp_token_uidx ON agents (mcp_token);
 `,
   },
+  {
+    version: '004_manager_and_channels',
+    sql: `
+-- Conversation 补齐 SPEC §4 点名的两个字段。
+--
+-- participants：这条线程上有谁（human / agent:<id>）。人机频道就是
+-- participants 含 human 与那个 Manager 的会话。**不建关联表**：参与者是会话自身的
+-- 属性而不是与另一个一等对象的关系，用 conversation_links 表达会让"谁在这条线程上"
+-- 与"这条线程牵出了哪些任务/项目"混成一张表，查询与语义都会失真。
+ALTER TABLE conversations ADD COLUMN participants JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+-- agent_session_ids：该会话在各 Agent 的 CLI 侧对应哪个会话存档。
+-- 存在的理由是 SPEC §2 约束 4 + §7 的唤醒：把一条人机频道的消息投给休眠的 Manager 时，
+-- 内核要 resume 的是"当初聊这条线程的那个会话"，而不是随便一个新会话。
+-- v1 一个 Agent 一条常驻会话，因此这里通常只有一项；留成映射是为了 Agent 换会话
+-- （被迫重开、或将来一个 Agent 分线程）时不必改表。
+ALTER TABLE conversations ADD COLUMN agent_session_ids JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+-- Manager 是 Workspace 单例（SPEC §5）。
+--
+-- 单例约束放在数据库而不是只在服务层判断：服务层的"先查再建"在并发下必然有窗口，
+-- 而两个 Manager 的症状极其难查——人机频道的消息会被投给其中一个，
+-- 另一个照样能派单验收，两边各说各话且都"正常工作"。
+CREATE UNIQUE INDEX agents_manager_singleton_uidx ON agents ((role)) WHERE role = 'manager';
+`,
+  },
 ];

@@ -119,6 +119,85 @@ describe('任务 REST 面', () => {
   });
 });
 
+describe('人机频道的 REST 面 (SPEC §4)', () => {
+  it('会话可独立创建、可写入消息、可按 conversation_id 投影出线程', async () => {
+    const created = await call('POST', '/api/conversations', {
+      title: '聊聊限流',
+      participants: ['human'],
+    });
+    assert.equal(created.status, 201);
+    assert.deepEqual(created.body.participants, ['human']);
+
+    const posted = await call('POST', `/api/conversations/${created.body.id}/messages`, {
+      text: '先做单机版就行。',
+    });
+    assert.equal(posted.status, 202);
+    // 这条会话上没有 Agent 参与者，所以没人收到——必须如实告诉客户端
+    assert.deepEqual(posted.body.deliveredTo, []);
+
+    const thread = await call('GET', `/api/conversations/${created.body.id}/events`);
+    assert.equal(thread.status, 200);
+    const texts = thread.body.events.map((e: any) => e.payload.text).filter(Boolean);
+    assert.deepEqual(texts, ['先做单机版就行。']);
+  });
+
+  it('会话相关端点同样严格：未知字段与不存在的会话都明确报错', async () => {
+    const unknown = await call('POST', '/api/conversations', { title: 't', participant: 'human' });
+    assert.equal(unknown.status, 400);
+    assert.match(unknown.body.error.message, /未知字段 "participant"/);
+
+    const missing = await call('POST', '/api/conversations/cnv_不存在/messages', { text: 'x' });
+    assert.equal(missing.status, 404);
+    assert.equal(missing.body.error.code, 'not_found');
+  });
+
+  it('requiresHumanAcceptance 重新开放：直派也能显式要自动验收（03 号票收回的那一项）', async () => {
+    const created = await call('POST', '/api/work', {
+      request: '写一份 X 调研报告',
+      requiresHumanAcceptance: false,
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.task.requiresHumanAcceptance, false);
+
+    // 无验收方 + 自动验收 = 内核按结构化结果关单，绝不让任务永久停在 submitted
+    const task = created.body.task;
+    await env.taskService.ack({ taskId: task.id, agentId: worker.id, actor: `agent:${worker.id}` });
+    fs.writeFileSync(
+      taskDirLayout(task.dir).result,
+      '状态：SUCCESS\n\n## 摘要\n\n干完了。\n',
+      'utf8',
+    );
+    await env.taskService.submit({
+      taskId: task.id,
+      agentId: worker.id,
+      actor: `agent:${worker.id}`,
+    });
+    const after = await call('GET', `/api/tasks/${task.id}`);
+    assert.equal(after.body.status, 'completed');
+  });
+
+  it('自动验收但结果不算成功时不自动关单，转人处置', async () => {
+    const created = await call('POST', '/api/work', {
+      request: '写一份 X 调研报告',
+      requiresHumanAcceptance: false,
+    });
+    const task = created.body.task;
+    await env.taskService.ack({ taskId: task.id, agentId: worker.id, actor: `agent:${worker.id}` });
+    fs.writeFileSync(taskDirLayout(task.dir).result, '状态：REVISION_NEEDED\n\n只做了一半。', 'utf8');
+    await env.taskService.submit({
+      taskId: task.id,
+      agentId: worker.id,
+      actor: `agent:${worker.id}`,
+    });
+
+    const after = await call('GET', `/api/tasks/${task.id}`);
+    assert.equal(after.body.status, 'submitted');
+    const inbox = await call('GET', '/api/inbox');
+    assert.equal(inbox.body.count, 1);
+    assert.match(inbox.body.items[0].title, /结果不算成功/);
+  });
+});
+
 describe('状态只能经受控入口迁移 (SPEC §8.1)', () => {
   it('没有任何直写任务状态的 REST 端点，尝试改写会被明确拒绝并指向正确入口', async () => {
     const created = await call('POST', '/api/work', { request: '写一份 X 调研报告' });

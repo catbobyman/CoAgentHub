@@ -6,7 +6,7 @@ import { VERSION } from '../../shared/version.js';
 import type { AgentStore } from '../agents/store.js';
 import type { TaskService } from '../tasks/service.js';
 import { MCP_ROUTE_PREFIX, MCP_SERVER_NAME } from './config.js';
-import { registerWorkerTools } from './tools.js';
+import { registerToolsForRole } from './tools.js';
 
 /**
  * 内核 MCP server（SPEC §10、§11：MCP server 与 REST/WS 同进程）。
@@ -61,7 +61,9 @@ async function handleMcpRequest(
         '任务状态只能经这些工具迁移——你直接改文件不会改变任务状态。',
     },
   );
-  registerWorkerTools(server, { agent, taskService: options.taskService });
+  // 三层分权在这里落地（SPEC §10）：你看得见哪些工具，取决于你的角色。
+  // 认不出的角色按 Worker 处理——给最小权限，见 tools.ts。
+  registerToolsForRole(server, { agent, taskService: options.taskService });
 
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   // 连接一旦断开就把这次的 server/transport 收掉，否则每个请求都会漏一份

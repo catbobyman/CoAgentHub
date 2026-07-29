@@ -20,6 +20,15 @@ export interface DataPaths {
   /** git worktree 挂载点根（SPEC §8.4） */
   worktrees: string;
   /**
+   * Manager 的工作目录（SPEC §5：Workspace 单例）。
+   *
+   * 刻意给它一个**平台自己的**目录，而不是让它跑在用户的某个仓库里：
+   * Claude Code 的会话按项目目录作用域（SPEC §2 约束 4），Manager 若跑在用户仓库里，
+   * 它的会话存档就会与用户自己在该仓库里的 Claude Code 会话混在同一个作用域下，
+   * 而 Manager 是跨仓库、跨项目的常驻角色，本来就不属于任何一个仓库。
+   */
+  manager: string;
+  /**
    * 适配器的临时文件（注入给 CLI 的提示词、MCP 配置）。
    *
    * 之所以要落盘而不是塞进命令行：Windows 上 npm 垫片要经 cmd.exe，
@@ -63,6 +72,7 @@ export function resolveDataPaths(options: ResolveDataPathsOptions = {}): DataPat
     teams: path.join(root, 'teams'),
     tasks: path.join(root, 'tasks'),
     worktrees: path.join(root, 'worktrees'),
+    manager: path.join(root, 'manager'),
     agentScratch: path.join(root, 'agent-scratch'),
     logs: path.join(root, 'logs'),
     configFile: path.join(root, 'config.json'),
@@ -80,6 +90,7 @@ export function ensureDataDirs(paths: DataPaths): void {
     paths.teams,
     paths.tasks,
     paths.worktrees,
+    paths.manager,
     paths.agentScratch,
     paths.logs,
   ]) {

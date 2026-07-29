@@ -1,11 +1,15 @@
 import { type Express, type Request, type Response } from 'express';
+import { CoagentError } from '../../shared/errors.js';
 import type { AgentSupervisor } from '../agents/supervisor.js';
+import type { ManagerService } from '../agents/manager.js';
+import { MANAGER_MISSING_HINT } from '../agents/manager.js';
 import type { EventLog } from '../events/event-log.js';
 import {
   agentLogsQuerySchema,
   agentMessageSchema,
   createAgentSchema,
   emptyBodySchema,
+  ensureManagerSchema,
   listAgentsQuerySchema,
   parseOrThrow,
 } from './schemas.js';
@@ -21,11 +25,49 @@ import {
 export interface AgentRoutesOptions {
   supervisor: AgentSupervisor;
   eventLog: EventLog;
+  /** Manager 单例服务（SPEC §5）；给了才挂 /api/manager 那一组 */
+  managerService?: ManagerService;
   wrap: (handler: (req: Request, res: Response) => Promise<void> | void) => any;
 }
 
 export function registerAgentRoutes(app: Express, options: AgentRoutesOptions): void {
   const { supervisor, eventLog, wrap } = options;
+
+  /**
+   * Manager 单例（SPEC §5）。
+   *
+   * **路由必须在 `/api/agents/:ref` 之前注册**——express 按注册顺序匹配，
+   * 顺序反了的话 `/api/manager` 仍然能工作（不同前缀），但把它放在这里
+   * 同时也是在说：Manager 不是"某个 agent"，它是 Workspace 的一个装置。
+   */
+  if (options.managerService !== undefined) {
+    const managerService = options.managerService;
+
+    app.get(
+      '/api/manager',
+      wrap(async (_req: Request, res: Response) => {
+        const manager = await managerService.find();
+        if (manager === null) {
+          throw new CoagentError('not_found', MANAGER_MISSING_HINT, {
+            details: { defaults: managerService.defaults },
+          });
+        }
+        res.json({ ...manager, pid: supervisor.processIdOf(manager.id) });
+      }),
+    );
+
+    /** 幂等：已存在就原样返回（created: false），不改它的配置。 */
+    app.post(
+      '/api/manager',
+      wrap(async (req: Request, res: Response) => {
+        const input = parseOrThrow(ensureManagerSchema, req.body ?? {}, 'Manager');
+        const { agent, created } = await managerService.ensure(input);
+        res
+          .status(created ? 201 : 200)
+          .json({ ...agent, created, pid: supervisor.processIdOf(agent.id) });
+      }),
+    );
+  }
 
   app.post(
     '/api/agents',

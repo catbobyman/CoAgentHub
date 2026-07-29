@@ -55,6 +55,7 @@ const TASK_STATUS_LABEL: Record<string, string> = {
   completed: '已完成',
   revision: '待重派',
   blocked: '已阻塞',
+  cancelled: '已撤单',
 };
 
 export const taskStatusLabel = (status: string): string =>
@@ -120,6 +121,7 @@ export function renderInboxTable(items: InboxItemView[]): string {
 const INBOX_TYPE_LABEL: Record<string, string> = {
   [NOTIFICATION_TASK_EVENT_TYPES.reviewRequired]: '待验收',
   [NOTIFICATION_TASK_EVENT_TYPES.blocked]: '任务阻塞',
+  [NOTIFICATION_TASK_EVENT_TYPES.reviewUndeliverable]: '没人在验收',
   'notification.agent.failed': 'Agent 异常',
 };
 
@@ -185,18 +187,41 @@ export function renderTaskEventLine(event: KernelEvent): string | null {
       );
     case TASK_EVENT_TYPES.message:
       return `${head} 线程消息：${clip(str(payload.text))}`;
+    case TASK_EVENT_TYPES.reviewRequested:
+      return payload.delivered === false
+        ? `${head} 验收请求投递失败（${str(payload.reason)}）——当前没人在验收这个任务`
+        : `${head} 验收请求已投给 ${str(payload.reviewerName) || str(payload.reviewerAgentId)}`;
+    case TASK_EVENT_TYPES.reviewAccepted:
+      return (
+        `${head} 派单方验收通过${payload.note ? `：${clip(str(payload.note), 200)}` : ''}` +
+        (payload.closed === false ? '（标了需人工验收，等你放行才关单）' : '')
+      );
+    case TASK_EVENT_TYPES.cancelled:
+      return (
+        `${head} 已撤单：${clip(str(payload.reason), 200)}` +
+        (payload.notified === false ? '（执行者未收到通知）' : '')
+      );
     case NOTIFICATION_TASK_EVENT_TYPES.reviewRequired:
       return `${head} ⚠ 待你验收：${str(payload.title)}\n         ${str(payload.hint)}`;
     case NOTIFICATION_TASK_EVENT_TYPES.blocked:
       return `${head} ⚠ 任务被阻塞：${str(payload.detail)}\n         ${str(payload.hint)}`;
+    case NOTIFICATION_TASK_EVENT_TYPES.reviewUndeliverable:
+      return `${head} ⚠ 没人在验收：${str(payload.detail)}\n         ${str(payload.hint)}`;
     case INBOX_RESOLVED_EVENT_TYPE:
       return `${head} 收件箱条目已处理（${str(payload.action)}）${payload.note ? `：${clip(str(payload.note), 200)}` : ''}`;
     case CONVERSATION_EVENT_TYPES.created:
       return `${head} 会话已创建：${str(payload.title)}`;
     case CONVERSATION_EVENT_TYPES.message:
-      return `${head} 你 → ${clip(str(payload.text))}`;
+      // 人机频道是双向的：谁说的必须一眼看出来，否则读起来像自言自语
+      return event.actor.startsWith('agent:')
+        ? `${head} Manager → ${clip(str(payload.text))}`
+        : `${head} 你 → ${clip(str(payload.text))}`;
     case CONVERSATION_EVENT_TYPES.taskMaterialized:
       return `${head} 已物化为任务 ${str(payload.taskId)}`;
+    case CONVERSATION_EVENT_TYPES.taskCompleted:
+      return `${head} 任务 ${str(payload.taskId)} 已关单（${str(payload.resultStatus)}）：${clip(str(payload.summary), 200)}`;
+    case CONVERSATION_EVENT_TYPES.dispatchFailed:
+      return `${head} ⚠ 消息没能送达 Agent：${str(payload.reason)}`;
     default:
       return null;
   }

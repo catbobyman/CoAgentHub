@@ -12,8 +12,41 @@ import {
   type TaskView,
 } from './task-render.js';
 import { isSettledStatus } from '../kernel/tasks/state-machine.js';
+import { CONVERSATION_EVENT_TYPES } from '../kernel/tasks/events.js';
 import type { ApiClient } from './api-client.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
+import type { KernelEvent } from '../kernel/events/types.js';
+
+/**
+ * `--wait` 停下来之后，人该做什么。
+ *
+ * "已提交"有两种完全不同的含义，必须分开说：派单方是 Agent 时它正在验收，
+ * 人什么都不用做；没有派单方 Agent 时那就是在等人。混成一句话会让人
+ * 要么白等，要么以为自己该去点什么。
+ */
+function nextStepHint(task: TaskView): string {
+  if (task.status !== 'submitted') return `查看：coagent watch task:${task.id} --since 0`;
+  if (task.delegatedBy.startsWith('agent:')) {
+    return `派单方正在验收，不用你操作。旁听：coagent watch task:${task.id} --since 0`;
+  }
+  return task.requiresHumanAcceptance
+    ? `等你验收：coagent inbox approve task:${task.id}`
+    : `查看：coagent watch task:${task.id} --since 0`;
+}
+
+/** `--wait` 结束时那句话里的动词。 */
+function settledLabel(status: string): string {
+  switch (status) {
+    case 'blocked':
+      return '阻塞';
+    case 'completed':
+      return '完成';
+    case 'cancelled':
+      return '撤单';
+    default:
+      return '提交';
+  }
+}
 
 /**
  * `coagent do` 与 `coagent inbox …`（SPEC §13）。
@@ -32,8 +65,16 @@ export interface TaskCommandContext {
 
 interface StartWorkResponse {
   conversation: { id: string; title: string };
-  task: TaskView;
-  routing: { agentId: string; agentName: string; reason: string };
+  /** manager 模式下为 null：任务要等 Manager 判断可以开工才物化（SPEC §4） */
+  task: TaskView | null;
+  routing: { mode: 'manager' | 'direct'; agentId: string; agentName: string; reason: string };
+}
+
+interface ConversationDetail {
+  id: string;
+  title: string;
+  participants: string[];
+  links: Array<{ targetType: string; targetId: string }>;
 }
 
 interface InboxListResponse {
@@ -46,6 +87,44 @@ interface InboxActionResponse {
   task: TaskView;
 }
 
+
+/**
+ * 等 Manager 把会话物化成任务（SPEC §4、§14）。
+ *
+ * 澄清可能要好几个回合，所以这里**同时播报 Manager 的发言**：
+ * 只等不播的话，`do --wait` 在 Manager 提问时会表现为长时间无输出后超时，
+ * 而人根本不知道对面在等他回答。
+ */
+async function waitForMaterialization(
+  client: ApiClient,
+  conversationId: string,
+  timeoutMs: number,
+  out: OutputOptions,
+): Promise<TaskView | null> {
+  const deadline = Date.now() + timeoutMs;
+  let cursor = 0;
+  for (;;) {
+    const thread = await client.get<{ events: KernelEvent[] }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/events?since=${cursor}`,
+    );
+    for (const event of thread.events) {
+      cursor = Math.max(cursor, event.seq);
+      if (event.type === CONVERSATION_EVENT_TYPES.message && event.actor.startsWith('agent:')) {
+        printProgress(`Manager：${String(event.payload.text ?? '')}`, out);
+      }
+    }
+
+    const detail = await client.get<ConversationDetail>(
+      `/api/conversations/${encodeURIComponent(conversationId)}`,
+    );
+    const link = detail.links.find((l) => l.targetType === 'task');
+    if (link) {
+      return client.get<TaskView>(`/api/tasks/${encodeURIComponent(link.targetId)}`);
+    }
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
 
 async function waitForTask(
   client: ApiClient,
@@ -81,12 +160,14 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
   // -------------------------------------------------------------------------
 
   addScriptOptions(program.command('do'))
-    .description('交给团队去做一件事：先建会话，再物化任务并派给 Worker')
-    .argument('<诉求>', '你要做的事，会原样成为任务的需求正文')
-    .option('--agent <Agent>', '指定 Worker（id 或名称）；不给则由内核路由并说明理由')
+    .description('交给团队去做一件事：先建会话，与 Manager 澄清，开始执行时才物化任务')
+    .argument('<诉求>', '你要做的事')
+    .option('--agent <Agent>', '指定 Worker（id 或名称）；给了就不经 Manager 澄清，直接派给它')
     .option('--title <标题>', '任务标题，默认取诉求首行')
     .option('--project <项目 id>', '归属项目')
     .option('--team <团队 id>', '归属团队')
+    .option('--direct', '绕过 Manager，由内核直接派给 Worker')
+    .option('--review <方式>', '验收方式：human（关单前要你放行）/ auto（派单方验收即关单）')
     .option('--wait', '等到任务提交/阻塞再返回（默认派完就返回）')
     .option('--detach', '派完就返回（默认行为，写出来是为了脚本可读）')
     .option('--timeout <秒>', '--wait 的等待上限秒数，默认 600')
@@ -101,6 +182,13 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
         if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
           throw new CoagentError('invalid_request', `--timeout 必须是正数秒数，实得 "${opts.timeout}"`);
         }
+        const review = opts.review === undefined ? undefined : String(opts.review);
+        if (review !== undefined && review !== 'human' && review !== 'auto') {
+          throw new CoagentError(
+            'invalid_request',
+            `--review 只能是 human 或 auto，实得 "${opts.review}"`,
+          );
+        }
 
         const { client } = await connect(out, resolveAutoStart(command));
         const started = await client.post<StartWorkResponse>('/api/work', {
@@ -109,11 +197,15 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
           ...(opts.agent ? { agent: String(opts.agent) } : {}),
           ...(opts.project ? { projectId: String(opts.project) } : {}),
           ...(opts.team ? { teamId: String(opts.team) } : {}),
+          ...(opts.direct ? { direct: true } : {}),
+          ...(review !== undefined ? { requiresHumanAcceptance: review === 'human' } : {}),
         });
 
         // SPEC §13：必须显示路由到哪与原因，不静默猜测
         printProgress(
-          `路由：派给 ${started.routing.agentName}（${started.routing.reason}）`,
+          started.routing.mode === 'manager'
+            ? `路由：交给 Manager ${started.routing.agentName}（${started.routing.reason}）`
+            : `路由：派给 ${started.routing.agentName}（${started.routing.reason}）`,
           out,
         );
 
@@ -121,22 +213,52 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
           printResult(
             started,
             () =>
-              `已派单。\n${renderTaskDetail(started.task)}\n\n` +
-              `旁听：coagent watch task:${started.task.id}\n` +
-              `验收：任务提交后进收件箱，用 \`coagent inbox list\` 查看`,
+              started.task === null
+                ? `已交给 Manager，等它澄清后才会物化任务。\n` +
+                  `  会话 ${started.conversation.id}（${started.conversation.title}）\n\n` +
+                  `旁听人机频道：coagent watch conversation:${started.conversation.id} --since 0\n` +
+                  `回它的话：coagent say conversation:${started.conversation.id} "…"`
+                : `已派单。\n${renderTaskDetail(started.task)}\n\n` +
+                  `旁听：coagent watch task:${started.task.id}\n` +
+                  `验收：任务提交后进收件箱，用 \`coagent inbox list\` 查看`,
             out,
           );
           return EXIT_OK;
         }
 
-        const settled = await waitForTask(client, started.task.id, timeoutSec * 1000, out);
+        const deadline = Date.now() + timeoutSec * 1000;
+        let task = started.task;
+        if (task === null) {
+          printProgress('等 Manager 澄清并物化任务…', out);
+          task = await waitForMaterialization(
+            client,
+            started.conversation.id,
+            timeoutSec * 1000,
+            out,
+          );
+          if (task === null) {
+            // 不当成失败：Manager 很可能正在等人回答澄清问题，那是**正常**的中间态。
+            // 报超时错误会让脚本以为出了故障，也会掩盖"该你说话了"这件事。
+            printResult(
+              started,
+              () =>
+                `Manager 还没有物化任务（多半在等你回答）。\n` +
+                `  会话 ${started.conversation.id}\n\n` +
+                `看它说了什么：coagent watch conversation:${started.conversation.id} --since 0\n` +
+                `回它的话：coagent say conversation:${started.conversation.id} "…"`,
+              out,
+            );
+            return EXIT_OK;
+          }
+          printProgress(`Manager 已物化任务 ${task.id}（派给 ${task.assigneeAgentId ?? '?'}）`, out);
+        }
+
+        const settled = await waitForTask(client, task.id, Math.max(deadline - Date.now(), 1), out);
         printResult(
           { ...started, task: settled },
           () =>
-            `任务已${settled.status === 'blocked' ? '阻塞' : '提交'}。\n${renderTaskDetail(settled)}\n\n` +
-            (settled.status === 'submitted' && settled.requiresHumanAcceptance
-              ? `等你验收：coagent inbox approve task:${settled.id}`
-              : `查看：coagent watch task:${settled.id} --since 0`),
+            `任务已${settledLabel(settled.status)}。\n${renderTaskDetail(settled)}\n\n` +
+            nextStepHint(settled),
           out,
         );
         return EXIT_OK;

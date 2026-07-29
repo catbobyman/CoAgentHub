@@ -275,20 +275,81 @@ export const startWorkSchema = z.strictObject({
   teamId: correlationId.nullish(),
   projectId: correlationId.nullish(),
   actor: z.string().min(1).max(200).optional(),
+  /**
+   * 关单前是否必须人放行（SPEC §5）。
+   *
+   * 03 号票期间这个字段在 REST 层被收回：那时没有 Manager，关掉人工验收就没有
+   * 任何验收方，任务会永久停在 submitted。04 号票的 Manager 上线后这个理由消失，
+   * 于是重新开放；不给时由内核按派单方推定（见 tasks/service.ts 的
+   * defaultRequiresHumanAcceptance）。
+   */
+  requiresHumanAcceptance: z.boolean().optional(),
+  /**
+   * 绕过 Manager 直接派单（SPEC §12：人拥有绕过 Manager 的直接确定性控制面）。
+   * 没有 Manager 时本来就是直派，这个字段只在有 Manager 时起作用。
+   */
+  direct: z.boolean().optional(),
 });
-// 刻意不开放 requiresHumanAcceptance：无 Manager 期间关掉人工验收就没有任何
-// 验收方了，任务会永久停在 submitted。等 04 号票的 Manager/Leader 上线再开。
 
 export const listTasksQuerySchema = z.strictObject({
   // 取值全集从状态机那张表来，不在这里手抄一份——抄一份就等于多了一处
   // "加新状态时必须记得同步"的地方，而漏改的症状是新状态永远查不出来。
   status: z.enum(TASK_STATUSES).optional(),
   assigneeAgentId: correlationId.optional(),
+  /** 派单方（human / agent:<id>）：看"Manager 派出去的活"用它 */
+  delegatedBy: z.string().min(1).max(200).optional(),
   teamId: correlationId.optional(),
   projectId: correlationId.optional(),
   limit: numericParam('limit')
     .refine((n) => n >= 1 && n <= 1000, 'limit 需在 1-1000 之间')
     .optional(),
+});
+
+// ---------------------------------------------------------------------------
+// 会话与 Manager（04 号票）
+// ---------------------------------------------------------------------------
+
+export const createConversationSchema = z.strictObject({
+  title: z.string().min(1).max(200),
+  actor: z.string().min(1).max(200).optional(),
+  /** 参与者：human / agent:<id>。不给则只有创建者 */
+  participants: z.array(z.string().min(1).max(200)).max(50).optional(),
+});
+
+/**
+ * 人在人机频道里说话（SPEC §4：Conversation 一等对象）。
+ *
+ * 这是 03 号票留的空缺：那时会话只在 `POST /api/work` 那条链里被写入，
+ * 因为还没有第二个说话的人。Manager 上线后澄清是**双向**的，
+ * 人必须有一条把回答说回去的路，否则澄清一轮就断在这里。
+ */
+export const conversationMessageSchema = z.strictObject({
+  text: z.string().min(1).max(200_000),
+  actor: z.string().min(1).max(200).optional(),
+  idempotencyKey: z.string().min(1).max(200).nullish(),
+});
+
+/** 会话线程：投影维度由路径上的会话 id 决定，故只留时间窗口那部分。 */
+export const conversationEventsQuerySchema = z.strictObject(eventWindowShape);
+
+/**
+ * 建/取 Workspace 的 Manager 单例（SPEC §5）。
+ *
+ * 幂等：已存在就原样返回，**不改它的配置**——把 vendor / cwd 改掉等于换一个
+ * 会话作用域，原来的对话历史会静默丢失（SPEC §2 约束 4）。要换请显式删旧的。
+ */
+export const ensureManagerSchema = z.strictObject({
+  name: z.string().min(1).max(100).optional(),
+  vendor: vendorSchema.optional(),
+  cwd: z
+    .string()
+    .min(1)
+    .max(4096)
+    .refine((value) => path.isAbsolute(value), 'cwd 必须是绝对路径')
+    .optional(),
+  model: z.string().min(1).max(200).nullish(),
+  systemPrompt: z.string().max(200_000).nullish(),
+  autoStart: z.boolean().optional(),
 });
 
 /** 任务线程：投影维度由路径上的任务 id 决定，故只留时间窗口那部分。 */

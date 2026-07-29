@@ -21,6 +21,10 @@ export interface ConversationRecord {
   /** open / closed */
   status: string;
   createdBy: string;
+  /** 这条线程上有谁：`human` / `agent:<id>`（SPEC §4） */
+  participants: string[];
+  /** Agent id → 它在 CLI 侧对应的会话存档 id（SPEC §2 约束 4 的续接依据） */
+  agentSessionIds: Record<string, string>;
   createdAt: string;
   updatedAt: string;
 }
@@ -35,14 +39,30 @@ interface ConversationRow {
   title: string;
   status: string;
   created_by: string;
+  participants: string[] | string | null;
+  agent_session_ids: Record<string, string> | string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
 
-const COLUMNS = 'id, title, status, created_by, created_at, updated_at';
+const COLUMNS =
+  'id, title, status, created_by, participants, agent_session_ids, created_at, updated_at';
 
 const toIso = (value: Date | string): string =>
   value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+
+/** JSONB 在 pg 驱动里已是对象、在 PGlite 里可能是字符串——两边都收敛。 */
+function parseJson<T>(value: unknown, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return value as T;
+}
 
 function toRecord(row: ConversationRow): ConversationRecord {
   return {
@@ -50,6 +70,8 @@ function toRecord(row: ConversationRow): ConversationRecord {
     title: row.title,
     status: row.status,
     createdBy: row.created_by,
+    participants: parseJson<string[]>(row.participants, []),
+    agentSessionIds: parseJson<Record<string, string>>(row.agent_session_ids, {}),
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
@@ -58,12 +80,74 @@ function toRecord(row: ConversationRow): ConversationRecord {
 export class ConversationStore {
   constructor(private readonly db: Queryable) {}
 
-  async create(input: { id: string; title: string; createdBy: string }): Promise<ConversationRecord> {
+  async create(input: {
+    id: string;
+    title: string;
+    createdBy: string;
+    participants?: string[];
+  }): Promise<ConversationRecord> {
     const { rows } = await this.db.query<ConversationRow>(
-      `INSERT INTO conversations (id, title, created_by) VALUES ($1,$2,$3) RETURNING ${COLUMNS}`,
-      [input.id, input.title, input.createdBy],
+      `INSERT INTO conversations (id, title, created_by, participants)
+       VALUES ($1,$2,$3,$4::jsonb) RETURNING ${COLUMNS}`,
+      [
+        input.id,
+        input.title,
+        input.createdBy,
+        JSON.stringify(input.participants ?? [input.createdBy]),
+      ],
     );
     return toRecord(rows[0]!);
+  }
+
+  /**
+   * 把一个参与者加进这条线程（幂等）。
+   *
+   * 用 SQL 侧的去重而不是"读出来改了再写回"：人机频道的参与者会在
+   * 「人说话」与「Manager 被拉进来」两条并发路径上被同时写，读改写会丢更新。
+   */
+  async addParticipant(conversationId: string, actor: string): Promise<ConversationRecord> {
+    const { rows } = await this.db.query<ConversationRow>(
+      `UPDATE conversations
+          SET participants = CASE
+                WHEN participants @> $2::jsonb THEN participants
+                ELSE participants || $2::jsonb
+              END,
+              updated_at = now()
+        WHERE id = $1
+      RETURNING ${COLUMNS}`,
+      [conversationId, JSON.stringify([actor])],
+    );
+    if (rows.length === 0) {
+      throw new CoagentError('not_found', `找不到会话 "${conversationId}"`, {
+        details: { conversationId },
+      });
+    }
+    return toRecord(rows[0]!);
+  }
+
+  /** 记下某个 Agent 在这条线程上用的 CLI 会话存档 id（SPEC §4 的 agent_session_ids）。 */
+  async recordAgentSession(
+    conversationId: string,
+    agentId: string,
+    sessionId: string,
+  ): Promise<void> {
+    await this.db.query(
+      `UPDATE conversations
+          SET agent_session_ids = agent_session_ids || $2::jsonb, updated_at = now()
+        WHERE id = $1`,
+      [conversationId, JSON.stringify({ [agentId]: sessionId })],
+    );
+  }
+
+  /** 某个参与者名下的会话，最近的在前。Manager 解析"我当前在聊哪条线程"用它。 */
+  async listForParticipant(actor: string, limit = 50): Promise<ConversationRecord[]> {
+    const { rows } = await this.db.query<ConversationRow>(
+      `SELECT ${COLUMNS} FROM conversations
+        WHERE participants @> $1::jsonb
+        ORDER BY id DESC LIMIT $2`,
+      [JSON.stringify([actor]), Math.min(Math.max(1, limit), 1000)],
+    );
+    return rows.map(toRecord);
   }
 
   async findById(id: string): Promise<ConversationRecord | null> {
@@ -113,6 +197,25 @@ export class ConversationStore {
        WHERE conversation_id = $1 AND target_type = $2 AND target_id = $3`,
       [conversationId, targetType, targetId],
     );
+  }
+
+  /**
+   * 反向查：这个对象挂在哪些会话上。
+   *
+   * 任务关单后要往"当初聊出它的那条人机频道"里汇报（SPEC §14），
+   * 而 conversation_links 是多对多的，任务身上并没有会话外键可查。
+   */
+  async linkedConversations(
+    targetType: ConversationTargetType,
+    targetId: string,
+  ): Promise<string[]> {
+    const { rows } = await this.db.query<{ conversation_id: string }>(
+      `SELECT conversation_id FROM conversation_links
+        WHERE target_type = $1 AND target_id = $2
+        ORDER BY created_at ASC, conversation_id ASC`,
+      [targetType, targetId],
+    );
+    return rows.map((r) => r.conversation_id);
   }
 
   async links(conversationId: string): Promise<ConversationLink[]> {

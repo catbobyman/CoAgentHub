@@ -122,6 +122,65 @@ async function describeWatchTarget(
 export function registerAgentCommands(program: Command, ctx: AgentCommandContext): void {
   const { connect } = ctx;
 
+  // -------------------------------------------------------------------------
+  // manager（SPEC §5：Workspace 单例）
+  // -------------------------------------------------------------------------
+
+  const manager = program
+    .command('manager')
+    .description('Manager：Workspace 单例，人机频道的对面（status / init）');
+
+  addScriptOptions(manager.command('status', { isDefault: true }))
+    .description('查看 Manager 是否就绪')
+    .action(async (_options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const { client } = await connect(out, resolveAutoStart(command));
+        const found = await client.get<AgentView>('/api/manager');
+        printResult(
+          found,
+          () =>
+            `Manager 已就绪。\n${renderAgentDetail(found)}\n\n` +
+            `派活给它：coagent do "…"\n` +
+            `直接跟它说话：coagent say agent:${found.name} "…"`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(manager.command('init'))
+    .description('创建 Manager（幂等：已存在就原样返回，不改它的配置）')
+    .option('--vendor <厂商>', 'CLI 厂商，默认 claude-code（唯一支持审批回调的）')
+    .option('--cwd <目录>', '工作目录；默认 ~/.coagenthub/manager')
+    .option('--model <模型>', '指定模型，默认用 CLI 自己的默认')
+    .option('--prompt <提示词>', '身份提示词，追加在平台协议层之后')
+    .option('--no-start', '只登记不拉起进程（建成休眠态，来消息时再唤醒）')
+    .action(async (_options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const opts = command.opts();
+        const { client } = await connect(out, resolveAutoStart(command));
+        printProgress('正在准备 Manager…', out);
+        const created = await client.post<AgentView & { created: boolean }>('/api/manager', {
+          ...(opts.vendor ? { vendor: String(opts.vendor) } : {}),
+          ...(opts.cwd ? { cwd: path.resolve(String(opts.cwd)) } : {}),
+          ...(opts.model ? { model: String(opts.model) } : {}),
+          ...(opts.prompt ? { systemPrompt: String(opts.prompt) } : {}),
+          ...(opts.start === false ? { autoStart: false } : {}),
+        });
+        printResult(
+          created,
+          () =>
+            `${created.created ? 'Manager 已创建' : 'Manager 早已存在（幂等返回）'}。\n` +
+            `${renderAgentDetail(created)}\n\n` +
+            `现在 \`coagent do "…"\` 会先交给它澄清需求，开始执行时才物化任务。`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
   const agent = program.command('agent').description('Agent 管理（create / list / show / logs / sleep / wake）');
 
   addScriptOptions(agent.command('create'))
@@ -260,17 +319,46 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
   // -------------------------------------------------------------------------
 
   addScriptOptions(program.command('say'))
-    .description('给目标发一条消息（当前支持 agent:<id 或名称>）')
-    .argument('<目标>', '形如 agent:worker-1')
+    .description('给目标发一条消息（agent:<id 或名称> / conversation:<会话 id>）')
+    .argument('<目标>', '形如 agent:worker-1 或 conversation:cnv_007')
     .argument('<消息>', '消息正文')
-    .option('--interrupt', '立即打断当前回合（默认排队，回合结束后注入）')
+    .option('--interrupt', '立即打断当前回合（默认排队，回合结束后注入）；仅对 agent 目标有效')
     .action(async (target: string, text: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const { client } = await connect(out, resolveAutoStart(command));
+        const interrupt = Boolean(command.opts().interrupt);
+
+        // 人机频道（SPEC §4）：说给会话，由内核转投给线程上的 Agent 参与者。
+        // 与 `say agent:` 的区别不只是投给谁——会话消息会留在人机频道的时间流里，
+        // 而直接投给 Agent 的消息只属于那个 Agent 的流。
+        if (target.startsWith('conversation:')) {
+          if (interrupt) {
+            throw new CoagentError(
+              'invalid_request',
+              '--interrupt 只对 agent 目标有效。会话消息按平台的排队语义投递（SPEC §6）。',
+            );
+          }
+          const conversationId = target.slice('conversation:'.length);
+          const result = await client.post<{ conversationId: string; deliveredTo: string[] }>(
+            `/api/conversations/${encodeRef(conversationId)}/messages`,
+            { text },
+          );
+          printResult(
+            result,
+            () =>
+              result.deliveredTo.length === 0
+                ? `消息已记进会话 ${result.conversationId}，但这条会话上没有 Agent 参与者，没人会回。`
+                : `消息已投给会话 ${result.conversationId} 上的 ${result.deliveredTo.length} 个 Agent。\n` +
+                  `看它怎么回：coagent watch conversation:${result.conversationId}`,
+            out,
+          );
+          return EXIT_OK;
+        }
+
         const result = await client.post<{ agentId: string; state: string }>(
           `/api/agents/${encodeRef(resolveAgentRef(target))}/messages`,
-          { text, ...(command.opts().interrupt ? { interrupt: true } : {}) },
+          { text, ...(interrupt ? { interrupt: true } : {}) },
         );
         printResult(
           result,

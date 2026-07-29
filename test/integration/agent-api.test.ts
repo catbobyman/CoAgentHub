@@ -9,6 +9,7 @@ import { removeTempDir } from '../helpers/tmpdir.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
 import { AgentSupervisor } from '../../src/kernel/agents/supervisor.js';
+import { createManagerService, type ManagerService } from '../../src/kernel/agents/manager.js';
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 
 /**
@@ -25,6 +26,7 @@ const FAKE_CLI = path.join(ROOT, 'test', 'helpers', 'fake-claude-cli.mjs');
 let harness: TestDb;
 let server: ApiServer;
 let supervisor: AgentSupervisor;
+let managerService: ManagerService;
 let base: string;
 let workDir: string;
 let scratchDir: string;
@@ -48,7 +50,11 @@ before(async () => {
     }),
     settings: { maxResumeRetries: 1, resumeBackoffMs: 20 },
   });
-  server = createApiServer({ eventLog, version: '0.1.0-test', supervisor });
+  managerService = createManagerService({
+    registry: supervisor,
+    defaults: { name: 'manager', vendor: 'claude-code', cwd: workDir, model: null },
+  });
+  server = createApiServer({ eventLog, version: '0.1.0-test', supervisor, managerService });
   const { port } = await server.listen({ host: '127.0.0.1', port: 0 });
   base = `http://127.0.0.1:${port}`;
 });
@@ -209,5 +215,54 @@ describe('/api/agents 消息端', () => {
     assert.equal(res.status, 400);
     // 与其他端点同一句式：无参端点也走 zod strict，提示措辞全站一致
     assert.match(((await res.json()) as any).error.message, /未知字段.*force/);
+  });
+});
+
+/**
+ * Manager 是 Workspace 单例（SPEC §5）。
+ *
+ * 单例这件事必须在**每一个入口**上都成立，而不只是在那个"正规"的入口上：
+ * `POST /api/manager` 与 `POST /api/agents {role:'manager'}` 是两条路，
+ * 两条都得撞上同一堵墙，否则单例就只是一句注释。
+ */
+describe('/api/manager：Workspace 单例', () => {
+  it('还没有 Manager 时报 not_found，并告诉人怎么建', async () => {
+    const res = await fetch(`${base}/api/manager`);
+    assert.equal(res.status, 404);
+    const body: any = await res.json();
+    assert.equal(body.error.code, 'not_found');
+    assert.match(body.error.message, /coagent manager init/);
+  });
+
+  it('POST 幂等：第一次 201 created:true，第二次 200 created:false', async () => {
+    const first = await post('/api/manager', { autoStart: false });
+    assert.equal(first.status, 201);
+    const created: any = await first.json();
+    assert.equal(created.created, true);
+    assert.equal(created.role, 'manager');
+
+    const second = await post('/api/manager', { autoStart: false });
+    assert.equal(second.status, 200);
+    const reused: any = await second.json();
+    assert.equal(reused.created, false);
+    assert.equal(reused.id, created.id);
+  });
+
+  it('绕道 /api/agents 也建不出第二个 Manager', async () => {
+    await post('/api/manager', { autoStart: false });
+    const res = await createAgent('manager-2', { role: 'manager', autoStart: false });
+    assert.equal(res.status, 409);
+    const body: any = await res.json();
+    assert.equal(body.error.code, 'conflict');
+    assert.match(body.error.message, /单例/);
+
+    const listed: any = await json(fetch(`${base}/api/agents`));
+    assert.equal(listed.agents.filter((a: any) => a.role === 'manager').length, 1);
+  });
+
+  it('未知字段照样被拒（与其他端点同一条纪律）', async () => {
+    const res = await post('/api/manager', { vendour: 'claude-code' });
+    assert.equal(res.status, 400);
+    assert.match(((await res.json()) as any).error.message, /未知字段.*vendour/);
   });
 });

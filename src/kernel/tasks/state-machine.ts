@@ -11,10 +11,10 @@ import { CoagentError } from '../../shared/errors.js';
  * 人工验收、内核内部重派）在改 DB 之前必须先过它。加新入口不改这张表，
  * 只是多一个调用者；加新状态则必须动这张表，评审时一眼可见。
  *
- * ## 迁移入口只有两类（04 号票请沿用）
+ * ## 迁移入口只有两类（后续票请沿用）
  *
  *   1. `kernel/tasks/service.ts` 的领域服务方法；
- *   2. 经由 1 的 MCP 工具与 REST 路由。
+ *   2. 经由 1 的 MCP 工具（Worker 面与派单方面）与 REST 路由。
  *
  * **不存在"直接写 status 列"的路径**——TaskStore 只暴露带 expectedStatus 的
  * 条件更新，绕过状态机就写不进去。
@@ -33,6 +33,18 @@ export const TASK_STATUSES = [
   'revision',
   /** 卡住了，等人解除 */
   'blocked',
+  /**
+   * 被派单方或人撤单（终态）。
+   *
+   * **这是 04 号票对 SPEC 的一处补齐，不是自由发挥。** §10 的派单方工具表里写着
+   * `cancel_task`、§7 的人类介入原语里写着"暂停/恢复/取消任务"，但 §8.3 的状态图
+   * 没画这条边、也没有对应状态。三处必须一致，否则 `cancel_task` 只能是一个
+   * 改不动状态的空工具——那正是本项目反复要根除的形态（工具报成功、状态没动）。
+   *
+   * 选择"新增终态"而不是"删除任务行"：任务目录、事件流、收件箱条目都已经存在，
+   * 删行会让它们变成指向空气的孤儿；而撤单本身是需要被审计的一次决定。
+   */
+  'cancelled',
 ] as const;
 
 export type TaskStatus = (typeof TASK_STATUSES)[number];
@@ -52,6 +64,7 @@ export const TASK_TRIGGERS = [
   'request_revision',
   'report_blocked',
   'redispatch',
+  'cancel_task',
 ] as const;
 
 export type TaskTrigger = (typeof TASK_TRIGGERS)[number];
@@ -71,6 +84,13 @@ const TRANSITIONS: Record<TaskTrigger, TransitionRule> = {
   request_revision: { from: ['submitted'], to: 'revision', label: '打回重做' },
   report_blocked: { from: ['submitted'], to: 'blocked', label: '结果为 BLOCKED，转阻塞' },
   redispatch: { from: ['revision', 'blocked'], to: 'assigned', label: '重新派单' },
+  // 撤单从任何非终态发起都合法（SPEC §10 `cancel_task`）：不该逼派单方先把一个
+  // 已经不要了的任务推进到某个"可以取消"的状态才准取消。
+  cancel_task: {
+    from: ['assigned', 'in_progress', 'submitted', 'revision', 'blocked'],
+    to: 'cancelled',
+    label: '撤单',
+  },
 };
 
 /** 终态：不再有任何合法出边。 */
@@ -117,7 +137,12 @@ export function assertTransition(from: TaskStatus, trigger: TaskTrigger): TaskSt
  * 状态机加了新状态时客户端会静静地一直等下去。
  */
 export function isSettledStatus(status: string): boolean {
-  return status === 'submitted' || status === 'completed' || status === 'blocked';
+  return (
+    status === 'submitted' ||
+    status === 'completed' ||
+    status === 'blocked' ||
+    status === 'cancelled'
+  );
 }
 
 /** 把任意字符串收敛成状态，认不出就抛——DB 里出现未知状态属于数据损坏，不该静默。 */

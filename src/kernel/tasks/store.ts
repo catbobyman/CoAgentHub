@@ -131,6 +131,7 @@ export class TaskStore {
     if (filter.status !== undefined) where.push(`status = ${bind(filter.status)}`);
     if (filter.assigneeAgentId !== undefined)
       where.push(`assignee_agent_id = ${bind(filter.assigneeAgentId)}`);
+    if (filter.delegatedBy !== undefined) where.push(`delegated_by = ${bind(filter.delegatedBy)}`);
     if (filter.teamId !== undefined) where.push(`team_id = ${bind(filter.teamId)}`);
     if (filter.projectId !== undefined) where.push(`project_id = ${bind(filter.projectId)}`);
 

@@ -1,0 +1,128 @@
+import { z } from 'zod';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { toCoagentError } from '../../shared/errors.js';
+import type { KernelEvent } from '../events/types.js';
+import { renderTaskBriefing } from '../prompts/dispatch.js';
+import type { TaskService } from '../tasks/service.js';
+import type { TaskRecord } from '../tasks/types.js';
+import type { AgentRecord } from '../agents/types.js';
+
+/**
+ * MCP 工具面的公共件（SPEC §10）。
+ *
+ * Worker 面与派单方面共用这些：返回形状、错误翻译、参数校验、任务/线程渲染。
+ * 抄两份的话，"错误怎么回给模型"这类决定会在两处慢慢分叉，而分叉的症状是
+ * 某一类 Agent 收到的错误信息突然变得没法自我修正。
+ */
+
+export interface ToolContext {
+  agent: Pick<AgentRecord, 'id' | 'name' | 'role'>;
+  taskService: TaskService;
+}
+
+export function ok(text: string): CallToolResult {
+  return { content: [{ type: 'text', text }] };
+}
+
+/**
+ * 失败结果。既给人话也给结构化错误——SPEC §10 要求结构化错误码，
+ * 而工具的读者是语言模型，只给码它读不懂，只给话又没法程序化处理。
+ */
+export function fail(error: unknown): CallToolResult {
+  const coagent = toCoagentError(error);
+  const structured = {
+    error: {
+      code: coagent.code,
+      message: coagent.message,
+      ...(coagent.details !== undefined ? { details: coagent.details } : {}),
+    },
+  };
+  return {
+    isError: true,
+    content: [
+      {
+        type: 'text',
+        text: `【工具失败：${coagent.code}】${coagent.message}\n\n结构化错误：${JSON.stringify(structured)}`,
+      },
+    ],
+  };
+}
+
+export async function guard(run: () => Promise<CallToolResult>): Promise<CallToolResult> {
+  try {
+    return await run();
+  } catch (error) {
+    return fail(error);
+  }
+}
+
+export const taskIdArg = z
+  .string()
+  .min(1)
+  .max(128)
+  .optional()
+  .describe('任务 id；省略时自动解析成你名下唯一那个未完成任务');
+
+export const idempotencyArg = z
+  .string()
+  .min(1)
+  .max(200)
+  .optional()
+  .describe('客户端幂等键：同键重复调用只生效一次，返回首次结果');
+
+/**
+ * 任务详情。现场描述复用派单消息那一份（{@link renderTaskBriefing}）——
+ * 任务目录协议改动时只有一处要跟着改，Agent 从哪条路径拿到的都是同一份。
+ */
+export function describeTask(task: TaskRecord, spec: string | null): string {
+  return [
+    `状态：${task.status}`,
+    `派单方：${task.delegatedBy}`,
+    `执行者：${task.assigneeAgentId ?? '（无）'}`,
+    `验收方式：${task.requiresHumanAcceptance ? '需人工验收（派单方通过后仍要人放行）' : '自动验收'}`,
+    task.resultStatus ? `已提交结果：${task.resultStatus}` : null,
+    task.revisionCount > 0 ? `已返工次数：${task.revisionCount}` : null,
+    task.lastNote ? `最近附注：${task.lastNote}` : null,
+    '',
+    renderTaskBriefing(task),
+    ...(spec === null ? [] : ['', '--- spec.md ---', spec]),
+  ]
+    .filter((line): line is string => line !== null)
+    .join('\n');
+}
+
+/** 任务列表里的一行。给模型看的，所以状态与谁在做要一眼可辨。 */
+export function taskLine(task: TaskRecord): string {
+  return (
+    `${task.id}  [${task.status}]  ${task.title}` +
+    `（执行者 ${task.assigneeAgentId ?? '无'}` +
+    `${task.resultStatus ? `，结果 ${task.resultStatus}` : ''}` +
+    `${task.revisionCount > 0 ? `，返工 ${task.revisionCount} 次` : ''}）`
+  );
+}
+
+const clip = (text: string, limit = 600): string =>
+  text.length <= limit ? text : `${text.slice(0, limit)}…`;
+
+const str = (value: unknown): string =>
+  value === undefined || value === null ? '' : String(value);
+
+/**
+ * 线程里的一条事件渲染成一行（`read_thread` 用）。
+ *
+ * 刻意不复用 CLI 的渲染器：那是给人看的（带颜色宽度考量、中文标签），
+ * 而这里是给模型看的——**类型原样保留**比翻译成中文标签更有用，
+ * 模型可以据此判断"这条是状态迁移还是谁在说话"。
+ */
+export function threadLine(event: KernelEvent): string {
+  const payload = event.payload;
+  const body =
+    str(payload.text) ||
+    str(payload.message) ||
+    str(payload.summary) ||
+    str(payload.detail) ||
+    str(payload.note) ||
+    (payload.from !== undefined ? `${str(payload.from)} → ${str(payload.to)}` : '') ||
+    str(payload.title);
+  return `[${event.seq}] ${event.ts} ${event.type} ${event.actor}${body ? `：${clip(body)}` : ''}`;
+}

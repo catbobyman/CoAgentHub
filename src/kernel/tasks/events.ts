@@ -16,6 +16,19 @@ export const TASK_EVENT_TYPES = {
   resultSubmitted: 'task.result.submitted',
   /** 任务线程里的一条消息（Worker 的进度播报、人的插话） */
   message: 'task.thread.message',
+
+  /**
+   * 内核把验收请求投给了派单方（SPEC §5 验收链自动）。
+   *
+   * 单独一条事件而不是只发消息：验收链卡住时，第一个要回答的问题是
+   * "验收请求到底发出去没有"。只发消息的话，答案埋在 Agent 的事件流里，
+   * 而任务线程上什么都看不见。
+   */
+  reviewRequested: 'task.review.requested',
+  /** 派单方验收通过。任务标了"需人工验收"时它并不关单，只是背书 */
+  reviewAccepted: 'task.review.accepted',
+  /** 撤单（SPEC §10 cancel_task）。payload.notified 说明执行者是否收到了通知 */
+  cancelled: 'task.lifecycle.cancelled',
 } as const;
 
 /**
@@ -28,6 +41,13 @@ export const NOTIFICATION_TASK_EVENT_TYPES = {
   reviewRequired: 'notification.task.review_required',
   /** 任务卡住了，等你解除 */
   blocked: 'notification.task.blocked',
+  /**
+   * 验收请求没能送达派单方 —— 任务已提交却没有人在验收。
+   *
+   * 必须进收件箱：否则症状是任务安静地停在 submitted，而"停在 submitted"
+   * 与"正在被验收"在任何视图里长得一模一样。
+   */
+  reviewUndeliverable: 'notification.task.review_undeliverable',
 } as const;
 
 /** Conversation 域（SPEC §4：一等线程对象）。 */
@@ -36,6 +56,15 @@ export const CONVERSATION_EVENT_TYPES = {
   message: 'conversation.thread.message',
   /** 对话物化成任务的那一刻（SPEC §4：开始执行时物化 Task） */
   taskMaterialized: 'conversation.lifecycle.task_materialized',
+  /** 由该会话物化出来的任务关单了；人机频道据此知道"这件事结束了" */
+  taskCompleted: 'conversation.lifecycle.task_completed',
+  /**
+   * 消息没能送达会话里的 Agent（如 Manager 的 CLI 起不来）。
+   *
+   * 与 task.lifecycle.delegate_failed 同款理由：会话已经建出来了、人也说了话，
+   * 唯独没人收到——不留这条事件的话，人机频道看起来就只是"Manager 没理你"。
+   */
+  dispatchFailed: 'conversation.lifecycle.dispatch_failed',
 } as const;
 
 /**

@@ -15,10 +15,13 @@ import {
  * 任何调用路径（MCP 工具、REST、人工验收）都得先过它。
  */
 describe('任务状态机 (SPEC §8.3)', () => {
-  it('状态全集就是规格里那六个', () => {
+  it('状态全集 = 规格 §8.3 那六个 + 撤单终态', () => {
     assert.deepEqual([...TASK_STATUSES].sort(), [
       'assigned',
       'blocked',
+      // §10 的派单方工具表有 cancel_task、§7 的介入原语有"取消任务"，
+      // 但 §8.3 的状态图漏画了这条边。04 号票补齐，见 state-machine.ts 的说明。
+      'cancelled',
       'completed',
       'in_progress',
       'revision',
@@ -37,6 +40,15 @@ describe('任务状态机 (SPEC §8.3)', () => {
     assert.equal(assertTransition('submitted', 'report_blocked'), 'blocked');
     assert.equal(assertTransition('revision', 'redispatch'), 'assigned');
     assert.equal(assertTransition('blocked', 'redispatch'), 'assigned');
+  });
+
+  it('撤单：任何未终结的状态都能取消，终态不能', () => {
+    for (const from of ['assigned', 'in_progress', 'submitted', 'revision', 'blocked'] as const) {
+      assert.equal(assertTransition(from, 'cancel_task'), 'cancelled');
+    }
+    assert.throws(() => assertTransition('completed', 'cancel_task'), CoagentError);
+    assert.throws(() => assertTransition('cancelled', 'cancel_task'), CoagentError);
+    assert.equal(isTerminalStatus('cancelled'), true);
   });
 
   it('未 ack 就提交是非法迁移，报 invalid_transition 而不是悄悄放行', () => {

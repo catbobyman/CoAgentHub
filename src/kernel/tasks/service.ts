@@ -4,7 +4,13 @@ import { ID_PREFIX, newId } from '../../shared/ids.js';
 import type { Queryable } from '../db/queryable.js';
 import type { EventLog } from '../events/event-log.js';
 import type { KernelEvent } from '../events/types.js';
-import { ACTOR_HUMAN, ACTOR_KERNEL } from '../events/types.js';
+import {
+  ACTOR_HUMAN,
+  ACTOR_KERNEL,
+  actorForAgent,
+  agentIdOfActor,
+  isHumanActor,
+} from '../events/types.js';
 import {
   ConversationStore,
   type ConversationLink,
@@ -12,7 +18,12 @@ import {
 } from '../conversations/store.js';
 import { InboxProjection, type InboxItem } from '../inbox/projection.js';
 import {
+  renderCancelMessage,
+  renderClarifyMessage,
   renderDispatchMessage,
+  renderHumanReplyMessage,
+  renderReportToHumanMessage,
+  renderReviewRequestMessage,
   renderRevisionMessage,
   renderUnblockMessage,
 } from '../prompts/dispatch.js';
@@ -78,10 +89,24 @@ export interface DelegateTaskInput {
   conversationId?: string | null;
   teamId?: string | null;
   projectId?: string | null;
-  /** 默认 true（SPEC §5：无 Manager 期间任务默认需人工验收） */
+  /**
+   * 关单前是否必须人放行（SPEC §5）。
+   *
+   * 不给时按**派单方是谁**推定，见 {@link defaultRequiresHumanAcceptance}：
+   * 人派的单默认要人验收（除了人没有第二个验收方），Agent 派的单默认自动验收
+   * （派单方自己就是验收方，这正是 §5 说的"验收链默认全自动"）。
+   */
   requiresHumanAcceptance?: boolean;
   /** 派单附注，进派单消息 */
   note?: string | null;
+  /** 客户端幂等键（SPEC §10）。重复派单会建出第二个任务，所以这条链必须可幂等。 */
+  idempotencyKey?: string | null;
+}
+
+/** 验收方：派单方是 Agent 时就是它自己（SPEC §5 验收链）。 */
+export interface TaskReviewer {
+  agentId: string;
+  name: string;
 }
 
 export interface SubmitTaskResult {
@@ -92,6 +117,8 @@ export interface SubmitTaskResult {
   success: boolean;
   /** 提交后是否在等人放行 */
   awaitingHumanAcceptance: boolean;
+  /** 内核把验收请求投给了谁；没有派单方 Agent 时为 null */
+  reviewer: TaskReviewer | null;
 }
 
 export interface WorkerRouting {
@@ -101,10 +128,26 @@ export interface WorkerRouting {
   reason: string;
 }
 
+/**
+ * `coagent do` 这一次走的是哪条路（SPEC §13：必须显示路由到哪与原因）。
+ *
+ * - `manager`：交给 Manager 澄清，任务要等它 delegate_task 才物化（SPEC §4、§14）；
+ * - `direct`：内核直接派给 Worker（没有 Manager，或人显式 `--direct` 绕过它）。
+ */
+export interface StartWorkRouting extends WorkerRouting {
+  mode: 'manager' | 'direct';
+}
+
 export interface StartWorkResult {
   conversation: ConversationRecord;
-  task: TaskRecord;
-  routing: WorkerRouting;
+  /**
+   * 已物化的任务。
+   *
+   * **manager 模式下是 null** —— 这正是 SPEC §4 的"随便聊两句不自动生成 Task"：
+   * 人说了一句话，此刻只有一条会话，任务要等 Manager 判断"可以开工了"才存在。
+   */
+  task: TaskRecord | null;
+  routing: StartWorkRouting;
 }
 
 /** 任务状态迁移的公共入参。 */
@@ -117,8 +160,30 @@ interface TransitionRequest {
   idempotencyKey?: string | null;
 }
 
+/** 幂等键的作用域（SPEC §10）：`工具名:调用方:主体:客户端键`，见 {@link TaskService.idempotent}。 */
+interface IdempotencyScope {
+  callerId: string;
+  /** 这次操作的主体对象（任务 id / 会话 id）；没有就给 null */
+  subjectId: string | null;
+  key?: string | null;
+}
+
 const clip = (text: string, limit: number): string =>
   text.length <= limit ? text : `${text.slice(0, limit)}…`;
+
+/**
+ * 关单前要不要人放行的默认值（SPEC §5）。
+ *
+ * 规则只有一句：**看有没有第二个验收方**。
+ * 人直接派的单，除了人自己没有别人能验收，所以默认 true；Agent（Manager/Leader）
+ * 派的单，派单方就是验收方，默认 false —— 这才是 §5 说的"验收链默认全自动"。
+ *
+ * 03 号票期间这个值被硬编码成 true，因为那时根本没有 Manager，设 false 会让任务
+ * 永久停在 submitted。Manager 上线后这个理由消失了，于是恢复成按派单方推定。
+ */
+export function defaultRequiresHumanAcceptance(delegatedBy: string): boolean {
+  return agentIdOfActor(delegatedBy) === null;
+}
 
 export class TaskService {
   private readonly tasks: TaskStore;
@@ -152,17 +217,16 @@ export class TaskService {
    */
   private async idempotent<T>(
     scope: string,
-    request: TransitionRequest,
+    context: IdempotencyScope,
     run: () => Promise<T>,
   ): Promise<T> {
-    const key = request.idempotencyKey;
-    const context = { taskId: request.taskId, callerId: request.agentId ?? request.actor };
+    const key = context.key;
     if (!key) return run();
-    // 键必须带上**调用方与任务**两个维度。只用 `工具名:客户端键` 的话，
+    // 键必须带上**调用方与主体**两个维度。只用 `工具名:客户端键` 的话，
     // 一个 Worker 在下一个任务里复用同一个键（模型极爱用 "1" / "retry"）就会
     // 拿回上一个任务的结果，而新任务静默停在原状态——这是最难查的一类失败：
     // 工具报成功、日志里没有错误、只有状态没动。
-    const fullKey = `${scope}:${context.callerId}:${context.taskId ?? '-'}:${key}`;
+    const fullKey = `${scope}:${context.callerId}:${context.subjectId ?? '-'}:${key}`;
     const prior = await this.options.eventLog.findByIdempotencyKey(fullKey);
     if (prior !== null) return prior.payload.result as T;
 
@@ -171,10 +235,24 @@ export class TaskService {
       type: IDEMPOTENCY_EVENT_TYPE,
       actor: ACTOR_KERNEL,
       idempotencyKey: fullKey,
-      payload: { scope, taskId: context.taskId, callerId: context.callerId, result: result as unknown },
+      payload: {
+        scope,
+        subjectId: context.subjectId,
+        callerId: context.callerId,
+        result: result as unknown,
+      },
     });
     // 竞态：另一个并发调用抢先记下了结果，以它为准，保证两边返回同一份
     return created ? result : (event.payload.result as T);
+  }
+
+  /** 状态迁移类调用的幂等作用域：调用方是那个 Agent（没有就是 actor），主体是任务。 */
+  private static scopeOf(request: TransitionRequest): IdempotencyScope {
+    return {
+      callerId: request.agentId ?? request.actor,
+      subjectId: request.taskId,
+      key: request.idempotencyKey ?? null,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -193,7 +271,11 @@ export class TaskService {
     return readSpec(task.dir);
   }
 
-  createConversation(input: { title: string; createdBy?: string }): Promise<ConversationRecord> {
+  createConversation(input: {
+    title: string;
+    createdBy?: string;
+    participants?: string[];
+  }): Promise<ConversationRecord> {
     return this.doCreateConversation(input);
   }
 
@@ -209,6 +291,25 @@ export class TaskService {
     return this.conversations.links(conversationId);
   }
 
+  /** 某个参与者（human / agent:<id>）名下的会话，最近的在前。 */
+  listConversationsFor(actor: string, limit?: number): Promise<ConversationRecord[]> {
+    return this.conversations.listForParticipant(actor, limit);
+  }
+
+  /** 线程投影：任务线程或会话线程（SPEC §7：同一条流按关联字段过滤）。 */
+  readThread(filter: {
+    taskId?: string;
+    conversationId?: string;
+    limit?: number;
+  }): Promise<KernelEvent[]> {
+    return this.options.eventLog.query({
+      ...(filter.taskId !== undefined ? { taskId: filter.taskId } : {}),
+      ...(filter.conversationId !== undefined ? { conversationId: filter.conversationId } : {}),
+      limit: filter.limit ?? 100,
+      order: 'asc',
+    });
+  }
+
   inboxProjection(): InboxProjection {
     return this.inbox;
   }
@@ -216,39 +317,114 @@ export class TaskService {
   private async doCreateConversation(input: {
     title: string;
     createdBy?: string;
+    participants?: string[];
   }): Promise<ConversationRecord> {
+    const createdBy = input.createdBy ?? ACTOR_HUMAN;
     const conversation = await this.conversations.create({
       id: newId('conversation'),
       title: input.title,
-      createdBy: input.createdBy ?? ACTOR_HUMAN,
+      createdBy,
+      participants: input.participants ?? [createdBy],
     });
     await this.options.eventLog.append({
       type: CONVERSATION_EVENT_TYPES.created,
       actor: conversation.createdBy,
       conversationId: conversation.id,
-      payload: { title: conversation.title },
+      payload: { title: conversation.title, participants: conversation.participants },
     });
     return conversation;
   }
 
   /**
-   * 往会话线程发一条消息（`coagent do` 的原始诉求就走这里落库）。
+   * 往会话线程发一条消息（人机频道的双向发言都走这里）。
    *
-   * 目前只有 {@link TaskService.startWork} 调它，所以保持私有——04 号票接
-   * Manager 澄清（人与 Manager 来回说话）时再放开，那时才有真实的第二个调用方。
+   * `deliver` 决定要不要顺带投给线程上的 Agent 参与者：
+   * - 人说话 → 要投（否则 Manager 永远不知道人回了什么，澄清一轮就断在这儿）；
+   * - Agent 说话 → 不投（那是说给人听的；投回去会让 Agent 收到自己的话）。
+   *
+   * 投递失败**不吞**：会话里留下 dispatch_failed 事件并抛错，因为"人说了话、
+   * 而对面根本没收到"与"对面收到了还没回"在任何视图里长得一模一样。
    */
-  private async postConversationMessage(input: {
+  async postConversationMessage(input: {
     conversationId: string;
     text: string;
     actor?: string;
-  }): Promise<KernelEvent> {
-    await this.conversations.require(input.conversationId);
-    return this.options.eventLog.append({
+    agentId?: string | null;
+    /** 默认按 actor 判定：人说话就投递，Agent 说话不投递 */
+    deliver?: boolean;
+    idempotencyKey?: string | null;
+  }): Promise<{ event: KernelEvent; deliveredTo: string[] }> {
+    const conversation = await this.conversations.require(input.conversationId);
+    const actor = input.actor ?? ACTOR_HUMAN;
+    const isAgentSpeaking = agentIdOfActor(actor) !== null;
+
+    const event = await this.options.eventLog.append({
       type: CONVERSATION_EVENT_TYPES.message,
-      actor: input.actor ?? ACTOR_HUMAN,
-      conversationId: input.conversationId,
+      actor,
+      conversationId: conversation.id,
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+      ...(input.idempotencyKey
+        ? { idempotencyKey: `conversation-message:${conversation.id}:${input.idempotencyKey}` }
+        : {}),
       payload: { text: input.text },
     });
+
+    const shouldDeliver = input.deliver ?? !isAgentSpeaking;
+    if (!shouldDeliver) return { event, deliveredTo: [] };
+
+    const targets = conversation.participants
+      .map((p) => agentIdOfActor(p))
+      .filter((id): id is string => id !== null && id !== agentIdOfActor(actor));
+
+    const deliveredTo: string[] = [];
+    for (const agentId of targets) {
+      await this.deliverToConversationAgent(conversation, agentId, {
+        text: renderHumanReplyMessage(conversation, input.text),
+        actor,
+      });
+      deliveredTo.push(agentId);
+    }
+    return { event, deliveredTo };
+  }
+
+  /**
+   * 把一条消息投给会话里的某个 Agent，并把它的 CLI 会话 id 记进 conversation。
+   *
+   * 记 session id 是 SPEC §4 的 `agent_session_ids` 落地：将来要"接着这条线程聊"
+   * 就得知道当初用的是哪个会话存档（SPEC §2 约束 4：resume 必须回原会话与原目录）。
+   */
+  private async deliverToConversationAgent(
+    conversation: ConversationRecord,
+    agentId: string,
+    message: { text: string; actor: string },
+  ): Promise<void> {
+    try {
+      const delivered = (await this.options.agents.send(agentId, {
+        text: message.text,
+        actor: message.actor,
+        conversationId: conversation.id,
+      })) as TaskAgentRef | undefined;
+      const sessionId = delivered?.sessionId ?? null;
+      if (sessionId) {
+        await this.conversations
+          .recordAgentSession(conversation.id, agentId, sessionId)
+          .catch((error) => this.options.onError?.(error));
+      }
+    } catch (error) {
+      await this.options.eventLog
+        .append({
+          type: CONVERSATION_EVENT_TYPES.dispatchFailed,
+          actor: ACTOR_KERNEL,
+          conversationId: conversation.id,
+          agentId,
+          payload: {
+            reason: error instanceof Error ? error.message : String(error),
+            text: clip(message.text, 500),
+          },
+        })
+        .catch((logError) => this.options.onError?.(logError));
+      throw error;
+    }
   }
 
   /** 往任务线程发一条消息（Worker 的进度播报、人的插话）。 */
@@ -344,7 +520,21 @@ export class TaskService {
    * 遗留风险：内核在补偿跑完之前被强杀，会留下孤儿记录/目录。这类"崩在半路"
    * 只能靠启动对账兜底（SPEC §6），那是 10 号票的事。
    */
-  async delegate(input: DelegateTaskInput): Promise<TaskRecord> {
+  delegate(input: DelegateTaskInput): Promise<TaskRecord> {
+    // 幂等作用域的"主体"用会话 id：派单发生时任务还不存在，而同一条会话上
+    // 重复 delegate 正是要防的那件事（Manager 重试一次就多一个任务）。
+    return this.idempotent(
+      'delegate_task',
+      {
+        callerId: input.delegatedBy,
+        subjectId: input.conversationId ?? null,
+        key: input.idempotencyKey ?? null,
+      },
+      () => this.doDelegate(input),
+    );
+  }
+
+  private async doDelegate(input: DelegateTaskInput): Promise<TaskRecord> {
     // 前置校验放在建任何东西之前：派单目标不存在是最常见的失败，
     // 让它在"什么都还没建"的时候失败，回滚就完全不必发生。
     const assignee = await this.options.agents.get(input.assignee);
@@ -365,7 +555,8 @@ export class TaskService {
         assigneeAgentId: assignee.id,
         teamId: input.teamId ?? assignee.teamId ?? null,
         projectId: input.projectId ?? assignee.projectId ?? null,
-        requiresHumanAcceptance: input.requiresHumanAcceptance ?? true,
+        requiresHumanAcceptance:
+          input.requiresHumanAcceptance ?? defaultRequiresHumanAcceptance(input.delegatedBy),
       });
       undo.push(() => this.tasks.hardDeleteForRollback(taskId));
 
@@ -373,6 +564,16 @@ export class TaskService {
         const conversationId = input.conversationId;
         await this.conversations.link(conversationId, 'task', taskId);
         undo.push(() => this.conversations.unlink(conversationId, 'task', taskId));
+        // "物化"就发生在这一刻，所以事件必须由这里发出，而不是由某个调用方补一条。
+        // 早先它挂在 startWork 的直派分支上，结果 Manager 派单时人机频道的时间流里
+        // 完全看不到任务是什么时候冒出来的——而那正是人最关心的一刻（SPEC §4）。
+        await this.options.eventLog.append({
+          type: CONVERSATION_EVENT_TYPES.taskMaterialized,
+          actor: input.delegatedBy,
+          conversationId,
+          taskId,
+          payload: { taskId, title: task.title },
+        });
       }
 
       // 2) 任务目录骨架
@@ -451,11 +652,19 @@ export class TaskService {
   }
 
   /**
-   * `coagent do` 的内核入口：先建 Conversation，再物化 Task（SPEC §4、§13、§14）。
+   * `coagent do` 的内核入口：先建 Conversation，**开始执行时才物化 Task**（SPEC §4、§13、§14）。
    *
-   * 04 号票会把「Manager 澄清」插在建 Conversation 与物化 Task 之间——
-   * 那时这个方法会多一个"等澄清完成"的分支，但**入口仍然只有这一个**，
-   * GUI 的"新建工作"与 CLI 的 `do` 不会各自维护一套。
+   * ## 两条路，一个入口
+   *
+   * - **有 Manager**（且没显式 `--direct`）：建完会话就把诉求交给 Manager 澄清，
+   *   本方法返回时 `task` 是 **null** —— 任务要等 Manager 判断"可以开工了"、
+   *   调 `delegate_task` 时才存在。这就是 SPEC §4 的"随便聊两句不自动生成 Task"。
+   * - **没有 Manager，或人显式绕过**：内核直接路由并派单（03 号票那条路），
+   *   它同时是 SPEC §12 说的"人拥有绕过 Manager 的直接确定性控制面"。
+   *
+   * 两条路都在这一个方法里，是因为 GUI 的"新建工作"、CLI 的 `do`、将来的
+   * MCP `create_project` 必须共用同一条物化链条；各写一套的话，"什么时候才算
+   * 开始执行"这个判断会在三处慢慢分叉。
    */
   async startWork(input: {
     request: string;
@@ -465,17 +674,25 @@ export class TaskService {
     projectId?: string | null;
     requiresHumanAcceptance?: boolean;
     actor?: string;
+    /** 绕过 Manager 直接派单（SPEC §12：人的直接控制面） */
+    direct?: boolean;
   }): Promise<StartWorkResult> {
     const actor = input.actor ?? ACTOR_HUMAN;
-    // 路由先行：派不出去就别建会话，免得每次手滑都留一条空对话
-    const routed = await this.routeWorker(input.assignee ?? null);
-
     const title = (input.title?.trim() || deriveTitle(input.request)).slice(0, 200);
+    const manager = input.direct === true ? null : await this.findManager();
+
+    if (manager !== null && !input.assignee) {
+      return this.startWorkViaManager(manager, { request: input.request, title, actor });
+    }
+
+    // 直派：路由先行，派不出去就别建会话，免得每次手滑都留一条空对话
+    const routed = await this.routeWorker(input.assignee ?? null);
     const conversation = await this.doCreateConversation({ title, createdBy: actor });
     await this.postConversationMessage({
       conversationId: conversation.id,
       text: input.request,
       actor,
+      deliver: false,
     });
 
     const task = await this.delegate({
@@ -491,18 +708,92 @@ export class TaskService {
         : {}),
     });
 
-    await this.options.eventLog.append({
-      type: CONVERSATION_EVENT_TYPES.taskMaterialized,
-      actor,
-      conversationId: conversation.id,
-      taskId: task.id,
-      payload: { taskId: task.id, title: task.title },
-    });
+    // 物化事件由 delegate 发出（那才是任务真正诞生的地方），这里不必再补一条
 
     return {
       conversation,
       task,
-      routing: { agentId: routed.agent.id, agentName: routed.agent.name, reason: routed.reason },
+      routing: {
+        mode: 'direct',
+        agentId: routed.agent.id,
+        agentName: routed.agent.name,
+        reason: this.directRoutingReason(routed.reason, {
+          bypassed: input.direct === true,
+          explicitAssignee: Boolean(input.assignee),
+          managerExists: manager !== null,
+        }),
+      },
+    };
+  }
+
+  /** 直派模式的路由说明。SPEC §13：必须说清楚为什么走了这条路，不静默猜测。 */
+  private directRoutingReason(
+    workerReason: string,
+    context: { bypassed: boolean; explicitAssignee: boolean; managerExists: boolean },
+  ): string {
+    if (context.bypassed) {
+      return `你用 --direct 绕过了 Manager（人始终拥有直接控制面）：${workerReason}`;
+    }
+    if (context.explicitAssignee) {
+      return `你指定了执行者，因此不经 Manager 澄清：${workerReason}`;
+    }
+    if (!context.managerExists) {
+      return `当前 Workspace 还没有 Manager（可用 \`coagent manager init\` 创建），本次由内核直接派单：${workerReason}`;
+    }
+    return workerReason;
+  }
+
+  /** Workspace 单例 Manager（SPEC §5）；没有就是 null。 */
+  private async findManager(): Promise<TaskAgentRef | null> {
+    const managers = await this.options.agents.list({ role: 'manager' });
+    return managers[0] ?? null;
+  }
+
+  /**
+   * 交给 Manager 澄清（SPEC §14 的第二步："建 Conversation，Manager 被唤醒澄清需求"）。
+   *
+   * 与 delegate 同款的原子性要求：会话建好了却没人收到，人机频道就是一条
+   * 永远等不到回复的空线程。投递失败时保留会话（它是一等对象，且人可能想接着改口），
+   * 但**必须留下 dispatch_failed 事件并把错误抛给调用方**——静默地留一条死线程
+   * 是这条链上最难查的失败。
+   */
+  private async startWorkViaManager(
+    manager: TaskAgentRef,
+    input: { request: string; title: string; actor: string },
+  ): Promise<StartWorkResult> {
+    const conversation = await this.doCreateConversation({
+      title: input.title,
+      createdBy: input.actor,
+      participants: [input.actor, actorForAgent(manager.id)],
+    });
+    await this.postConversationMessage({
+      conversationId: conversation.id,
+      text: input.request,
+      actor: input.actor,
+      deliver: false,
+    });
+
+    // 可派的人是 Manager 做判断的必要上下文：它不该靠猜，也不该为此多调一轮工具
+    const workers = await this.options.agents.list({ role: 'worker' });
+    await this.deliverToConversationAgent(conversation, manager.id, {
+      text: renderClarifyMessage(conversation, input.request, {
+        workers: workers
+          .filter((w) => w.state !== 'disabled' && w.state !== 'error')
+          .map((w) => ({ name: w.name, state: w.state })),
+      }),
+      actor: input.actor,
+    });
+
+    this.options.onLog?.(`已把「${input.title}」交给 Manager ${manager.name} 澄清`);
+    return {
+      conversation,
+      task: null,
+      routing: {
+        mode: 'manager',
+        agentId: manager.id,
+        agentName: manager.name,
+        reason: `交给 Manager「${manager.name}」澄清需求；任务在它判断可以开工时才会被物化`,
+      },
     };
   }
 
@@ -573,7 +864,7 @@ export class TaskService {
   /** Worker 接单（SPEC §8.3：assigned → in_progress）。 */
   ack(request: TransitionRequest): Promise<TaskRecord> {
     return this.withTaskLock(request.taskId, () =>
-      this.idempotent('ack_task', request, async () => {
+      this.idempotent('ack_task', TaskService.scopeOf(request), async () => {
         const task = await this.tasks.require(request.taskId);
         this.assertAssignee(task, request.agentId, '接单');
         return this.applyTransition(task, 'ack_task', {
@@ -594,7 +885,7 @@ export class TaskService {
    */
   submit(request: TransitionRequest): Promise<SubmitTaskResult> {
     return this.withTaskLock(request.taskId, () =>
-      this.idempotent('submit_task', request, async () => {
+      this.idempotent('submit_task', TaskService.scopeOf(request), async () => {
         const task = await this.tasks.require(request.taskId);
         this.assertAssignee(task, request.agentId, '提交结果');
         assertTransition(task.status, 'submit_task');
@@ -646,60 +937,355 @@ export class TaskService {
             summary: parsed.summary,
             success: false,
             awaitingHumanAcceptance: false,
+            reviewer: null,
           };
         }
 
-        const awaiting = updated.requiresHumanAcceptance;
-        if (awaiting) {
-          await this.notify(updated, NOTIFICATION_TASK_EVENT_TYPES.reviewRequired, {
-            severity: 'info',
-            title: `待验收：${updated.title}`,
-            detail: parsed.summary,
-            hint: `放行：coagent inbox approve ${updated.id}；打回：coagent inbox reject ${updated.id} --reason "…"`,
-          });
-        }
-
+        const outcome = await this.routeForReview(updated, parsed);
         return {
-          task: updated,
+          task: outcome.task,
           resultStatus: parsed.status,
           summary: parsed.summary,
           success: isSuccessResultStatus(parsed.status),
-          awaitingHumanAcceptance: awaiting,
+          awaitingHumanAcceptance: outcome.task.requiresHumanAcceptance,
+          reviewer: outcome.reviewer,
         };
       }),
     );
   }
 
   /**
+   * 提交之后，谁来验收（SPEC §5 验收链）。三种去向，必居其一：
+   *
+   * 1. **派单方是 Agent** → 内核把验收请求投给它（这就是"验收链自动"）。
+   *    投递失败要进收件箱：任务停在 submitted 而没人在验收，与"正在被验收"
+   *    在任何视图里长得一模一样。
+   * 2. **没有派单方 Agent，且标了需人工验收** → 进收件箱等人放行（03 号票那条路）。
+   * 3. **没有派单方 Agent，也不需要人工验收** → 内核按结构化结果自动关单。
+   *    这不是内核在做语义判断：成功与否的判定规则（仅 SUCCESS / SUCCESS_WITH_NOTES）
+   *    本来就由内核执法。真正的替代方案是让任务永久停在 submitted，那更糟。
+   *    结果不算成功时仍然转人处理，绝不自动放行。
+   */
+  private async routeForReview(
+    task: TaskRecord,
+    parsed: { status: ResultStatus; summary: string },
+  ): Promise<{ task: TaskRecord; reviewer: TaskReviewer | null }> {
+    const reviewerId = agentIdOfActor(task.delegatedBy);
+
+    if (reviewerId !== null) {
+      const reviewer = await this.dispatchReviewRequest(task, reviewerId, parsed);
+      if (reviewer !== null) return { task, reviewer };
+      // 投不出去就退回人：这是"验收链断了"的唯一出口
+      await this.notify(task, NOTIFICATION_TASK_EVENT_TYPES.reviewUndeliverable, {
+        severity: 'warn',
+        title: `没人在验收：${task.title}`,
+        detail:
+          `任务已提交，但验收请求投不到派单方（${task.delegatedBy}）。` +
+          `在它恢复之前，这个任务不会有人验收。`,
+        hint: `你可以自己验收：coagent inbox approve task:${task.id}；或打回：coagent inbox reject task:${task.id} --reason "…"`,
+      });
+      return { task, reviewer: null };
+    }
+
+    if (task.requiresHumanAcceptance) {
+      await this.notify(task, NOTIFICATION_TASK_EVENT_TYPES.reviewRequired, {
+        severity: 'info',
+        title: `待验收：${task.title}`,
+        detail: parsed.summary,
+        hint: `放行：coagent inbox approve ${task.id}；打回：coagent inbox reject ${task.id} --reason "…"`,
+      });
+      return { task, reviewer: null };
+    }
+
+    if (isSuccessResultStatus(parsed.status)) {
+      const completed = await this.doAccept(task, {
+        actor: ACTOR_KERNEL,
+        note: '无派单方 Agent 且任务标了自动验收，内核按结构化结果关单',
+        humanRelease: true,
+      });
+      return { task: completed, reviewer: null };
+    }
+
+    await this.notify(task, NOTIFICATION_TASK_EVENT_TYPES.reviewRequired, {
+      severity: 'warn',
+      title: `结果不算成功，等你处置：${task.title}`,
+      detail: `${parsed.status}：${parsed.summary}`,
+      hint: `打回重做：coagent inbox reject task:${task.id} --reason "…"；确实要放行：coagent inbox approve task:${task.id} --force`,
+    });
+    return { task, reviewer: null };
+  }
+
+  /** 把验收请求投给派单方；投不出去返回 null（调用方负责退回人）。 */
+  private async dispatchReviewRequest(
+    task: TaskRecord,
+    reviewerId: string,
+    parsed: { status: ResultStatus; summary: string },
+  ): Promise<TaskReviewer | null> {
+    try {
+      const reviewer = await this.options.agents.get(reviewerId);
+      await this.options.agents.send(reviewerId, {
+        text: renderReviewRequestMessage(task, parsed, {
+          requiresHumanAcceptance: task.requiresHumanAcceptance,
+        }),
+        actor: ACTOR_KERNEL,
+        taskId: task.id,
+      });
+      await this.options.eventLog.append({
+        type: TASK_EVENT_TYPES.reviewRequested,
+        actor: ACTOR_KERNEL,
+        taskId: task.id,
+        agentId: reviewerId,
+        teamId: task.teamId,
+        projectId: task.projectId,
+        payload: {
+          reviewerAgentId: reviewerId,
+          reviewerName: reviewer.name,
+          resultStatus: parsed.status,
+          requiresHumanAcceptance: task.requiresHumanAcceptance,
+        },
+      });
+      return { agentId: reviewerId, name: reviewer.name };
+    } catch (error) {
+      this.options.onError?.(error);
+      await this.options.eventLog
+        .append({
+          type: TASK_EVENT_TYPES.reviewRequested,
+          actor: ACTOR_KERNEL,
+          taskId: task.id,
+          agentId: reviewerId,
+          teamId: task.teamId,
+          projectId: task.projectId,
+          payload: {
+            reviewerAgentId: reviewerId,
+            delivered: false,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        })
+        .catch((logError) => this.options.onError?.(logError));
+      return null;
+    }
+  }
+
+  /**
    * 验收通过（SPEC §8.3：submitted → completed）。
    *
-   * `force` 是给人留的门（SPEC §5：人是最高协调者）。默认不放行非成功结果——
-   * "仅前两者算成功"若不在这里执法，就只是一句写在文档里的话。
+   * ## 两段式：派单方背书 + 人放行
+   *
+   * 任务标了「需人工验收」时，派单方 Agent 调 accept_result **不会关单**——
+   * 它只是背书，任务留在 submitted 并进人的收件箱等放行（SPEC §5：
+   * "Manager 通过后仍须你放行"）。只有 `humanRelease` 那一档才真的迁移状态。
+   *
+   * ## force 只给人
+   *
+   * `force` 是人的越权门（SPEC §5：人是最高协调者），**MCP 工具面不暴露它**。
+   * 理由：Worker 自评 REVISION_NEEDED / INTERRUPTED 的结果若能被 Manager 一句
+   * "我觉得行"放过去，"仅前两者算成功"就名存实亡，而且这类放行没有任何人看得见。
+   * Manager 认为自评过严时正确的动作是 request_revision（让 Worker 改对 result.md）
+   * 或把情况说给人听，而不是替人做决定。
    */
-  accept(request: TransitionRequest & { force?: boolean }): Promise<TaskRecord> {
+  accept(
+    request: TransitionRequest & { force?: boolean; humanRelease?: boolean },
+  ): Promise<TaskRecord> {
     return this.withTaskLock(request.taskId, () =>
-      this.idempotent('accept_result', request, async () => {
+      this.idempotent('accept_result', TaskService.scopeOf(request), async () => {
         const task = await this.tasks.require(request.taskId);
-        assertTransition(task.status, 'accept_result');
-
-        if (
-          request.force !== true &&
-          (task.resultStatus === null || !isSuccessResultStatus(task.resultStatus))
-        ) {
-          throw new CoagentError(
-            'conflict',
-            `任务结果是 ${task.resultStatus ?? '（未知）'}，不算成功（仅 SUCCESS / SUCCESS_WITH_NOTES 算），` +
-              '不能直接验收通过。要打回重做请用 reject；确实要放行请显式加 --force。',
-            { details: { taskId: task.id, resultStatus: task.resultStatus } },
-          );
-        }
-
-        const updated = await this.applyTransition(task, 'accept_result', {
+        return this.doAccept(task, {
           actor: request.actor,
           note: request.note ?? null,
+          agentId: request.agentId ?? null,
+          force: request.force === true,
+          // 只在调用方**明确表态**时透传：写成 `=== true` 会把"没说"变成"不是人放行"，
+          // 于是 actor 推定那一档永远走不到，人点了通过任务却不关单。
+          ...(request.humanRelease !== undefined ? { humanRelease: request.humanRelease } : {}),
         });
-        await this.resolveTaskNotifications(updated, 'approved', request.actor, request.note ?? null);
-        return updated;
+      }),
+    );
+  }
+
+  /**
+   * 验收的唯一实现。**不加锁、不做幂等**——调用方（accept / submit 的自动关单）
+   * 已经持有该任务的串行链，这里再取一次会死锁。
+   */
+  private async doAccept(
+    task: TaskRecord,
+    options: {
+      actor: string;
+      note: string | null;
+      agentId?: string | null;
+      force?: boolean;
+      /**
+       * 这次是"人放行"，才允许关掉标了需人工验收的任务。
+       *
+       * 不给时**按 actor 推定**：人调的就是放行，Agent 调的只是背书。
+       * 做成推定而不是必填，是因为将来还会有 GUI 放行、`coagent task accept` 等
+       * 人发起的路径——每处都得记得传一个 flag 的设计，迟早有一处忘记传，
+       * 而忘记的后果是"人点了通过、任务却没关"，且没有任何报错。
+       * 内核自己（ACTOR_KERNEL）不算人，必须显式传，见 {@link isHumanActor}。
+       */
+      humanRelease?: boolean;
+    },
+  ): Promise<TaskRecord> {
+    assertTransition(task.status, 'accept_result');
+    const humanRelease = options.humanRelease ?? isHumanActor(options.actor);
+
+    if (
+      options.force !== true &&
+      (task.resultStatus === null || !isSuccessResultStatus(task.resultStatus))
+    ) {
+      throw new CoagentError(
+        'conflict',
+        `任务结果是 ${task.resultStatus ?? '（未知）'}，不算成功（仅 SUCCESS / SUCCESS_WITH_NOTES 算），` +
+          '不能直接验收通过。要打回重做请用 request_revision（reject）；' +
+          '确实要放行只能由人显式 --force。',
+        { details: { taskId: task.id, resultStatus: task.resultStatus } },
+      );
+    }
+
+    // 派单方背书 ≠ 关单：标了需人工验收的任务，关单权只在人手上（SPEC §5）
+    if (task.requiresHumanAcceptance && !humanRelease) {
+      await this.options.eventLog.append({
+        type: TASK_EVENT_TYPES.reviewAccepted,
+        actor: options.actor,
+        taskId: task.id,
+        teamId: task.teamId,
+        projectId: task.projectId,
+        ...(options.agentId ? { agentId: options.agentId } : {}),
+        payload: {
+          note: options.note,
+          resultStatus: task.resultStatus,
+          closed: false,
+          awaitingHumanRelease: true,
+        },
+      });
+      await this.notify(task, NOTIFICATION_TASK_EVENT_TYPES.reviewRequired, {
+        severity: 'info',
+        title: `待你放行：${task.title}`,
+        detail:
+          `派单方（${task.delegatedBy}）已验收通过` +
+          `${options.note ? `：${options.note}` : ''}。本任务标了「需人工验收」，等你放行才关单。`,
+        hint: `放行：coagent inbox approve task:${task.id}；打回：coagent inbox reject task:${task.id} --reason "…"`,
+      });
+      return task;
+    }
+
+    await this.options.eventLog.append({
+      type: TASK_EVENT_TYPES.reviewAccepted,
+      actor: options.actor,
+      taskId: task.id,
+      teamId: task.teamId,
+      projectId: task.projectId,
+      ...(options.agentId ? { agentId: options.agentId } : {}),
+      payload: { note: options.note, resultStatus: task.resultStatus, closed: true },
+    });
+
+    const updated = await this.applyTransition(task, 'accept_result', {
+      actor: options.actor,
+      note: options.note,
+      ...(options.agentId ? { agentId: options.agentId } : {}),
+    });
+    await this.resolveTaskNotifications(updated, 'approved', options.actor, options.note);
+    await this.afterCompleted(updated);
+    return updated;
+  }
+
+  /**
+   * 关单之后：让人在人机频道收到最终报告（SPEC §14 的最后一步）。
+   *
+   * 两件事，缺一不可：
+   * 1. 往会话线程写一条 `task_completed` 事件 —— 即使派单方一句话都不说，
+   *    人机频道也要能看出"这件事结束了"；
+   * 2. 请派单方 Agent 去人机频道汇报 —— 那才是人真正想读的东西。
+   *
+   * 全程**失败不影响关单**：任务已经完成了，为了一条汇报消息把它回滚回去毫无道理。
+   */
+  private async afterCompleted(task: TaskRecord): Promise<void> {
+    const conversationIds = await this.conversations
+      .linkedConversations('task', task.id)
+      .catch(() => [] as string[]);
+    if (conversationIds.length === 0) return;
+
+    let result: { status: string; summary: string } | null = null;
+    try {
+      result = readResultDocument(task.dir);
+    } catch {
+      result = null;
+    }
+
+    const reviewerId = agentIdOfActor(task.delegatedBy);
+    for (const conversationId of conversationIds) {
+      try {
+        const conversation = await this.conversations.require(conversationId);
+        await this.options.eventLog.append({
+          type: CONVERSATION_EVENT_TYPES.taskCompleted,
+          actor: ACTOR_KERNEL,
+          conversationId,
+          taskId: task.id,
+          payload: {
+            taskId: task.id,
+            title: task.title,
+            resultStatus: task.resultStatus,
+            summary: task.resultSummary,
+            dir: task.dir,
+          },
+        });
+        if (reviewerId === null) continue;
+        await this.deliverToConversationAgent(conversation, reviewerId, {
+          text: renderReportToHumanMessage(task, conversation, { result }),
+          actor: ACTOR_KERNEL,
+        });
+      } catch (error) {
+        this.options.onError?.(error);
+      }
+    }
+  }
+
+  /**
+   * 撤单（SPEC §10 `cancel_task`）。
+   *
+   * 状态迁移与"通知执行者停手"是两件独立的事：撤单本身必须落地（否则 Worker
+   * 继续干、人却以为已经取消了），而通知失败只是让 Worker 晚一点知道——
+   * 它下次调任何工具都会撞上"这个任务已撤销"。所以通知失败不回滚，如实记进事件。
+   */
+  cancel(request: TransitionRequest & { reason: string }): Promise<TaskRecord> {
+    return this.withTaskLock(request.taskId, () =>
+      this.idempotent('cancel_task', TaskService.scopeOf(request), async () => {
+        const task = await this.tasks.require(request.taskId);
+        const cancelled = await this.applyTransition(task, 'cancel_task', {
+          actor: request.actor,
+          note: request.reason,
+          ...(request.agentId ? { agentId: request.agentId } : {}),
+        });
+        await this.resolveTaskNotifications(cancelled, 'cancelled', request.actor, request.reason);
+
+        let notified = false;
+        if (cancelled.assigneeAgentId !== null) {
+          try {
+            await this.options.agents.send(cancelled.assigneeAgentId, {
+              text: renderCancelMessage(cancelled, request.reason),
+              actor: request.actor,
+              taskId: cancelled.id,
+            });
+            notified = true;
+          } catch (error) {
+            this.options.onError?.(error);
+          }
+        }
+
+        await this.options.eventLog.append({
+          type: TASK_EVENT_TYPES.cancelled,
+          actor: request.actor,
+          taskId: cancelled.id,
+          teamId: cancelled.teamId,
+          projectId: cancelled.projectId,
+          ...(cancelled.assigneeAgentId ? { agentId: cancelled.assigneeAgentId } : {}),
+          payload: {
+            reason: request.reason,
+            assigneeAgentId: cancelled.assigneeAgentId,
+            // 执行者到底知不知道自己被撤单了，必须如实记下来
+            notified,
+          },
+        });
+        return cancelled;
       }),
     );
   }
@@ -715,11 +1301,14 @@ export class TaskService {
     request: TransitionRequest & { reason: string },
   ): Promise<TaskRecord> {
     return this.withTaskLock(request.taskId, () =>
-      this.idempotent('request_revision', request, async () => {
+      this.idempotent('request_revision', TaskService.scopeOf(request), async () => {
         const task = await this.tasks.require(request.taskId);
         const marked = await this.applyTransition(task, 'request_revision', {
           actor: request.actor,
           note: request.reason,
+          // 谁打回的要挂在事件上：GUI 时间流按 agent_id 归属，缺了它
+          // 一次 Manager 的打回会显示成"不知道谁做的"
+          ...(request.agentId ? { agentId: request.agentId } : {}),
           patch: { bumpRevision: true },
         });
         await this.resolveTaskNotifications(marked, 'rejected', request.actor, request.reason);
@@ -741,7 +1330,8 @@ export class TaskService {
    */
   unblock(request: TransitionRequest & { note: string }): Promise<TaskRecord> {
     return this.withTaskLock(request.taskId, () =>
-      this.idempotent('unblock', request, async () => {
+      // 作用域名与工具名一致（SPEC §10 的幂等键约定：工具名:调用方:任务:客户端键）
+      this.idempotent('unblock_task', TaskService.scopeOf(request), async () => {
         const task = await this.tasks.require(request.taskId);
         if (task.status !== 'blocked') {
           throw new CoagentError(
@@ -886,6 +1476,8 @@ export class TaskService {
       taskId: item.taskId,
       actor: input.actor ?? ACTOR_HUMAN,
       note: input.note ?? null,
+      // 这是人在放行：标了「需人工验收」的任务只有这条路径能关单（SPEC §5）
+      humanRelease: true,
       ...(input.force !== undefined ? { force: input.force } : {}),
     });
     return { item, task };

@@ -1,0 +1,543 @@
+import { describe, it, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
+import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
+import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
+import {
+  DELEGATOR_MCP_TOOLS,
+  WORKER_MCP_TOOLS,
+  toolsForRole,
+} from '../../src/kernel/mcp/tools.js';
+import {
+  CONVERSATION_EVENT_TYPES,
+  NOTIFICATION_TASK_EVENT_TYPES,
+  TASK_EVENT_TYPES,
+} from '../../src/kernel/tasks/events.js';
+import type { TaskRecord } from '../../src/kernel/tasks/types.js';
+
+/**
+ * 派单方工具面与验收链（SPEC §5、§10）。
+ *
+ * 与 03 号票的 mcp-tools.test.ts 同款做法：用**官方 MCP 客户端**打真的 HTTP 端点，
+ * 真 DB、真文件、真状态机。被替换的只有"把消息投给 Agent"那一步（假投递），
+ * 好断言"验收请求到底投出去没有"。
+ *
+ * **这里没有真实模型**：本机 claude 未登录，Manager 的语义判断（需求清不清楚、
+ * 产出达不达标）无法验证。被验证的是平台侧：工具面分权、领域服务复用、
+ * 状态机执法、验收链的投递与两段式关单。
+ */
+
+let env: TaskTestEnv;
+let api: ApiServer;
+let baseUrl: string;
+let manager: { id: string; name: string; token: string };
+let worker: { id: string; name: string; token: string };
+let clients: Client[] = [];
+
+beforeEach(async () => {
+  env = await createTaskTestEnv();
+  api = createApiServer({
+    eventLog: env.eventLog,
+    version: 'test',
+    taskService: env.taskService,
+    agentStore: env.agentStore,
+  });
+  const address = await api.listen({ host: '127.0.0.1', port: 0 });
+  baseUrl = `http://127.0.0.1:${address.port}`;
+  manager = await env.createAgent({ name: 'manager', role: 'manager' });
+  worker = await env.createAgent({ name: 'w1', role: 'worker' });
+});
+
+afterEach(async () => {
+  for (const client of clients) await client.close().catch(() => undefined);
+  clients = [];
+  await api?.close();
+  await env?.close();
+});
+
+async function connect(token: string): Promise<Client> {
+  const client = new Client({ name: 'test-client', version: '0.0.0' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp/${token}`)));
+  clients.push(client);
+  return client;
+}
+
+function textOf(result: unknown): string {
+  const blocks = ((result as { content?: unknown }).content ?? []) as Array<{
+    type: string;
+    text?: string;
+  }>;
+  return blocks
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text ?? '')
+    .join('\n');
+}
+
+/** Manager 派一个单，返回它建出来的任务。 */
+async function delegateViaTool(
+  client: Client,
+  overrides: Record<string, unknown> = {},
+): Promise<TaskRecord> {
+  const result = await client.callTool({
+    name: 'delegate_task',
+    arguments: {
+      title: '写一份 X 调研报告',
+      spec: '调研 X，给出 3 条结论。验收标准：结论满 3 条。',
+      assignee: 'w1',
+      ...overrides,
+    },
+  });
+  assert.equal(result.isError, undefined, textOf(result));
+  const taskId = /(tsk_[A-Za-z0-9]+)/.exec(textOf(result))?.[1];
+  assert.ok(taskId, `派单结果里没有任务 id：${textOf(result)}`);
+  return env.taskService.get(taskId);
+}
+
+/** Worker 走完一轮：ack → 写 result.md → submit。 */
+async function workerCompletes(task: TaskRecord, status = 'SUCCESS'): Promise<void> {
+  await env.taskService.ack({
+    taskId: task.id,
+    agentId: worker.id,
+    actor: `agent:${worker.id}`,
+  });
+  fs.writeFileSync(
+    taskDirLayout(task.dir).result,
+    `状态：${status}\n\n## 摘要\n\n三条结论已写进 deliverables/report.md。\n`,
+    'utf8',
+  );
+  await env.taskService.submit({
+    taskId: task.id,
+    agentId: worker.id,
+    actor: `agent:${worker.id}`,
+  });
+}
+
+describe('MCP 工具面的三层分权 (SPEC §10)', () => {
+  it('Manager 看到的是派单方那一组，Worker 的执行工具一个都没有', async () => {
+    const client = await connect(manager.token);
+    const { tools } = await client.listTools();
+    const names = tools.map((t) => t.name).sort();
+    assert.deepEqual(names, [...DELEGATOR_MCP_TOOLS].sort() as string[]);
+
+    // 派单方不执行任务：给了 ack/submit 就等于允许它自己接自己的单
+    for (const forbidden of ['ack_task', 'submit_task']) {
+      assert.ok(!names.includes(forbidden), `派单方不该看到 ${forbidden}`);
+    }
+    // 规格点名的派单方工具一个都不能少
+    for (const required of ['delegate_task', 'accept_result', 'request_revision', 'cancel_task', 'list_tasks', 'read_thread']) {
+      assert.ok(names.includes(required), `派单方工具面缺 ${required}`);
+    }
+  });
+
+  it('Worker 那一侧不受影响：仍然只有执行工具，没有任何派单方工具', async () => {
+    const client = await connect(worker.token);
+    const names = (await client.listTools()).tools.map((t) => t.name).sort();
+    assert.deepEqual(names, [...WORKER_MCP_TOOLS].sort() as string[]);
+    for (const forbidden of DELEGATOR_MCP_TOOLS.filter(
+      (t) => !(WORKER_MCP_TOOLS as readonly string[]).includes(t),
+    )) {
+      assert.ok(!names.includes(forbidden), `Worker 不该看到 ${forbidden}`);
+    }
+  });
+
+  it('角色 → 工具集是一张明表；认不出的角色按最小权限当 Worker', () => {
+    assert.deepEqual(toolsForRole('manager'), DELEGATOR_MCP_TOOLS);
+    assert.deepEqual(toolsForRole('leader'), DELEGATOR_MCP_TOOLS);
+    assert.deepEqual(toolsForRole('worker'), WORKER_MCP_TOOLS);
+    assert.deepEqual(toolsForRole('未来某个新角色'), WORKER_MCP_TOOLS);
+  });
+});
+
+describe('delegate_task：复用 03 的原子化领域服务 (SPEC §10)', () => {
+  it('一次调用同时落地：DB 记录、目录骨架、任务线程、投递给 Worker', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+
+    assert.equal(task.status, 'assigned');
+    assert.equal(task.assigneeAgentId, worker.id);
+    assert.equal(task.delegatedBy, `agent:${manager.id}`);
+
+    const layout = taskDirLayout(task.dir);
+    assert.ok(fs.existsSync(layout.spec));
+    assert.match(fs.readFileSync(layout.spec, 'utf8'), /结论满 3 条/);
+
+    const types = (await env.eventLog.query({ taskId: task.id })).map((e) => e.type);
+    assert.ok(types.includes(TASK_EVENT_TYPES.created));
+    assert.ok(types.includes(TASK_EVENT_TYPES.delegated));
+
+    assert.equal(env.delivered.length, 1);
+    assert.equal(env.delivered[0]!.agentId, worker.id);
+    assert.match(env.delivered[0]!.message.text, /【派单】/);
+  });
+
+  it('Manager 派的单默认自动验收；显式标了才需人工验收（SPEC §5）', async () => {
+    const client = await connect(manager.token);
+    const auto = await delegateViaTool(client);
+    assert.equal(auto.requiresHumanAcceptance, false, 'Agent 派单默认应是自动验收');
+
+    const manual = await delegateViaTool(client, { requiresHumanAcceptance: true });
+    assert.equal(manual.requiresHumanAcceptance, true);
+  });
+
+  it('同一个幂等键重复派单只建一个任务（否则 Manager 重试一次就多一份活）', async () => {
+    const client = await connect(manager.token);
+    const conversation = await env.taskService.createConversation({ title: '聊聊 X' });
+    const first = await delegateViaTool(client, {
+      conversationId: conversation.id,
+      idempotencyKey: 'go',
+    });
+    const second = await delegateViaTool(client, {
+      conversationId: conversation.id,
+      idempotencyKey: 'go',
+    });
+    assert.equal(first.id, second.id);
+    assert.equal((await env.taskService.list()).length, 1);
+  });
+
+  it('派不出去时什么都不建，并把错误原样回给模型', async () => {
+    const client = await connect(manager.token);
+    const result = await client.callTool({
+      name: 'delegate_task',
+      arguments: { title: 't', spec: 's', assignee: '并不存在的人' },
+    });
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), /agent_not_found/);
+    assert.equal((await env.taskService.list()).length, 0);
+  });
+});
+
+describe('验收链：submit → Manager 验收 → completed (SPEC §5、§14)', () => {
+  it('Worker 提交后内核主动把验收请求投给派单方，不必它自己轮询', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+    env.delivered.length = 0;
+
+    await workerCompletes(task);
+
+    const toManager = env.delivered.filter((d) => d.agentId === manager.id);
+    assert.equal(toManager.length, 1, `验收请求应当投给 Manager，实得 ${JSON.stringify(env.delivered)}`);
+    assert.match(toManager[0]!.message.text, /【待你验收】/);
+    assert.match(toManager[0]!.message.text, new RegExp(task.id));
+    // 任务线程上要留痕：验收卡住时第一个问题就是"请求发出去没有"
+    const requested = await env.eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.reviewRequested],
+    });
+    assert.equal(requested.length, 1);
+    assert.equal(requested[0]!.payload.reviewerAgentId, manager.id);
+  });
+
+  it('accept_result 关单，且不需要人插手（自动验收的任务）', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+    await workerCompletes(task);
+
+    const result = await client.callTool({
+      name: 'accept_result',
+      arguments: { taskId: task.id, note: '对照 spec 核对无误' },
+    });
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.equal((await env.taskService.get(task.id)).status, 'completed');
+    // 自动验收的任务不该在收件箱里留下待办
+    assert.equal((await env.taskService.inboxProjection().list()).length, 0);
+  });
+
+  it('标了「需人工验收」时 Manager 通过也不关单，仍要人放行（SPEC §5）', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client, { requiresHumanAcceptance: true });
+    await workerCompletes(task);
+
+    const accepted = await client.callTool({
+      name: 'accept_result',
+      arguments: { taskId: task.id },
+    });
+    assert.equal(accepted.isError, undefined, textOf(accepted));
+    assert.match(textOf(accepted), /等人在收件箱里放行/);
+    assert.equal((await env.taskService.get(task.id)).status, 'submitted', 'Manager 不该能关单');
+
+    // 背书留痕 + 进收件箱
+    const endorsed = await env.eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.reviewAccepted],
+    });
+    assert.equal(endorsed.length, 1);
+    assert.equal(endorsed[0]!.payload.closed, false);
+
+    const pending = await env.taskService.inboxProjection().pendingForTask(task.id);
+    assert.equal(pending.length, 1);
+    assert.match(pending[0]!.title, /待你放行/);
+
+    // 人放行才关单
+    const { task: released } = await env.taskService.approveInboxItem({
+      itemRef: `task:${task.id}`,
+    });
+    assert.equal(released.status, 'completed');
+    assert.equal((await env.taskService.inboxProjection().pendingForTask(task.id)).length, 0);
+  });
+
+  it('Worker 自评不算成功的结果，Manager 无论如何都验收不过（force 只给人）', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+    await workerCompletes(task, 'REVISION_NEEDED');
+
+    const result = await client.callTool({ name: 'accept_result', arguments: { taskId: task.id } });
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), /不算成功/);
+    assert.equal((await env.taskService.get(task.id)).status, 'submitted');
+
+    // 工具面根本没有 force 这个参数——不是"传了被拒"，是"传不了"
+    const forced = await client.callTool({
+      name: 'accept_result',
+      arguments: { taskId: task.id, force: true },
+    });
+    assert.equal(forced.isError, true);
+
+    // 人仍然可以越权放行（SPEC §5：人是最高协调者）
+    const released = await env.taskService.accept({
+      taskId: task.id,
+      actor: 'human',
+      force: true,
+    });
+    assert.equal(released.status, 'completed');
+  });
+
+  it('request_revision 立即回炉：回到待接单并把意见投给原 Worker', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+    await workerCompletes(task);
+    env.delivered.length = 0;
+
+    const result = await client.callTool({
+      name: 'request_revision',
+      arguments: { taskId: task.id, reason: '结论只有两条，缺一条。' },
+    });
+    assert.equal(result.isError, undefined, textOf(result));
+
+    const updated = await env.taskService.get(task.id);
+    assert.equal(updated.status, 'assigned');
+    assert.equal(updated.revisionCount, 1);
+    const toWorker = env.delivered.filter((d) => d.agentId === worker.id);
+    assert.equal(toWorker.length, 1);
+    assert.match(toWorker[0]!.message.text, /缺一条/);
+  });
+
+  it('验收请求投不出去时进收件箱，而不是让任务安静地停在待验收', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+    env.failNextSendTo = manager.id;
+
+    await workerCompletes(task);
+
+    const pending = await env.taskService.inboxProjection().pendingForTask(task.id);
+    assert.equal(pending.length, 1, '验收请求投递失败必须让人知道');
+    assert.equal(pending[0]!.type, NOTIFICATION_TASK_EVENT_TYPES.reviewUndeliverable);
+    assert.match(pending[0]!.title, /没人在验收/);
+  });
+});
+
+describe('cancel_task 与 unblock_task', () => {
+  it('撤单：进终态、通知执行者、收件箱条目一并处理掉', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+    env.delivered.length = 0;
+
+    const result = await client.callTool({
+      name: 'cancel_task',
+      arguments: { taskId: task.id, reason: '需求作废了。' },
+    });
+    assert.equal(result.isError, undefined, textOf(result));
+
+    const updated = await env.taskService.get(task.id);
+    assert.equal(updated.status, 'cancelled');
+    assert.equal(env.delivered.length, 1);
+    assert.match(env.delivered[0]!.message.text, /【撤单】/);
+
+    const cancelled = await env.eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.cancelled],
+    });
+    assert.equal(cancelled.length, 1);
+    assert.equal(cancelled[0]!.payload.notified, true);
+
+    // 终态：再撤一次是非法迁移
+    const again = await client.callTool({
+      name: 'cancel_task',
+      arguments: { taskId: task.id, reason: '再撤一次' },
+    });
+    assert.equal(again.isError, true);
+    assert.match(textOf(again), /invalid_transition/);
+  });
+
+  it('解除阻塞：SPEC §8.3 画了这条边，工具面补上它，任务回到待接单', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+    await workerCompletes(task, 'BLOCKED');
+    assert.equal((await env.taskService.get(task.id)).status, 'blocked');
+    env.delivered.length = 0;
+
+    const result = await client.callTool({
+      name: 'unblock_task',
+      arguments: { taskId: task.id, note: '接口文档已放进 input/，继续。' },
+    });
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.equal((await env.taskService.get(task.id)).status, 'assigned');
+    assert.match(env.delivered[0]!.message.text, /解除阻塞/);
+  });
+});
+
+describe('通用工具：list_tasks / read_thread / send_message', () => {
+  it('list_tasks 默认只列自己派的活', async () => {
+    const client = await connect(manager.token);
+    const mine = await delegateViaTool(client);
+    // 人直接派的一个，不该出现在 Manager 的默认列表里
+    await env.taskService.delegate({
+      title: '人自己派的',
+      spec: 's',
+      assignee: worker.id,
+      delegatedBy: 'human',
+    });
+
+    const listed = textOf(await client.callTool({ name: 'list_tasks', arguments: {} }));
+    assert.match(listed, new RegExp(mine.id));
+    assert.ok(!/人自己派的/.test(listed), `默认范围应只有自己派的：${listed}`);
+
+    const all = textOf(await client.callTool({ name: 'list_tasks', arguments: { scope: 'all' } }));
+    assert.match(all, /人自己派的/);
+  });
+
+  it('read_thread 能回放任务线程；线程不存在时明确报错而不是回空', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+    await workerCompletes(task);
+
+    const thread = textOf(
+      await client.callTool({ name: 'read_thread', arguments: { taskId: task.id } }),
+    );
+    assert.match(thread, /task\.lifecycle\.created/);
+    assert.match(thread, /task\.result\.submitted/);
+
+    const missing = await client.callTool({
+      name: 'read_thread',
+      arguments: { taskId: 'tsk_不存在' },
+    });
+    assert.equal(missing.isError, true);
+    assert.match(textOf(missing), /task_not_found/);
+  });
+
+  it('send_message 带 conversationId 就进人机频道，带 taskId 就进任务线程', async () => {
+    const client = await connect(manager.token);
+    const conversation = await env.taskService.createConversation({
+      title: '人机频道',
+      participants: ['human', `agent:${manager.id}`],
+    });
+
+    await client.callTool({
+      name: 'send_message',
+      arguments: { conversationId: conversation.id, text: '这份报告给谁看？' },
+    });
+    const channel = await env.eventLog.query({
+      conversationId: conversation.id,
+      types: [CONVERSATION_EVENT_TYPES.message],
+    });
+    assert.equal(channel.length, 1);
+    assert.equal(channel[0]!.actor, `agent:${manager.id}`);
+    // Manager 说给人听的话不该被投回给 Manager 自己
+    assert.equal(env.delivered.filter((d) => d.agentId === manager.id).length, 0);
+
+    const task = await delegateViaTool(client, { conversationId: conversation.id });
+    await client.callTool({
+      name: 'send_message',
+      arguments: { taskId: task.id, text: '优先做前两条。' },
+    });
+    const thread = await env.eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.message],
+    });
+    assert.equal(thread.length, 1);
+    assert.equal(thread[0]!.payload.text, '优先做前两条。');
+  });
+});
+
+describe('人机频道与"聊两句不生成任务" (SPEC §4)', () => {
+  it('有 Manager 时 startWork 只建会话、不物化任务，并把诉求投给 Manager', async () => {
+    const started = await env.taskService.startWork({ request: '给订单服务加限流' });
+
+    assert.equal(started.task, null, '澄清阶段不该有任务');
+    assert.equal(started.routing.mode, 'manager');
+    assert.equal(started.routing.agentId, manager.id);
+    assert.equal((await env.taskService.list()).length, 0, '库里也不该有任务');
+
+    // 人机频道是一等 Conversation：参与者入库（SPEC §4）
+    const conversation = await env.taskService.getConversation(started.conversation.id);
+    assert.deepEqual(conversation.participants, ['human', `agent:${manager.id}`]);
+    // Agent 的会话存档 id 也记下来了，将来 resume 才回得去
+    assert.equal(conversation.agentSessionIds[manager.id], 'session-manager');
+
+    const toManager = env.delivered.filter((d) => d.agentId === manager.id);
+    assert.equal(toManager.length, 1);
+    assert.match(toManager[0]!.message.text, /【人机频道】/);
+    assert.match(toManager[0]!.message.text, new RegExp(started.conversation.id));
+    assert.match(toManager[0]!.message.text, /给订单服务加限流/);
+    // 可派的人要一并告诉它，否则它得再花一轮去问
+    assert.match(toManager[0]!.message.text, /w1/);
+  });
+
+  it('人在人机频道里回话会被投给 Manager——否则澄清一轮就断了', async () => {
+    const started = await env.taskService.startWork({ request: '给订单服务加限流' });
+    env.delivered.length = 0;
+
+    const posted = await env.taskService.postConversationMessage({
+      conversationId: started.conversation.id,
+      text: '用令牌桶，先做单机版。',
+    });
+    assert.deepEqual(posted.deliveredTo, [manager.id]);
+    assert.match(env.delivered[0]!.message.text, /令牌桶/);
+  });
+
+  it('--direct 绕过 Manager 直接派单，并说清楚为什么走了这条路（SPEC §12、§13）', async () => {
+    const started = await env.taskService.startWork({ request: '给订单服务加限流', direct: true });
+    assert.equal(started.routing.mode, 'direct');
+    assert.ok(started.task !== null);
+    assert.match(started.routing.reason, /--direct/);
+    // 人直接派的单默认需人工验收：除了人没有第二个验收方
+    assert.equal(started.task!.requiresHumanAcceptance, true);
+  });
+
+  it('任务关单后，人机频道能看出"这件事结束了"，并请 Manager 去汇报', async () => {
+    const started = await env.taskService.startWork({ request: '给订单服务加限流' });
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client, { conversationId: started.conversation.id });
+    await workerCompletes(task);
+    env.delivered.length = 0;
+
+    await client.callTool({ name: 'accept_result', arguments: { taskId: task.id } });
+
+    const completed = await env.eventLog.query({
+      conversationId: started.conversation.id,
+      types: [CONVERSATION_EVENT_TYPES.taskCompleted],
+    });
+    assert.equal(completed.length, 1, '人机频道要能看出任务关单了');
+    assert.equal(completed[0]!.payload.taskId, task.id);
+
+    const toManager = env.delivered.filter((d) => d.agentId === manager.id);
+    assert.equal(toManager.length, 1);
+    assert.match(toManager[0]!.message.text, /【去汇报】/);
+    assert.match(toManager[0]!.message.text, new RegExp(started.conversation.id));
+  });
+});
+
+describe('Manager 是 Workspace 单例 (SPEC §5)', () => {
+  it('建第二个 Manager 会被挡住，并指出现有的那个是谁', async () => {
+    await assert.rejects(env.createAgent({ name: 'manager-2', role: 'manager' }), (error: unknown) => {
+      const err = error as { code?: string; message?: string };
+      assert.equal(err.code, 'conflict');
+      assert.match(String(err.message), /单例/);
+      assert.match(String(err.message), /manager/);
+      return true;
+    });
+    assert.equal((await env.agentStore.list({ role: 'manager' })).length, 1);
+  });
+});

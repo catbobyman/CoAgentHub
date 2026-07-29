@@ -28,7 +28,15 @@
  *   ignoreSigterm   收到 SIGTERM 不退（用于验强杀升级）
  *   ignoreStdinEnd  stdin 关闭也不退（用于验优雅终止的超时升级）
  *   mcpStatus       'connected' | 'failed'
- *   worker          真的走一遍内核 MCP 工具面（见下）
+ *   worker          真的走一遍 Worker 的内核 MCP 工具面（见下）
+ *   manager         真的走一遍 Manager 的内核 MCP 工具面（见下）
+ *
+ * ## 一份配置，两种角色
+ *
+ * Manager 与 Worker 是同一个 CoAgenthub 守护进程拉起来的两个进程，共享同一份
+ * COAGENT_FAKE_BEHAVIOR。所以这个假 CLI **从内核注入的平台协议层提示词里认出
+ * 自己是谁**（`CoAgenthub 平台协议（Manager）` / `（Worker）`）——这同时也顺带
+ * 验证了"协议层真的按角色注入了"，注入错了假 CLI 会当场演错角色。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -113,23 +121,24 @@ function bumpTurn() {
  *   summary      写进 result.md 的摘要
  *   skipAck      跳过 ack_task（用于验"没接单就提交"被内核挡住）
  */
-async function runWorkerFlow(text) {
+/** 内核注入的平台协议层里写着我是谁。认不出就当 Worker（与内核的最小权限一致）。 */
+function detectRole() {
+  if (!promptFile || !fs.existsSync(promptFile)) return 'worker';
+  const prompt = fs.readFileSync(promptFile, 'utf8');
+  return /平台协议（Manager）/.test(prompt) ? 'manager' : 'worker';
+}
+
+/** 连上内核工具面，返回一个 callTool 的薄封装。 */
+async function connectKernelTools(clientName) {
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
   const { StreamableHTTPClientTransport } = await import(
     '@modelcontextprotocol/sdk/client/streamableHttp.js'
   );
-
-  const worker = behavior.worker ?? {};
-  if (worker.mode === 'ignore') return;
-
-  const taskId = /任务 id：(tsk_[A-Za-z0-9]+)/.exec(text)?.[1] ?? null;
-  if (taskId === null) return;
-
   const config = JSON.parse(fs.readFileSync(mcpConfigFile, 'utf8'));
   const url = config.mcpServers?.coagenthub?.url;
   if (!url) throw new Error('注入的 MCP 配置里没有 coagenthub 端点');
 
-  const client = new Client({ name: 'fake-claude-worker', version: '0.0.0' });
+  const client = new Client({ name: clientName, version: '0.0.0' });
   await client.connect(new StreamableHTTPClientTransport(new URL(url)));
   const call = async (name, args) => {
     const result = await client.callTool({ name, arguments: args });
@@ -139,6 +148,105 @@ async function runWorkerFlow(text) {
       .join('\n');
     return { isError: result.isError === true, text: body };
   };
+  return { client, call };
+}
+
+/**
+ * ## manager 行为：把 04 号票的人机频道 → 派单 → 验收 → 汇报走通
+ *
+ * 与 worker 行为同款理由：本机 `claude` 未登录，真 Manager 端到端跑不通。
+ * 这个假 Manager 按内核投给它的消息类型分派，全部经**真的** MCP 工具面动作。
+ * 被验证的是平台这一侧的每一层；**没被验证的是真实模型会不会这么做**。
+ *
+ * 行为配置 `manager`：
+ *   mode         'clarify'（默认，先问一轮再派）| 'delegate'（直接派）| 'ignore'
+ *   assignee     派给谁，默认 'w1'
+ *   question     澄清时问的话
+ *   review       'accept'（默认）| 'revise'（先打回一次再通过）| 'cancel'
+ *   requiresHumanAcceptance  派单时是否标"需人工验收"
+ */
+let managerAsked = false;
+let managerRevised = false;
+
+async function runManagerFlow(text) {
+  const config = behavior.manager ?? {};
+  if (config.mode === 'ignore') return;
+
+  const conversationId = /会话 id：(cnv_[A-Za-z0-9]+)/.exec(text)?.[1] ?? null;
+  const taskId = /任务 id：(tsk_[A-Za-z0-9]+)/.exec(text)?.[1] ?? null;
+  const { client, call } = await connectKernelTools('fake-claude-manager');
+
+  try {
+    // 【待你验收】：对照 spec 验收（这里只演流程，不做语义判断）
+    if (/【待你验收】/.test(text) && taskId) {
+      const detail = await call('get_task', { taskId });
+      emit(assistantText(`[manager] get_task → ${detail.isError ? '失败' : '成功'}`));
+
+      if (config.review === 'cancel') {
+        const cancelled = await call('cancel_task', { taskId, reason: '需求已作废。' });
+        emit(assistantText(`[manager] cancel_task → ${cancelled.isError ? cancelled.text : '成功'}`));
+        return;
+      }
+      if (config.review === 'revise' && !managerRevised) {
+        managerRevised = true;
+        const revised = await call('request_revision', {
+          taskId,
+          reason: '结论只有两条，spec.md 要求三条，请补齐第三条。',
+        });
+        emit(assistantText(`[manager] request_revision → ${revised.isError ? revised.text : '成功'}`));
+        return;
+      }
+      const accepted = await call('accept_result', { taskId, note: '对照 spec.md 核对无误。' });
+      emit(assistantText(`[manager] accept_result → ${accepted.isError ? accepted.text : '成功'}`));
+      return;
+    }
+
+    // 【去汇报】：任务关单了，回人机频道给人一份最终报告
+    if (/【去汇报】/.test(text) && conversationId) {
+      const reported = await call('send_message', {
+        conversationId,
+        text: `最终报告：任务 ${taskId ?? ''} 已完成并验收通过，产出在任务目录的 deliverables/ 下。`,
+      });
+      emit(assistantText(`[manager] send_message(报告) → ${reported.isError ? reported.text : '成功'}`));
+      return;
+    }
+
+    // 【人机频道】：先澄清，再在"可以开工"时才物化任务（SPEC §4 的核心行为）
+    if (/【人机频道】/.test(text) && conversationId) {
+      if (config.mode !== 'delegate' && !managerAsked) {
+        managerAsked = true;
+        const asked = await call('send_message', {
+          conversationId,
+          text: config.question ?? '需求收到。请确认一下：这份报告要给谁看、要不要包含数据来源？',
+        });
+        emit(assistantText(`[manager] send_message(澄清) → ${asked.isError ? asked.text : '成功'}`));
+        return;
+      }
+      const delegated = await call('delegate_task', {
+        title: config.title ?? '写一份 X 调研报告',
+        spec: '调研 X，给出 3 条结论，写进 deliverables/report.md。验收标准：结论满 3 条且有依据。',
+        assignee: config.assignee ?? 'w1',
+        conversationId,
+        ...(config.requiresHumanAcceptance !== undefined
+          ? { requiresHumanAcceptance: config.requiresHumanAcceptance }
+          : {}),
+      });
+      emit(assistantText(`[manager] delegate_task → ${delegated.isError ? delegated.text : '成功'}`));
+      return;
+    }
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+async function runWorkerFlow(text) {
+  const worker = behavior.worker ?? {};
+  if (worker.mode === 'ignore') return;
+
+  const taskId = /任务 id：(tsk_[A-Za-z0-9]+)/.exec(text)?.[1] ?? null;
+  if (taskId === null) return;
+
+  const { client, call } = await connectKernelTools('fake-claude-worker');
 
   try {
     if (worker.skipAck !== true) {
@@ -245,11 +353,14 @@ async function handleUserMessage(text) {
     uuid: randomUUID(),
   });
 
-  if (behavior.worker && mcpConfigFile) {
+  if (mcpConfigFile && (behavior.worker || behavior.manager)) {
+    // 角色由内核注入的协议层决定，不由配置决定——注入错了要能当场暴露
+    const role = detectRole();
     try {
-      await runWorkerFlow(text);
+      if (role === 'manager' && behavior.manager) await runManagerFlow(text);
+      else if (role === 'worker' && behavior.worker) await runWorkerFlow(text);
     } catch (error) {
-      emit(assistantText(`[worker] 流程异常：${error?.message ?? error}`));
+      emit(assistantText(`[${role}] 流程异常：${error?.message ?? error}`));
     }
   }
 

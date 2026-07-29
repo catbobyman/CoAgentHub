@@ -4,6 +4,9 @@ import type { EventLog } from '../events/event-log.js';
 import type { TaskService } from '../tasks/service.js';
 import { readResultDocument } from '../tasks/directory.js';
 import {
+  conversationEventsQuerySchema,
+  conversationMessageSchema,
+  createConversationSchema,
   inboxApproveSchema,
   inboxQuerySchema,
   inboxRejectSchema,
@@ -18,7 +21,7 @@ import {
  * 任务 / 会话 / 收件箱的 REST 面（SPEC §13：CLI 与 GUI 共享同一套 Kernel API）。
  *
  * **这里没有"设置任务状态"的端点，这是故意的。** 状态迁移只有三个入口：
- * Worker 的 MCP 工具、人的收件箱放行/打回、以及 04 号票要加的派单方工具——
+ * Worker 的 MCP 工具、派单方（Manager/Leader）的 MCP 工具、人的收件箱放行/打回——
  * 三者都落在 {@link TaskService} 的同一批方法上。开一个 `PATCH /api/tasks/:id`
  * 就等于给状态机开了一扇不过状态机的后门。
  */
@@ -47,7 +50,14 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
         teamId: input.teamId ?? null,
         projectId: input.projectId ?? null,
         ...(input.actor !== undefined ? { actor: input.actor } : {}),
+        ...(input.requiresHumanAcceptance !== undefined
+          ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
+          : {}),
+        ...(input.direct !== undefined ? { direct: input.direct } : {}),
       });
+      // 201 的含义在两条路上不同：直派创建了任务，manager 模式只创建了会话
+      // （任务要等 Manager 判断可以开工才存在，SPEC §4）。两者都确实创建了对象，
+      // 所以状态码一致；客户端靠 routing.mode 与 task 是否为 null 区分。
       res.status(201).json(result);
     }),
   );
@@ -102,14 +112,6 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
   // 会话（SPEC §4：一等线程对象）
   // -------------------------------------------------------------------------
 
-  /**
-   * 会话目前**只读**。
-   *
-   * 建会话与往会话里说话都发生在 `POST /api/work` 那条链里（SPEC §4：
-   * 先建 Conversation，开始执行时物化 Task）。独立的会话写入端点要等 04 号票
-   * 的 Manager 澄清环节才有真实调用方——提前开出来只会是一个没人走、
-   * 也没人验的入口。
-   */
   app.get(
     '/api/conversations',
     wrap(async (req: Request, res: Response) => {
@@ -119,12 +121,63 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
     }),
   );
 
+  app.post(
+    '/api/conversations',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(createConversationSchema, req.body ?? {}, '会话');
+      const conversation = await taskService.createConversation({
+        title: input.title,
+        ...(input.actor !== undefined ? { createdBy: input.actor } : {}),
+        ...(input.participants !== undefined ? { participants: input.participants } : {}),
+      });
+      res.status(201).json(conversation);
+    }),
+  );
+
   app.get(
     '/api/conversations/:id',
     wrap(async (req: Request, res: Response) => {
       const conversation = await taskService.getConversation(String(req.params.id));
       const links = await taskService.listConversationLinks(conversation.id);
       res.json({ ...conversation, links });
+    }),
+  );
+
+  /** 会话线程 = 事件按 conversation_id 的投影（SPEC §7）。 */
+  app.get(
+    '/api/conversations/:id/events',
+    wrap(async (req: Request, res: Response) => {
+      const conversation = await taskService.getConversation(String(req.params.id));
+      const query = parseOrThrow(conversationEventsQuerySchema, req.query, '会话线程查询');
+      const events = await options.eventLog.query({ ...query, conversationId: conversation.id });
+      res.json({ conversationId: conversation.id, events, count: events.length });
+    }),
+  );
+
+  /**
+   * 人在人机频道里说话（SPEC §4、§14 的澄清回合）。
+   *
+   * 内核会顺带把这句话投给线程上的 Agent 参与者（通常就是 Manager）——
+   * 只落库不投递的话，人回答完澄清问题之后 Manager 永远不会醒过来。
+   */
+  app.post(
+    '/api/conversations/:id/messages',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(conversationMessageSchema, req.body ?? {}, '消息');
+      const conversation = await taskService.getConversation(String(req.params.id));
+      const posted = await taskService.postConversationMessage({
+        conversationId: conversation.id,
+        text: input.text,
+        ...(input.actor !== undefined ? { actor: input.actor } : {}),
+        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      });
+      res.status(202).json({
+        conversationId: conversation.id,
+        eventId: posted.event.id,
+        // 到底投给了谁必须回给客户端：一条没投出去的消息与一条已投递的消息
+        // 在会话线程里长得一模一样（SPEC §13：不静默）
+        deliveredTo: posted.deliveredTo,
+      });
     }),
   );
 

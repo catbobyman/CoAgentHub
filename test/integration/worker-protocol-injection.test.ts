@@ -152,6 +152,42 @@ describe('Worker 的三层提示词注入 (SPEC §9.2)', () => {
   });
 });
 
+describe('Manager 的平台协议层 (SPEC §5、§9.2)', () => {
+  it('按角色注入 Manager 那一份：人机频道纪律、派单、验收、不越级', async () => {
+    await supervisor.create({ name: 'manager', vendor: 'claude-code', cwd: workDir, role: 'manager' });
+    const prompt = (await waitForInvocations(1))[0]!.appendSystemPrompt ?? '';
+
+    assert.match(prompt, /CoAgenthub 平台协议（Manager）/);
+    // 本票最核心的行为约定必须写进提示词，否则模型不会知道
+    assert.match(prompt, /聊天不自动生成任务|随便聊两句不等于要开工/);
+    for (const keyword of ['delegate_task', 'accept_result', 'request_revision', 'send_message']) {
+      assert.match(prompt, new RegExp(keyword), `Manager 协议层缺少工具 ${keyword} 的说明`);
+    }
+    // 不越级（SPEC §5）：本票还没有 Leader，但规矩现在就得写进去，06 号票才有得依
+    assert.match(prompt, /不越级/);
+    assert.match(prompt, /不要绕过 Leader 直接指挥团队内的 Worker/);
+    // 新建团队/模板要先问人（SPEC §5）
+    assert.match(prompt, /新建团队、新建模板必须先问人/);
+    // 验收纪律：非成功结果不能放行
+    assert.match(prompt, /REVISION_NEEDED/);
+    assert.match(prompt, /内核不允许你 accept/);
+    // Worker 的执行纪律不该出现在 Manager 这一份里
+    assert.ok(!/调 `?ack_task`? 认领/.test(prompt), 'Manager 的协议层不该教它接单');
+  });
+
+  it('Worker 与 Manager 拿到的是两份不同的协议层，没有串味', async () => {
+    await supervisor.create({ name: 'w1', vendor: 'claude-code', cwd: workDir, role: 'worker' });
+    await supervisor.create({ name: 'manager', vendor: 'claude-code', cwd: workDir, role: 'manager' });
+    const prompts = (await waitForInvocations(2)).map((i) => i.appendSystemPrompt ?? '');
+
+    const worker = prompts.find((p) => /协议（Worker）/.test(p));
+    const manager = prompts.find((p) => /协议（Manager）/.test(p));
+    assert.ok(worker && manager, `两份协议层都该被注入，实得 ${prompts.length} 份`);
+    assert.ok(!/delegate_task/.test(worker!), 'Worker 的协议层不该教它派单');
+    assert.ok(/delegate_task/.test(manager!));
+  });
+});
+
 describe('内核工具面的注入 (SPEC §10)', () => {
   it('每个 Agent 拿到指向自己那条 URL 的 MCP 配置，并附 --strict-mcp-config', async () => {
     const agent = await supervisor.create({

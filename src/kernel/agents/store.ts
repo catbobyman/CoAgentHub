@@ -49,6 +49,20 @@ function newMcpToken(): string {
 const toIso = (value: Date | string): string =>
   value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 
+/** Postgres 唯一约束冲突（23505）。pg 与 PGlite 都把它放在 error.code 上。 */
+function isUniqueViolation(error: unknown): boolean {
+  return (error as { code?: string } | null)?.code === '23505';
+}
+
+function managerConflict(existing: AgentRecord): CoagentError {
+  return new CoagentError(
+    'conflict',
+    `Manager 是 Workspace 单例（SPEC §5），已经有一个了：「${existing.name}」（${existing.id}）。` +
+      `要换掉它请先删除或停用现有的那个；只是想唤醒它用 \`coagent agent wake ${existing.name}\`。`,
+    { details: { role: 'manager', agentId: existing.id, name: existing.name } },
+  );
+}
+
 function toRecord(row: AgentRow): AgentRecord {
   return {
     id: row.id,
@@ -83,28 +97,54 @@ export class AgentStore {
       );
     }
 
-    const { rows } = await this.db.query<AgentRow>(
-      `INSERT INTO agents
+    const role = input.role ?? 'worker';
+    // Manager 是 Workspace 单例（SPEC §5）。数据库唯一索引是真正的执法者
+    // （并发下服务层的"先查再建"必然有窗口），这里先查一次只为把它翻译成人话——
+    // 直接冒出来的会是一句 duplicate key value violates unique constraint。
+    if (role === 'manager') {
+      const existing = await this.findManager();
+      if (existing !== null) throw managerConflict(existing);
+    }
+
+    let rows: AgentRow[];
+    try {
+      ({ rows } = await this.db.query<AgentRow>(
+        `INSERT INTO agents
          (id, name, vendor, role, cwd, state, session_id, session_established,
           model, system_prompt, team_id, project_id, mcp_token)
        VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9,$10,$11,$12)
        RETURNING ${COLUMNS}`,
-      [
-        newId('agent'),
-        input.name,
-        input.vendor,
-        input.role ?? 'worker',
-        input.cwd,
-        'sleeping',
-        input.sessionId,
-        input.model ?? null,
-        input.systemPrompt ?? null,
-        input.teamId ?? null,
-        input.projectId ?? null,
-        newMcpToken(),
-      ],
-    );
+        [
+          newId('agent'),
+          input.name,
+          input.vendor,
+          role,
+          input.cwd,
+          'sleeping',
+          input.sessionId,
+          input.model ?? null,
+          input.systemPrompt ?? null,
+          input.teamId ?? null,
+          input.projectId ?? null,
+          newMcpToken(),
+        ],
+      ));
+    } catch (error) {
+      if (role === 'manager' && isUniqueViolation(error)) {
+        const existing = await this.findManager();
+        if (existing !== null) throw managerConflict(existing);
+      }
+      throw error;
+    }
     return toRecord(rows[0]!);
+  }
+
+  /** 当前的 Manager（SPEC §5 单例）；没有就是 null。 */
+  async findManager(): Promise<AgentRecord | null> {
+    const { rows } = await this.db.query<AgentRow>(
+      `SELECT ${COLUMNS} FROM agents WHERE role = 'manager' ORDER BY id ASC LIMIT 1`,
+    );
+    return rows.length > 0 ? toRecord(rows[0]!) : null;
   }
 
   /** 按 MCP 凭据反查 Agent。认不出返回 null——调用方必须拒绝，不能默认成某个 Agent。 */

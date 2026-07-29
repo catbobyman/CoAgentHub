@@ -11,6 +11,7 @@ import { createApiServer, type ApiServer } from './api/server.js';
 import { createAdapterRegistry } from './adapters/registry.js';
 import { AgentSupervisor } from './agents/supervisor.js';
 import { AgentStore } from './agents/store.js';
+import { createManagerService, DEFAULT_MANAGER_NAME, type ManagerService } from './agents/manager.js';
 import { TaskService } from './tasks/service.js';
 import { buildMcpConfig } from './mcp/config.js';
 import { writeDaemonState, clearDaemonState } from './daemon-state.js';
@@ -44,6 +45,8 @@ export interface RunningKernel {
   supervisor: AgentSupervisor;
   /** 任务领域服务（SPEC §8）：任务状态机的唯一迁移入口，MCP 工具面与 REST 都落在它上 */
   taskService: TaskService;
+  /** Manager 单例（SPEC §5）：人机频道的对面，也是派单与总验收的那一层 */
+  managerService: ManagerService;
   host: string;
   port: number;
   /** 供 /api/status 汇报的附加信息；后续模块自行注册 */
@@ -204,8 +207,36 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       onError: (error) => logger.error('任务服务出错', error),
     });
 
+    // Manager 是 Workspace 单例（SPEC §5），默认 Claude Code——三家里唯一支持
+    // 逐操作审批回调的（SPEC §2 约束 5）。**刻意不在启动时自动创建**：
+    // 创建它等于拉起一个真实 CLI 进程并开始烧订阅额度，那该是人显式同意的一步。
+    const managerService = createManagerService({
+      registry: supervisor,
+      defaults: {
+        name: DEFAULT_MANAGER_NAME,
+        vendor: 'claude-code',
+        cwd: config.paths.manager,
+        model: config.agents.vendors.claudeCode.model,
+      },
+      onLog: (message) => logger.info(message),
+    });
+
     const statusProviders: Record<string, () => unknown | Promise<unknown>> = {
       tasks: () => taskService.summary(),
+      // 工作台摘要要说清楚"有没有 Manager"：没有的话 `coagent do` 会走直派，
+      // 而人多半以为自己在跟 Manager 说话（SPEC §13：不静默）
+      manager: async () => {
+        const manager = await managerService.find();
+        return manager === null
+          ? { present: false }
+          : {
+              present: true,
+              id: manager.id,
+              name: manager.name,
+              vendor: manager.vendor,
+              state: manager.state,
+            };
+      },
       agents: async () => ({
         ...supervisor.status(),
         vendors: registry.vendors(),
@@ -228,6 +259,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       supervisor,
       taskService,
       agentStore,
+      managerService,
       statusProviders,
       onError: (error) => logger.error('API 内部错误', error),
       onStopRequest: async () => {
@@ -266,6 +298,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       api,
       supervisor,
       taskService,
+      managerService,
       host: address.host,
       port: address.port,
       statusProviders,

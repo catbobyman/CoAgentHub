@@ -1,4 +1,5 @@
 import { taskDirLayout } from '../tasks/directory.js';
+import type { ConversationRecord } from '../conversations/store.js';
 import type { TaskRecord } from '../tasks/types.js';
 
 /**
@@ -73,6 +74,146 @@ export function renderRevisionMessage(task: TaskRecord, reason: string): string 
     '2. 按上面的意见修订，把改动记进 progress/；',
     '3. 更新 result.md；',
     `4. 调 submit_task（taskId: ${task.id}）再次提交。`,
+  ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// 人机频道与验收链（04 号票）
+// ---------------------------------------------------------------------------
+
+/**
+ * 会话现场：id + 参与者。
+ *
+ * 与 {@link taskBriefing} 同款理由——Manager 认识这条线程的唯一入口就是这几行，
+ * 会话 id 少了它就没法把话说回人机频道（`send_message` 需要它）。
+ * 格式里的「会话 id：cnv_…」是**机器可解析的锚点**，测试的假 CLI 也靠它定位。
+ */
+function conversationBriefing(conversation: ConversationRecord): string[] {
+  return [
+    `会话 id：${conversation.id}`,
+    `会话标题：${conversation.title}`,
+    `参与者：${conversation.participants.join('、')}`,
+  ];
+}
+
+/**
+ * 人机频道的开场（SPEC §4、§14：先建 Conversation → 与 Manager 澄清 → 开始执行时才物化 Task）。
+ *
+ * **这条消息刻意不带任务 id，因为此刻还没有任务。** 这是 04 号票最核心的行为改变：
+ * 人说一句话不再等于生成一个任务，Manager 得先弄清楚要做什么。
+ */
+export function renderClarifyMessage(
+  conversation: ConversationRecord,
+  request: string,
+  options: { workers?: Array<{ name: string; state?: string | undefined }>; hint?: string | null } = {},
+): string {
+  const workers = options.workers ?? [];
+  return [
+    `【人机频道】${conversation.title}`,
+    '',
+    ...conversationBriefing(conversation),
+    '',
+    '人刚才说：',
+    '',
+    request.trim(),
+    '',
+    workers.length === 0
+      ? '当前 Workspace 还没有可用的 Worker。若这件事需要派工，先用 request_human 告诉人该建谁。'
+      : `当前可派的 Worker：${workers.map((w) => `${w.name}${w.state && w.state !== 'active' ? `（${w.state}）` : ''}`).join('、')}`,
+    ...(options.hint ? ['', options.hint] : []),
+    '',
+    '接下来按平台协议做一件事，二选一：',
+    '1. 需求还不够清楚 → 调 send_message（带 conversationId）把问题问回人机频道，然后停下等回答。',
+    '   **不要自己替人拍板需求。**',
+    `2. 需求已经清楚、可以开工 → 调 delegate_task（带 conversationId: ${conversation.id}）物化任务并派给 Worker。`,
+    '   任务在这一刻才被创建；在此之前聊多少轮都不会产生任务。',
+  ].join('\n');
+}
+
+/** 人在人机频道里的后续发言（澄清的回合二、插话）。 */
+export function renderHumanReplyMessage(conversation: ConversationRecord, text: string): string {
+  return [
+    `【人机频道】${conversation.title}`,
+    '',
+    ...conversationBriefing(conversation),
+    '',
+    '人说：',
+    '',
+    text.trim(),
+    '',
+    '若需求已经清楚就调 delegate_task 开工；还不清楚就继续用 send_message 问。',
+  ].join('\n');
+}
+
+/**
+ * 验收请求（SPEC §5：Leader/Manager 对照 spec 验收 Worker 的产出）。
+ *
+ * 由内核在 Worker 提交后主动投给派单方——**不能等派单方自己想起来去轮询**：
+ * 那既烧额度又不可靠，而且 SPEC §7 明确说"周期监控内核化，无 Agent Heartbeat"。
+ */
+export function renderReviewRequestMessage(
+  task: TaskRecord,
+  result: { status: string; summary: string },
+  options: { requiresHumanAcceptance: boolean },
+): string {
+  const layout = taskDirLayout(task.dir);
+  return [
+    `【待你验收】${task.title}`,
+    '',
+    `任务 id：${task.id}`,
+    `执行者：${task.assigneeAgentId ?? '（未知）'}`,
+    `Worker 自报结果：${result.status}`,
+    `摘要：${result.summary || '（空）'}`,
+    '',
+    `需求（你写的）：${layout.spec}`,
+    `Worker 的结果：${layout.result}`,
+    `Worker 的过程记录：${layout.progress}`,
+    `交付物：${layout.deliverables}`,
+    ...(task.revisionCount > 0 ? [`已返工次数：${task.revisionCount}`] : []),
+    '',
+    '请**对照 spec.md 逐条核对**再决定，不要只看摘要：',
+    `- 达标 → 调 accept_result（taskId: ${task.id}）`,
+    `- 没达标 → 调 request_revision（taskId: ${task.id}，reason 写清楚差在哪、期望什么），任务会自动回炉重派`,
+    ...(options.requiresHumanAcceptance
+      ? ['', '注意：本任务标了「需人工验收」。你通过之后它不会立即关单，还要人在收件箱里放行。']
+      : []),
+  ].join('\n');
+}
+
+/** 任务关单后，请派单方去人机频道汇报（SPEC §14：你在人机频道收到最终报告）。 */
+export function renderReportToHumanMessage(
+  task: TaskRecord,
+  conversation: ConversationRecord,
+  options: { result: { status: string; summary: string } | null },
+): string {
+  return [
+    `【去汇报】${task.title} 已关单`,
+    '',
+    `任务 id：${task.id}`,
+    `最终结果：${options.result?.status ?? task.resultStatus ?? '（未知）'}`,
+    `摘要：${options.result?.summary ?? task.resultSummary ?? '（空）'}`,
+    `交付物：${taskDirLayout(task.dir).deliverables}`,
+    '',
+    ...conversationBriefing(conversation),
+    '',
+    `请调 send_message（conversationId: ${conversation.id}）在人机频道给人一份最终报告：`,
+    '做了什么、结果如何、产出在哪、有什么需要人知道的取舍或遗留问题。一段话说清，不要复述过程。',
+  ].join('\n');
+}
+
+/** 撤单通知（SPEC §10 cancel_task）。 */
+export function renderCancelMessage(task: TaskRecord, reason: string): string {
+  return [
+    `【撤单】${task.title}`,
+    '',
+    `任务 id：${task.id}`,
+    '这个任务已被撤销，**立刻停手**，不要再改它的任何文件，也不要再调它的工具。',
+    '',
+    '撤单理由：',
+    '',
+    reason,
+    '',
+    '已经做出来的东西留在任务目录里，不必清理。',
   ].join('\n');
 }
 

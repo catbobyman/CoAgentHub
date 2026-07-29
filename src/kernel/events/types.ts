@@ -103,3 +103,29 @@ export const KERNEL_EVENT_TYPES = {
 export const ACTOR_KERNEL = 'kernel';
 export const ACTOR_HUMAN = 'human';
 export const actorForAgent = (agentId: string): string => `agent:${agentId}`;
+
+/**
+ * `agent:<id>` → id；不是 Agent actor 就返回 null。
+ *
+ * 用途是判定"这个任务的派单方是不是一个能被投递验收请求的 Agent"（SPEC §5 验收链）。
+ * 解析规则只写这一处：散在各处 `startsWith('agent:')` 的话，某天 actor 格式一变
+ * 就会有一半地方静默地把 Manager 认成人，而症状是验收请求发不出去也不报错。
+ */
+/**
+ * 这个 actor 是不是"人"。
+ *
+ * 用途是决定关单权（SPEC §5：标了需人工验收的任务只有人能放行）。
+ * 判定按排除法：不是 Agent、也不是内核，就是人。这样将来 actor 里出现
+ * `human:<设备>` 之类的变体也仍然被算作人，而**内核绝不会被误认成人**——
+ * 后者才是危险方向：内核自动关掉一个本该等人放行的任务，人根本不会知道。
+ */
+export const isHumanActor = (actor: string | null | undefined): boolean =>
+  typeof actor === 'string' && actor !== ACTOR_KERNEL && agentIdOfActor(actor) === null;
+
+export const agentIdOfActor = (actor: string | null | undefined): string | null => {
+  if (typeof actor !== 'string') return null;
+  const prefix = 'agent:';
+  if (!actor.startsWith(prefix)) return null;
+  const id = actor.slice(prefix.length).trim();
+  return id === '' ? null : id;
+};

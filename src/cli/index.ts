@@ -306,6 +306,15 @@ function renderStatus(status: KernelStatus, state: DaemonState): string {
     ['事件总数', `${status.events.latestSeq} 条（最新 seq）`],
     ['实时订阅', `${status.subscribers.websocket} 个 WebSocket 连接`],
   ];
+  // Manager 在不在决定了 `coagent do` 走哪条路，必须写在摘要里（SPEC §13：不静默）
+  if (status.manager) {
+    fields.push([
+      'Manager',
+      status.manager.present
+        ? `${status.manager.name}（${status.manager.vendor}，${status.manager.state}）`
+        : '未创建（coagent manager init）',
+    ]);
+  }
   // 工作台摘要要先说"有没有事等你处理"——收件箱是人在这个平台上的主要入口
   if (status.tasks) {
     const tasks = status.tasks;
@@ -345,10 +354,14 @@ function registerStatusCommand(program: Command): void {
     });
 }
 
-async function printWorkspaceStatus(out: OutputOptions, autoStart: boolean): Promise<void> {
+async function printWorkspaceStatus(
+  out: OutputOptions,
+  autoStart: boolean,
+): Promise<KernelStatus> {
   const { client, state } = await connectToKernel(out, autoStart);
   const status = await client.get<KernelStatus>('/api/status');
   printResult(status, () => renderStatus(status, state), out);
+  return status;
 }
 
 // ---------------------------------------------------------------------------
@@ -377,8 +390,9 @@ export function buildProgram(): Command {
   /**
    * 裸 `coagent`：工作台摘要（SPEC §13）。
    *
-   * SPEC 里裸 coagent 还要接着进 Manager 对话，那属于 04 号票之后的能力；
-   * 在此之前先给摘要 + 提示，不假装有对话。
+   * SPEC 里裸 coagent 还要接着进一个交互式的 Manager 对话；真正的交互式壳
+   * （读一行、发一行、渲染回复）属于 19 号票的 CLI 完整命令面。
+   * 这里先把入口指清楚：有没有 Manager、下一步该敲什么命令。
    */
   program.action(async (_options, command: Command) => {
     const out = scriptOptions(command);
@@ -393,11 +407,16 @@ export function buildProgram(): Command {
           { details: { command: leftover[0] } },
         );
       }
-      await printWorkspaceStatus(out, resolveAutoStart(command));
+      const status = await printWorkspaceStatus(out, resolveAutoStart(command));
       printProgress(
-        '提示：与 Manager 对话的交互入口将在后续版本提供。' +
-          '当前可用 `coagent agent create` 注册 CLI Agent，' +
-          '再用 `coagent do "…"` 派活、`coagent watch task:<id>` 旁听、`coagent inbox` 验收。',
+        status.manager?.present === true
+          ? '提示：`coagent do "…"` 会先交给 Manager 澄清需求，开始执行时才物化任务；' +
+              '用 `coagent watch conversation:<id>` 旁听人机频道、' +
+              '`coagent say conversation:<id> "…"` 回它的话、`coagent inbox` 处理待办。' +
+              '（全屏交互对话将在后续版本提供。）'
+          : '提示：还没有 Manager。`coagent manager init` 创建它之后，' +
+              '`coagent do "…"` 会先与它澄清需求。' +
+              '现在也可以直接用 `coagent agent create` 注册 Worker，再 `coagent do "…"` 直派。',
         out,
       );
       return EXIT_OK;

@@ -34,6 +34,8 @@ export interface TaskRecord {
 export interface ListTasksFilter {
   status?: TaskStatus;
   assigneeAgentId?: string;
+  /** 派单方（human / agent:<id>）。派单方工具面靠它列"我派出去的活"。 */
+  delegatedBy?: string;
   teamId?: string;
   projectId?: string;
   limit?: number;
@@ -51,6 +53,8 @@ export interface TaskAgentRef {
   name: string;
   role?: string;
   state?: string;
+  /** CLI 侧的会话存档 id；用于把"这条人机频道用的是哪个会话"记进 conversation */
+  sessionId?: string | null;
   teamId: string | null;
   projectId: string | null;
 }
@@ -72,5 +76,5 @@ export interface DispatchMessage {
 export interface AgentDispatcher {
   get(idOrName: string): Promise<TaskAgentRef>;
   list(filter: { role?: string }): Promise<TaskAgentRef[]>;
-  send(idOrName: string, message: DispatchMessage): Promise<unknown>;
+  send(idOrName: string, message: DispatchMessage): Promise<TaskAgentRef | unknown>;
 }
