@@ -40,7 +40,7 @@ export interface PostgresConfig {
   displayUrl: string;
 }
 
-/** 单家 CLI 的调起配置。12/14 号票为 Codex/Kimi 各加一份同形状的。 */
+/** 单家 CLI 的调起配置。14 号票为 Kimi 加一份同形状的。 */
 export interface VendorCliConfig {
   /** 可执行文件名或完整路径 */
   command: string;
@@ -75,7 +75,39 @@ export interface AgentsConfig {
   permissionMode: 'default' | 'accept-edits' | 'plan' | 'bypass';
   vendors: {
     claudeCode: VendorCliConfig;
+    codex: CodexVendorConfig;
   };
+}
+
+/**
+ * Codex CLI 的调起配置（12 号票）。
+ *
+ * 刻意**不复用** {@link VendorCliConfig}：那里的 `settingSources` 是 Claude Code
+ * 专有的（`--setting-sources`），Codex 没有对应物；反过来 Codex 有两个别家没有的
+ * 取舍项。硬凑成一个形状会让配置文件里出现"设了但那家根本不看"的字段——
+ * 而"设了没生效且不报错"正是本项目明令禁止的失败形态。
+ */
+export interface CodexVendorConfig {
+  command: string;
+  commandArgs: string[];
+  model: string | null;
+  /**
+   * Windows 上请求沙箱时怎么办（SPEC §2 约束 1）。
+   *
+   * - `bypass`（默认）：降级为 `--dangerously-bypass-approvals-and-sandbox`，
+   *   并在事件日志里留一条说明。实测 Codex 的 Windows 沙箱要拉一个需要 UAC 提权的
+   *   setup helper，无头内核满足不了，不降级则 Worker 每条命令都失败。
+   * - `as-requested`：照原样传沙箱模式，命令会失败。要"跑不成也不放权"的人选它。
+   */
+  windowsSandbox: 'bypass' | 'as-requested';
+  /**
+   * 是否给 Codex Agent 加 `--ignore-user-config`（默认 false）。
+   *
+   * 关着时，用户 `~/.codex/config.toml` 里配的全部 MCP server 都会进 Worker 的工具面；
+   * 开着时连模型、provider、skills 一起不读（认证仍走 CODEX_HOME）。
+   * Codex 只有这两档，没有 Claude Code 的 `--strict-mcp-config` 那种只收紧 MCP 的做法。
+   */
+  ignoreUserConfig: boolean;
 }
 
 export interface KernelConfig {
@@ -154,6 +186,7 @@ function loadAgentsConfig(
 ): AgentsConfig {
   const vendors = (file.vendors ?? {}) as Record<string, any>;
   const claude = (vendors.claudeCode ?? {}) as Record<string, any>;
+  const codex = (vendors.codex ?? {}) as Record<string, any>;
 
   const permissionMode = (env.COAGENTHUB_AGENT_PERMISSION_MODE ??
     file.permissionMode ??
@@ -167,20 +200,37 @@ function loadAgentsConfig(
 
   // 前置参数用 JSON 数组表达而不是空格分隔：路径里有空格是常态，
   // 空格分隔会在 "C:\Program Files\..." 上直接劈错。
-  let commandArgs: string[] = Array.isArray(claude.commandArgs) ? claude.commandArgs : [];
-  const rawArgs = env.COAGENTHUB_CLAUDE_COMMAND_ARGS;
-  if (rawArgs !== undefined && rawArgs.trim() !== '') {
+  const parseCommandArgs = (fileValue: unknown, rawArgs: string | undefined, varName: string): string[] => {
+    if (rawArgs === undefined || rawArgs.trim() === '') {
+      return Array.isArray(fileValue) ? (fileValue as unknown[]).map(String) : [];
+    }
     try {
       const parsed = JSON.parse(rawArgs);
       if (!Array.isArray(parsed)) throw new Error('不是数组');
-      commandArgs = parsed.map(String);
+      return parsed.map(String);
     } catch (error) {
       throw new CoagentError(
         'invalid_request',
-        `COAGENTHUB_CLAUDE_COMMAND_ARGS 必须是 JSON 字符串数组，例如 ["--foo"]，实得 ${rawArgs}`,
+        `${varName} 必须是 JSON 字符串数组，例如 ["--foo"]，实得 ${rawArgs}`,
         { cause: error },
       );
     }
+  };
+
+  const commandArgs = parseCommandArgs(
+    claude.commandArgs,
+    env.COAGENTHUB_CLAUDE_COMMAND_ARGS,
+    'COAGENTHUB_CLAUDE_COMMAND_ARGS',
+  );
+
+  const windowsSandbox = (env.COAGENTHUB_CODEX_WINDOWS_SANDBOX ??
+    codex.windowsSandbox ??
+    'bypass') as CodexVendorConfig['windowsSandbox'];
+  if (!['bypass', 'as-requested'].includes(windowsSandbox)) {
+    throw new CoagentError(
+      'invalid_request',
+      `agents.vendors.codex.windowsSandbox 只能是 bypass / as-requested，实得 "${windowsSandbox}"`,
+    );
   }
 
   return {
@@ -202,6 +252,18 @@ function loadAgentsConfig(
         model: env.COAGENTHUB_CLAUDE_MODEL ?? claude.model ?? null,
         settingSources:
           env.COAGENTHUB_CLAUDE_SETTING_SOURCES ?? claude.settingSources ?? 'user,project,local',
+      },
+      codex: {
+        command: env.COAGENTHUB_CODEX_COMMAND ?? codex.command ?? 'codex',
+        commandArgs: parseCommandArgs(
+          codex.commandArgs,
+          env.COAGENTHUB_CODEX_COMMAND_ARGS,
+          'COAGENTHUB_CODEX_COMMAND_ARGS',
+        ),
+        model: env.COAGENTHUB_CODEX_MODEL ?? codex.model ?? null,
+        windowsSandbox,
+        ignoreUserConfig:
+          (env.COAGENTHUB_CODEX_IGNORE_USER_CONFIG ?? String(codex.ignoreUserConfig ?? false)) === 'true',
       },
     },
   };

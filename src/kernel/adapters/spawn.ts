@@ -98,6 +98,15 @@ export function buildCmdShellInvocation(executable: string, args: string[]): Cmd
  * 给了路径分隔符就当成路径直接用；否则按 PATH × PATHEXT 扫。
  * 找不到返回 null，由调用方翻译成"CLI 没装"的前置依赖错误，
  * 而不是让 spawn 抛一个只有 ENOENT 的裸错误。
+ *
+ * ## Windows 上 PATHEXT 必须先于"无扩展名"试（12 号票实测踩出来的）
+ *
+ * npm 全局安装会在同一个目录里放**两个**同名文件：给 POSIX shell 用的无扩展名
+ * sh 脚本（`codex`）和给 Windows 用的批处理垫片（`codex.cmd`）。若先试无扩展名，
+ * 命中的是那个 sh 脚本——Node 直接 spawn 它会以 `%1 is not a valid Win32
+ * application` 之类的错误失败，而症状是"CLI 明明装了却起不来"。
+ * Windows 自己的命令解析同样只认 PATHEXT 里的扩展名，所以正确顺序是扩展名优先，
+ * 无扩展名兜底（用于 `--command codex.cmd` 这种已经带了扩展名的写法）。
  */
 export function resolveExecutable(
   command: string,
@@ -113,7 +122,7 @@ export function resolveExecutable(
   const pathValue = env.PATH ?? env.Path ?? '';
   const directories = pathValue.split(path.delimiter).filter((d) => d.length > 0);
   const extensions = isWindows
-    ? ['', ...(env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter((e) => e.length > 0)]
+    ? [...(env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter((e) => e.length > 0), '']
     : [''];
 
   for (const directory of directories) {
@@ -173,4 +182,106 @@ export function spawnCli(options: SpawnCliOptions): ChildProcess {
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: false,
   });
+}
+
+export interface ExecCliResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * 跑一条**一次性**的 CLI 命令并收集输出（探测版本、查登录态这类）。
+ *
+ * ## 为什么不直接用 `child_process.execFile`
+ *
+ * Windows 上 npm 装的 CLI 是 `.cmd` 垫片，`execFile('codex', …)` 会直接 ENOENT——
+ * Node 拒绝 spawn `.cmd`（CVE-2024-27980），而 execFile 不走我们在 spawnCli 里
+ * 搭的那套 cmd.exe 通道。12 号票在真机上踩到过：`codex --version` 报
+ * `spawn codex ENOENT`，看着像"没装"，其实是装了但探测方式不对。
+ *
+ * 这个函数复用 {@link spawnCli} 的解析与垫片逻辑，所以三家一致。
+ * **绝不能拿它去发模型调用**（SPEC §2 约束 2：探测不许烧额度）。
+ */
+export function execCli(options: {
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  cwd?: string;
+  timeoutMs?: number;
+}): Promise<ExecCliResult> {
+  return new Promise((resolve, reject) => {
+    let child: ChildProcess;
+    try {
+      child = spawnCli({
+        command: options.command,
+        args: options.args,
+        cwd: options.cwd ?? process.cwd(),
+        env: options.env,
+        installHint: '',
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    child.stdin?.end();
+
+    const timer = setTimeout(() => {
+      killProcessTree(child);
+    }, options.timeoutMs ?? 20_000);
+
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+/**
+ * 精确终止一棵进程树（**只按 pid，绝不批量杀进程**）。
+ *
+ * ## 为什么不能只 `child.kill()`
+ *
+ * 经 `.cmd` 垫片调起时，我们手上的 pid 是 **cmd.exe** 的，真正在烧订阅额度的
+ * CLI 进程是它的孙子（cmd.exe → node → codex.exe）。杀掉 cmd.exe 只会让孙子
+ * 变成孤儿：内核以为自己停干净了，实际后台还有一个 CLI 进程在跑、在花钱，
+ * 而且下次启动时会有两个进程抢同一份会话存档。
+ *
+ * Windows 上用 `taskkill /pid <pid> /T`（/T = 连同子孙）；POSIX 上进程组不可用时
+ * 退回单进程信号——POSIX 上的 CLI 是直接 exec 的，没有垫片这一层。
+ */
+export function killProcessTree(child: ChildProcess, options: { force?: boolean } = {}): void {
+  const pid = child.pid;
+  if (pid === undefined) return;
+
+  if (process.platform === 'win32') {
+    const args = ['/pid', String(pid), '/T'];
+    // 控制台程序不响应 WM_CLOSE，不加 /F 的 taskkill 对它们等于没发生
+    if (options.force !== false) args.push('/F');
+    try {
+      const killer = spawn('taskkill', args, { windowsHide: true, stdio: 'ignore' });
+      // taskkill 自己失败（进程已经没了）不该把内核带崩
+      killer.on('error', () => undefined);
+    } catch {
+      child.kill('SIGKILL');
+    }
+    return;
+  }
+
+  child.kill(options.force === false ? 'SIGTERM' : 'SIGKILL');
 }

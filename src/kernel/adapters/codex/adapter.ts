@@ -1,0 +1,641 @@
+import fs from 'node:fs';
+import { type ChildProcess } from 'node:child_process';
+import { CoagentError } from '../../../shared/errors.js';
+import { createLineSplitter } from '../jsonl.js';
+import { execCli, killProcessTree, resolveExecutable, spawnCli } from '../spawn.js';
+import { MCP_SERVER_NAME } from '../../mcp/config.js';
+import { createCodexNormalizer } from './normalize.js';
+import type {
+  AdapterCapabilities,
+  AdapterProbe,
+  AgentInboundMessage,
+  AgentSession,
+  AgentSpawnSpec,
+  CliAdapter,
+  NormalizedEvent,
+  NormalizedEventSink,
+  PermissionPolicy,
+  SessionExit,
+} from '../types.js';
+
+/**
+ * Codex CLI 适配器（SPEC §2 约束 1/3/5/6、§6）。
+ *
+ * ## 形态：**按需 spawn + resume**（oneshot），不是常驻
+ *
+ * 这不是偷懒，是 Codex 无头接口的形状决定的：`codex exec` 没有
+ * `--input-format stream-json` 这类**双向**流式输入通道，一个进程只跑一个回合、
+ * prompt 从 stdin 读完就开始干活、干完就退。SPEC §6 明确允许"个别 CLI 交互模式
+ * 不健壮时退化为按需 spawn+resume（对上层透明）"，02 号票把这条路做成了接口的
+ * 一等公民，这里就是它的第一个真实使用者。
+ *
+ * 对上层的唯一可观察差异是 `pid` 在回合间隙为 null。监督者、事件映射、REST、CLI
+ * 一行都不用改。
+ *
+ * ## 实测（codex-cli 0.145.0，本机 win32，已登录 ChatGPT）出来的四条硬事实
+ *
+ * 1. **会话 id 内核指定不了**。`codex exec` 没有 `--session-id` 之类的旗标，thread id
+ *    由 CLI 自己生成，第一行 `thread.started` 才报出来。因此 {@link AgentSpawnSpec}
+ *    里 `session.mode === 'new'` 时带的 sessionId **必须忽略**——那是给 Claude Code
+ *    准备的（它能预先定死 id）。好在 `thread.started` 早于任何模型调用，
+ *    "崩在拿到 id 之前"的窗口只有几毫秒。
+ * 2. **没有 `--append-system-prompt`**。平台协议层（SPEC §9.2）只能拼进首个回合的
+ *    prompt 里送进去；resume 之后它在会话上下文里，不必重发。
+ * 3. **Windows 上 OS 沙箱不可用**（SPEC §2 约束 1 的实证）：显式要沙箱时每条命令都会
+ *    以 `windows sandbox: orchestrator_helper_launch_canceled: ShellExecuteExW failed
+ *    to launch setup helper: 1223` 失败——它要拉一个需要 UAC 提权的 setup helper，
+ *    而无头内核永远满足不了 UAC。见 {@link buildPermissionArgs}。
+ * 4. **`--full-auto` 还在，但已废弃**（SPEC §2 约束 6 的版本陷阱）：0.145.0 打一句
+ *    `warning: --full-auto is deprecated; use --sandbox workspace-write instead` 就继续跑。
+ *    这里一律不用它。
+ */
+
+export type WindowsSandboxPolicy = 'bypass' | 'as-requested';
+
+export interface CodexAdapterOptions {
+  /** 可执行文件名或路径，默认 `codex`。 */
+  command?: string;
+  /** 前置参数。测试用它把命令换成 `node <假 CLI>`；生产环境为空。 */
+  commandArgs?: string[];
+  env?: NodeJS.ProcessEnv;
+  /**
+   * Windows 上要求沙箱时怎么办。
+   *
+   * - `bypass`（默认）：改用 `--dangerously-bypass-approvals-and-sandbox`，
+   *   并产出一条 error 事件把这次降级说清楚。隔离退回平台自管（SPEC §2 约束 1：
+   *   v1 用 git worktree 弱隔离）。不这么做的话 Worker 一条命令都跑不了，
+   *   而症状是"Agent 干活全失败"，排查起来极贵。
+   * - `as-requested`：照原样把沙箱模式传下去，命令会失败。想要"跑不成也不放权"
+   *   的人可以选它。
+   */
+  windowsSandbox?: WindowsSandboxPolicy;
+  /**
+   * 是否给 Worker 加 `--ignore-user-config`（不读 `$CODEX_HOME/config.toml`，认证仍走 CODEX_HOME）。
+   *
+   * 默认 **false**。这是一个有取舍的默认值，说清楚：不加这个旗标时，用户
+   * `~/.codex/config.toml` 里配的**全部 MCP server**（浏览器自动化之类）都会进到
+   * Worker 的工具面里。Claude 那家有 `--strict-mcp-config` 可以只留我们注入的那一份，
+   * Codex 只有"全读/全不读"两档——而"全不读"会连模型、provider、skills 一起丢掉，
+   * 那是用户明确配过的东西，静默丢弃更糟。需要收紧工具面的用户显式打开它。
+   */
+  ignoreUserConfig?: boolean;
+  onLog?: (message: string) => void;
+}
+
+const INSTALL_HINT =
+  '请先安装并登录 Codex CLI（npm i -g @openai/codex，然后 codex login），' +
+  '或在 ~/.coagenthub/config.json 的 agents.vendors.codex.command 指定它的完整路径。';
+
+/** 停机时给正在跑的回合多少时间自己收尾，超了就精确杀进程树。 */
+const DEFAULT_STOP_GRACE_MS = 3000;
+const STDERR_TAIL_LIMIT = 8192;
+
+/**
+ * Codex 的能力矩阵。
+ *
+ * 与 Claude Code 相比缺口很大，**必须如实声明**——上层照着 capabilities 分支，
+ * 假装有再去 catch 异常会让"设了没生效且不报错"这种失败形态混进来。
+ */
+export function codexCapabilities(platform: NodeJS.Platform = process.platform): AdapterCapabilities {
+  return {
+    // SPEC §6 的退化路径：Codex 没有双向流式输入，一个进程一个回合
+    processModel: 'oneshot',
+    resume: 'session-id',
+    // `codex exec resume <id>` 默认按 cwd 过滤会话（`--all` 才关掉），
+    // 因此续接必须回原 cwd，与 Claude 同款纪律
+    sessionScopedToCwd: true,
+    // SPEC §2 约束 5：逐操作审批回调只有 Claude Code 有。Codex 只有静态策略。
+    perOperationApproval: false,
+    // 一次性形态下没有"回合中途"这回事：进程要么在跑要么不在
+    interrupt: false,
+    // SPEC §2 约束 1：Codex 的 OS 沙箱在 Windows 上要 UAC 提权的 setup helper，
+    // 无头内核用不了（本机实测）。其余平台是 Seatbelt / Landlock，可用。
+    sandbox: platform === 'win32' ? 'unavailable-on-platform' : 'os-level',
+    // 实测：`--json` 流里**没有**任何额度字段（用量与 resets_at 只在会话存档的
+    // token_count 里）。只能靠回合失败时的错误文案 + 退出码探测。
+    rateLimitSignal: 'exit-code',
+    // `-c mcp_servers.<名字>.url="…"`，实测有效（codex mcp list 能看到注入进去的那一份）
+    mcpInjection: 'config-flag',
+    // `--json` 流里没有父工具调用 id；子代理在流上只是一次 collab_tool_call
+    subagentAttribution: false,
+  };
+}
+
+/** 从 `codex --version` 的输出（`codex-cli 0.145.0`）里抠版本号。 */
+export function parseCodexVersion(output: string): string | null {
+  const match = /(\d+\.\d+\.\d+)/.exec(output);
+  return match ? match[1]! : null;
+}
+
+interface PermissionArgs {
+  args: string[];
+  /** 本次做了降级就给一段中文说明，会作为 error 事件进日志；没降级为 null。 */
+  degradation: string | null;
+  /** 声明了但这家根本不支持的策略字段，同样要说出来而不是静默忽略。 */
+  unsupported: string[];
+}
+
+/**
+ * 静态审批策略 → Codex 的旗标（SPEC §2 约束 5：Codex 只有静态策略）。
+ *
+ * ## 为什么沙箱走 `-c sandbox_mode=…` 而不是 `--sandbox`
+ *
+ * 实测 0.145.0：`codex exec` 有 `--sandbox`，但 **`codex exec resume` 没有**。
+ * 两条路径若一条用旗标一条用配置覆写，就会出现"首轮沙箱生效、续接之后悄悄换了策略"
+ * 这种没人查得出来的漂移。`-c sandbox_mode=…` 两条路径都吃，所以统一走它。
+ *
+ * ## Windows 上的降级
+ *
+ * 见 {@link CodexAdapterOptions.windowsSandbox}。降级**必须可见**——
+ * 返回的 degradation 会被当成 error 事件写进日志。
+ */
+export function buildPermissionArgs(
+  permission: PermissionPolicy,
+  options: { platform: NodeJS.Platform; windowsSandbox: WindowsSandboxPolicy },
+): PermissionArgs {
+  const unsupported: string[] = [];
+  // SPEC §2 约束 5：不支持就明说，绝不假装生效（15 号票接入逐操作审批时看这里）
+  if (permission.approvalTool) unsupported.push(`approvalTool=${permission.approvalTool}`);
+  // Codex 没有 --allowedTools/--disallowedTools 的等价物（execpolicy .rules 是命令级白名单，
+  // 语义对不上，不拿它硬凑）
+  if (permission.allowedTools?.length) unsupported.push(`allowedTools=${permission.allowedTools.join(',')}`);
+  if (permission.disallowedTools?.length)
+    unsupported.push(`disallowedTools=${permission.disallowedTools.join(',')}`);
+
+  if (permission.mode === 'bypass') {
+    return { args: ['--dangerously-bypass-approvals-and-sandbox'], degradation: null, unsupported };
+  }
+  if (permission.mode === 'default') {
+    // "按 CLI 自身默认"就是一个旗标都不传
+    return { args: [], degradation: null, unsupported };
+  }
+
+  const sandboxMode = permission.mode === 'plan' ? 'read-only' : 'workspace-write';
+
+  if (options.platform === 'win32' && options.windowsSandbox === 'bypass') {
+    return {
+      args: ['--dangerously-bypass-approvals-and-sandbox'],
+      degradation:
+        `Codex 的 OS 沙箱在 Windows 上不可用（它要拉一个需要 UAC 提权的 setup helper，无头内核满足不了），` +
+        `请求的 sandbox_mode=${sandboxMode} 已降级为 --dangerously-bypass-approvals-and-sandbox。` +
+        `不降级的话该 Agent 的每一条命令都会以 "windows sandbox: orchestrator_helper_launch_canceled" 失败。` +
+        `隔离退回平台自管（SPEC §2 约束 1：v1 用 git worktree 弱隔离）；` +
+        `要改回"跑不成也不放权"，把 agents.vendors.codex.windowsSandbox 设为 "as-requested"。`,
+      unsupported,
+    };
+  }
+
+  return {
+    args: ['-c', `sandbox_mode="${sandboxMode}"`, '-c', 'approval_policy="never"'],
+    degradation: null,
+    unsupported,
+  };
+}
+
+/** 一条排队中的注入消息。 */
+interface QueuedMessage {
+  text: string;
+  /** 进程真的起来了（消息已投进去）才兑现；起不来则拒绝，让调用方当场知道 */
+  accepted: () => void;
+  rejected: (error: unknown) => void;
+}
+
+class CodexSession implements AgentSession {
+  readonly agentId: string;
+  readonly vendor = 'codex' as const;
+
+  private child: ChildProcess | null = null;
+  private threadIdValue: string | null;
+  /** 已经跑成过至少一个回合？决定下次是 `exec` 还是 `exec resume`。 */
+  private established: boolean;
+  private stopping = false;
+  private settled = false;
+  private turnCount = 0;
+  private stderrTail = '';
+  private notifiedDegradation = false;
+  private readonly pending: QueuedMessage[] = [];
+  private running = false;
+  private resolveExit!: (exit: SessionExit) => void;
+  readonly exited: Promise<SessionExit>;
+
+  constructor(
+    private readonly spec: AgentSpawnSpec,
+    private readonly sink: NormalizedEventSink,
+    private readonly config: {
+      command: string;
+      commandArgs: string[];
+      env: NodeJS.ProcessEnv;
+      permission: PermissionArgs;
+      ignoreUserConfig: boolean;
+      onLog?: ((message: string) => void) | undefined;
+    },
+  ) {
+    this.agentId = spec.agentId;
+    // 续接时 id 是内核从 DB 读回来的 thread id；开新会话时**忽略**传进来的 id ——
+    // Codex 指定不了会话 id，编一个记下来只会在 resume 时指向一个不存在的会话。
+    this.threadIdValue = spec.session.mode === 'resume' ? spec.session.sessionId : null;
+    this.established = spec.session.mode === 'resume';
+    this.exited = new Promise<SessionExit>((resolve) => {
+      this.resolveExit = resolve;
+    });
+  }
+
+  /** 回合间隙没有进程 —— 一次性形态的正常状态，上层不得假设它一直有值。 */
+  get pid(): number | null {
+    return this.child?.pid ?? null;
+  }
+
+  get sessionId(): string | null {
+    return this.threadIdValue;
+  }
+
+  private emit(event: NormalizedEvent): void {
+    try {
+      this.sink(event);
+    } catch {
+      /* 一个订阅者抛错不能拖垮整条流（与 EventLog.emit 同款纪律） */
+    }
+  }
+
+  /**
+   * 注入一条消息。
+   *
+   * **不等这一回合跑完就返回**：兑现的语义是"消息已经投进去了"。
+   * 一个 Codex 回合动辄几分钟，而调用链上游是 MCP 工具调用与 REST 请求
+   * （`delegate_task` → 投给 Worker、`submit_task` → 投给验收方），
+   * 在那里挂几分钟会把内核的整条请求链拖死。
+   *
+   * 回合正在跑时新消息**排队**，上一回合结束后再起下一个进程——
+   * 这正是 SPEC §6 说的"新消息默认排队，回合结束后注入"，
+   * 而且 Codex 同一会话并发跑两个进程会抢同一份会话存档。
+   */
+  send(message: AgentInboundMessage): Promise<void> {
+    if (message.interrupt) {
+      // capabilities.interrupt 为 false 时必须抛，不许静默降级成排队——
+      // 用户以为打断了、实际没有，是本项目明令禁止的失败形态
+      return Promise.reject(
+        new CoagentError(
+          'precondition_failed',
+          `Codex 是一次性进程形态，没有"回合中途打断"这回事（capabilities.interrupt=false）。`,
+          { details: { agentId: this.agentId, vendor: 'codex' } },
+        ),
+      );
+    }
+    if (this.stopping || this.settled) {
+      return Promise.reject(
+        new CoagentError('precondition_failed', `Agent ${this.agentId} 的 Codex 会话已停止，无法注入消息`),
+      );
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      this.pending.push({ text: message.text, accepted: resolve, rejected: reject });
+      this.pump();
+    });
+  }
+
+  /** 队列泵：同一会话任何时刻只允许一个 Codex 进程。 */
+  private pump(): void {
+    if (this.running || this.stopping || this.settled) return;
+    const next = this.pending.shift();
+    if (next === undefined) return;
+
+    this.running = true;
+    let child: ChildProcess;
+    try {
+      child = this.spawnTurn(next.text);
+    } catch (error) {
+      this.running = false;
+      next.rejected(error);
+      queueMicrotask(() => this.pump());
+      return;
+    }
+    this.child = child;
+    // 消息已经投进去了；这一回合在后台跑，事件经 sink 流出
+    next.accepted();
+    void this.driveTurn(child);
+  }
+
+  /**
+   * 组装并起一个回合的进程。
+   *
+   * 自由文本（提示词）一律经 **stdin**，绝不进 argv：Windows 上 npm 装的 codex 是
+   * `codex.cmd` 垫片，要经 cmd.exe，而 argv 里的 `&` `%` `|` 没有对所有输入都正确的
+   * 转义（见 spawn.ts）。stdin 没有这一层解析。
+   */
+  private spawnTurn(text: string): ChildProcess {
+    const firstTurnOfThisProcess = this.turnCount === 0;
+    this.turnCount += 1;
+
+    if (firstTurnOfThisProcess) this.notifyDegradations();
+
+    const resuming = this.established && this.threadIdValue !== null;
+
+    const args: string[] = ['exec'];
+    if (resuming) {
+      args.push('resume', this.threadIdValue!);
+    }
+    args.push('--json');
+    // 实测：不给这个旗标时，非 git 目录里 codex 直接以
+    // "Not inside a trusted directory and --skip-git-repo-check was not specified." 退出。
+    // Agent 的 cwd 是内核给的任务目录/worktree，不保证是 git 仓库。
+    args.push('--skip-git-repo-check');
+    args.push(...this.config.permission.args);
+    if (this.config.ignoreUserConfig) args.push('--ignore-user-config');
+    if (this.spec.model) args.push('-m', this.spec.model);
+
+    // 内核工具面（SPEC §10）。Codex 没有 --mcp-config，走配置覆写。
+    const url = mcpUrlOf(this.spec.mcpConfig);
+    if (url !== null) args.push('-c', `mcp_servers.${MCP_SERVER_NAME}.url="${url}"`);
+
+    if (resuming) {
+      // `codex exec resume <id> [PROMPT]`：prompt 位是必需的，`-` 表示从 stdin 读
+      args.push('-');
+    }
+    // 新会话则**省略** prompt 位——实测缺省即从 stdin 读。两条路径都只用实测过的写法。
+
+    this.config.onLog?.(
+      `拉起 Codex：cwd=${this.spec.cwd} 第 ${this.turnCount} 回合` +
+        (resuming ? `（resume ${this.threadIdValue}）` : '（新会话）'),
+    );
+
+    const child = spawnCli({
+      command: this.config.command,
+      args: [...this.config.commandArgs, ...args],
+      // SPEC §2 约束 4：一律用建 Agent 时记下的 cwd，绝不用内核进程的当前目录。
+      // Codex 的 `exec resume` 没有 `-C` 旗标，进程 cwd 是唯一通道，两条路径因此一致。
+      cwd: this.spec.cwd,
+      env: this.config.env,
+      installHint: INSTALL_HINT,
+    });
+
+    // 平台协议层（SPEC §9.2）：Codex 没有 --append-system-prompt，只能拼进首个回合的
+    // prompt。判据是"这段会话是不是新开的"而**不是**"这个进程是不是第一次起"——
+    // 休眠再唤醒时会新建一个 CodexSession，回合计数从零开始，但 CLI 侧的会话是续上的，
+    // 协议层已经在上下文里。按进程计数判会在每次唤醒时重发一遍几千 token 的协议层。
+    const prompt =
+      firstTurnOfThisProcess && !resuming && this.spec.appendSystemPrompt
+        ? `${this.spec.appendSystemPrompt}\n\n---\n\n${text}`
+        : text;
+    child.stdin?.end(prompt);
+    return child;
+  }
+
+  /** 能力缺口与降级只报一次，报在第一个回合，免得每回合刷屏。 */
+  private notifyDegradations(): void {
+    if (this.notifiedDegradation) return;
+    this.notifiedDegradation = true;
+
+    const { degradation, unsupported } = this.config.permission;
+    if (degradation !== null) {
+      this.emit({ kind: 'error', message: degradation, detail: 'sandbox_unavailable_on_platform' });
+    }
+    if (unsupported.length > 0) {
+      this.emit({
+        kind: 'error',
+        message:
+          `Codex 不支持以下审批策略字段，本次已忽略：${unsupported.join('、')}。` +
+          `（SPEC §2 约束 5：逐操作审批回调只有 Claude Code 有；Codex 只有静态策略。）`,
+        detail: 'permission_policy_unsupported',
+      });
+    }
+    if (this.spec.mcpConfig !== undefined && mcpUrlOf(this.spec.mcpConfig) === null) {
+      this.emit({
+        kind: 'error',
+        message:
+          `内核给了 MCP 配置，但里面没有可用的 HTTP 端点，Codex 侧无法注入工具面。` +
+          `该 Agent 将无法提交任务或发消息。`,
+        detail: 'mcp_not_injected',
+      });
+    }
+  }
+
+  /** 跟完一个回合：读流、等退出、判定这是"正常收尾"还是"会话挂了"。 */
+  private async driveTurn(child: ChildProcess): Promise<void> {
+    const startedAt = Date.now();
+    const normalize = createCodexNormalizer({
+      turnMeta: () => ({ durationMs: Date.now() - startedAt, numTurns: this.turnCount }),
+    });
+    const split = createLineSplitter();
+    /** 见过终结事件（turn.completed / turn.failed）没有——它才是"回合跑完了"的权威判据 */
+    let sawTerminal = false;
+
+    const handleLine = (line: string): void => {
+      for (const event of normalize(line)) {
+        if (event.kind === 'session') this.threadIdValue = event.sessionId;
+        if (event.kind === 'turn_end' || event.kind === 'rate_limit') sawTerminal = true;
+        this.emit(event);
+      }
+    };
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      for (const line of split(chunk)) handleLine(line);
+    });
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_TAIL_LIMIT);
+    });
+
+    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.on('close', (code, signal) => resolve({ code, signal }));
+      child.on('error', (error) => {
+        this.emit({ kind: 'error', message: `Codex 子进程错误：${error.message}`, detail: 'spawn_error' });
+        resolve({ code: null, signal: null });
+      });
+    });
+    for (const line of split.flush()) handleLine(line);
+
+    this.child = null;
+    this.running = false;
+
+    if (this.stopping || this.settled) return;
+
+    if (sawTerminal) {
+      // **正常的回合结束。绝不能兑现 exited** —— 监督者把 exited 兑现（intentional=false）
+      // 一律理解成"崩了，该 resume 重试"，于是每个正常回合都会触发一次重试，
+      // 几轮就把重试上限烧穿、把 Agent 标成异常（见 adapters/types.ts 的约定）。
+      //
+      // 注意判据是"见过终结事件"而**不是**退出码：`turn.failed` 那条路退出码是 1，
+      // 但那是**这一轮**失败（模型拒绝、参数不对），会话还在、还能 resume，
+      // 拿它去触发崩溃重试只会再失败一次。成败认权威字段，不认退出码。
+      this.established = this.threadIdValue !== null;
+      this.pump();
+      return;
+    }
+
+    // 没等到终结事件 = 回合中途进程没了（被杀、崩溃、认证在建流之前就失败）。
+    // 这才是监督者该按崩溃处理、走 resume 重试的情形。
+    this.resolveExitOnce({
+      code: exit.code,
+      signal: exit.signal,
+      intentional: false,
+      stderrTail: this.stderrTail.trim(),
+    });
+  }
+
+  private resolveExitOnce(exit: SessionExit): void {
+    if (this.settled) return;
+    this.settled = true;
+    // 队列里没跑的消息不能默默消失：调用方还在等这个 promise
+    const dropped = this.pending.splice(0, this.pending.length);
+    for (const item of dropped) {
+      item.rejected(
+        new CoagentError('precondition_failed', `Agent ${this.agentId} 的 Codex 会话已结束，排队中的消息未能投递`),
+      );
+    }
+    this.resolveExit(exit);
+  }
+
+  /**
+   * 优雅终止（SPEC §6 休眠路径）。
+   *
+   * 一次性形态里没有"关掉 stdin 让它自然收尾"这一步——stdin 在起进程时就已经关了。
+   * 所以策略是：给正在跑的回合一小段时间自己跑完，超时就**精确按 pid 杀掉整棵进程树**
+   * （见 spawn.ts 的 killProcessTree：只杀这一个 pid 及其子孙，绝不批量杀进程）。
+   */
+  async stop(options: { timeoutMs?: number } = {}): Promise<SessionExit> {
+    if (this.settled) return this.exited;
+    this.stopping = true;
+
+    const child = this.child;
+    if (child === null) {
+      this.resolveExitOnce({ code: 0, signal: null, intentional: true, stderrTail: this.stderrTail.trim() });
+      return this.exited;
+    }
+
+    const closed = new Promise<void>((resolve) => child.on('close', () => resolve()));
+    const graceMs = options.timeoutMs ?? DEFAULT_STOP_GRACE_MS;
+    const raced = await Promise.race([
+      closed.then(() => 'closed' as const),
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), graceMs)),
+    ]);
+
+    if (raced === 'timeout') {
+      killProcessTree(child);
+      await Promise.race([
+        closed,
+        new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+      ]);
+    }
+
+    this.child = null;
+    this.resolveExitOnce({ code: 0, signal: null, intentional: true, stderrTail: this.stderrTail.trim() });
+    return this.exited;
+  }
+}
+
+/** 从内核给的 MCP 配置里取出 HTTP 端点（Codex 只吃 url，不吃 Claude 那份 JSON 文件）。 */
+function mcpUrlOf(mcpConfig: Record<string, unknown> | undefined): string | null {
+  if (mcpConfig === undefined) return null;
+  const servers = (mcpConfig as { mcpServers?: Record<string, unknown> }).mcpServers;
+  if (servers === undefined) return null;
+  const entry = servers[MCP_SERVER_NAME] as { url?: unknown } | undefined;
+  return typeof entry?.url === 'string' ? entry.url : null;
+}
+
+export function createCodexAdapter(options: CodexAdapterOptions = {}): CliAdapter {
+  const command = options.command ?? 'codex';
+  const commandArgs = options.commandArgs ?? [];
+  const env = options.env ?? process.env;
+  const windowsSandbox = options.windowsSandbox ?? 'bypass';
+  const ignoreUserConfig = options.ignoreUserConfig ?? false;
+
+  return {
+    vendor: 'codex',
+    capabilities: codexCapabilities(),
+
+    /**
+     * 探测可用性。**只跑 `--version` 与 `login status`，绝不发起模型调用**——
+     * 订阅额度按账号共享且耗尽是一等故障态（SPEC §2 约束 2），探测烧额度不可接受。
+     */
+    async probe(): Promise<AdapterProbe> {
+      if (resolveExecutable(command, env) === null) {
+        return {
+          available: false,
+          version: null,
+          reason: `找不到可执行文件 "${command}"（Codex CLI 未安装或不在 PATH 上）。${INSTALL_HINT}`,
+        };
+      }
+
+      // execCli 而不是 execFile：Windows 上 codex 是 .cmd 垫片，execFile 会直接 ENOENT
+      // （看着像"没装"，其实是探测方式不对）。见 spawn.ts 的说明。
+      let versionOutput: string;
+      try {
+        const result = await execCli({
+          command,
+          args: [...commandArgs, '--version'],
+          env: env as NodeJS.ProcessEnv,
+        });
+        if (result.code !== 0) {
+          return {
+            available: false,
+            version: null,
+            reason: `执行 "${command} --version" 退出码 ${result.code}：${result.stderr.trim() || result.stdout.trim()}`,
+          };
+        }
+        versionOutput = result.stdout;
+      } catch (error) {
+        return {
+          available: false,
+          version: null,
+          reason: `执行 "${command} --version" 失败：${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      const version = parseCodexVersion(versionOutput);
+
+      // 登录态也是"能不能用"的一部分（AdapterProbe 的 reason 明确列了"未登录"）。
+      // `codex login status` 是本地查询，不发模型请求。判不出来就不拦——
+      // 宁可放行后在第一条消息上失败，也不要因为文案变了就把一台好机器判成不可用。
+      const loggedOut = await execCli({
+        command,
+        args: [...commandArgs, 'login', 'status'],
+        env: env as NodeJS.ProcessEnv,
+      })
+        .then(
+          (result) =>
+            result.code !== 0 &&
+            /not logged in|no credentials|please run .*login/i.test(`${result.stdout}\n${result.stderr}`),
+        )
+        .catch(() => false);
+
+      if (loggedOut) {
+        return {
+          available: false,
+          version,
+          reason: `Codex CLI 已安装（${version ?? '版本未知'}）但未登录。请先执行 \`codex login\`。`,
+        };
+      }
+      return { available: true, version, reason: null };
+    },
+
+    /**
+     * 起一段会话。
+     *
+     * 一次性形态下这里**不起进程**——进程在第一条消息到达时才起。所以
+     * `pid` 与 `sessionId` 此刻都是 null，这是合法状态（见 adapters/types.ts）。
+     */
+    async start(spec: AgentSpawnSpec, sink: NormalizedEventSink): Promise<AgentSession> {
+      if (!fs.existsSync(spec.cwd)) {
+        throw new CoagentError(
+          'precondition_failed',
+          `Agent 的工作目录不存在：${spec.cwd}。Codex 的 \`exec resume\` 默认按 cwd 过滤会话，续接必须回原目录。`,
+          { details: { cwd: spec.cwd } },
+        );
+      }
+
+      const permission = buildPermissionArgs(spec.permission, {
+        platform: process.platform,
+        windowsSandbox,
+      });
+
+      return new CodexSession(spec, sink, {
+        command,
+        commandArgs,
+        env: env as NodeJS.ProcessEnv,
+        permission,
+        ignoreUserConfig,
+        ...(options.onLog !== undefined ? { onLog: options.onLog } : {}),
+      });
+    },
+  };
+}
