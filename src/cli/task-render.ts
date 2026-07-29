@@ -6,6 +6,7 @@ import {
   TASK_EVENT_TYPES,
 } from '../kernel/tasks/events.js';
 import { INBOX_RESOLVED_EVENT_TYPE } from '../kernel/inbox/projection.js';
+import { agentIdOfActor } from '../kernel/events/types.js';
 
 /**
  * 任务 / 收件箱的人类可读渲染。
@@ -213,7 +214,7 @@ export function renderTaskEventLine(event: KernelEvent): string | null {
       return `${head} 会话已创建：${str(payload.title)}`;
     case CONVERSATION_EVENT_TYPES.message:
       // 人机频道是双向的：谁说的必须一眼看出来，否则读起来像自言自语
-      return event.actor.startsWith('agent:')
+      return agentIdOfActor(event.actor) !== null
         ? `${head} Manager → ${clip(str(payload.text))}`
         : `${head} 你 → ${clip(str(payload.text))}`;
     case CONVERSATION_EVENT_TYPES.taskMaterialized:

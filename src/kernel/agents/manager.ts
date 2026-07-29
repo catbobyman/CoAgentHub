@@ -1,4 +1,3 @@
-import { CoagentError } from '../../shared/errors.js';
 import type { VendorId } from '../adapters/types.js';
 import type { AgentRecord, CreateAgentInput, ListAgentsFilter } from './types.js';
 
@@ -57,10 +56,14 @@ export interface EnsureManagerInput {
 }
 
 export interface ManagerService {
-  /** 当前的 Manager；没有就是 null。 */
+  /**
+   * 当前的 Manager；没有就是 null。
+   *
+   * 刻意**不提供** `require()` 之类"没有就抛错"的变体：这个条件在不同调用方
+   * 意味着不同的东西（REST 是 404，`coagent do` 是"那就走直派"），
+   * 由调用方自己决定怎么处理，比在这里定死一个错误码更诚实。
+   */
   find(): Promise<AgentRecord | null>;
-  /** 取 Manager，没有则报可操作的前置依赖错误。 */
-  require(): Promise<AgentRecord>;
   /** 幂等地保证 Manager 存在。已存在则原样返回（created: false），不改它的配置。 */
   ensure(input?: EnsureManagerInput): Promise<{ agent: AgentRecord; created: boolean }>;
   defaults: ManagerDefaults;
@@ -92,16 +95,6 @@ export function createManagerService(options: {
   return {
     defaults,
     find,
-
-    async require(): Promise<AgentRecord> {
-      const manager = await find();
-      if (manager === null) {
-        throw new CoagentError('precondition_failed', MANAGER_MISSING_HINT, {
-          details: { role: MANAGER_ROLE },
-        });
-      }
-      return manager;
-    },
 
     async ensure(input: EnsureManagerInput = {}): Promise<{ agent: AgentRecord; created: boolean }> {
       const existing = await find();

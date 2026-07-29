@@ -15,7 +15,7 @@ import { isSettledStatus } from '../kernel/tasks/state-machine.js';
 import { CONVERSATION_EVENT_TYPES } from '../kernel/tasks/events.js';
 import type { ApiClient } from './api-client.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
-import type { KernelEvent } from '../kernel/events/types.js';
+import { agentIdOfActor, type KernelEvent } from '../kernel/events/types.js';
 
 /**
  * `--wait` 停下来之后，人该做什么。
@@ -26,7 +26,7 @@ import type { KernelEvent } from '../kernel/events/types.js';
  */
 function nextStepHint(task: TaskView): string {
   if (task.status !== 'submitted') return `查看：coagent watch task:${task.id} --since 0`;
-  if (task.delegatedBy.startsWith('agent:')) {
+  if (agentIdOfActor(task.delegatedBy) !== null) {
     return `派单方正在验收，不用你操作。旁听：coagent watch task:${task.id} --since 0`;
   }
   return task.requiresHumanAcceptance
@@ -109,7 +109,10 @@ async function waitForMaterialization(
     );
     for (const event of thread.events) {
       cursor = Math.max(cursor, event.seq);
-      if (event.type === CONVERSATION_EVENT_TYPES.message && event.actor.startsWith('agent:')) {
+      if (
+        event.type === CONVERSATION_EVENT_TYPES.message &&
+        agentIdOfActor(event.actor) !== null
+      ) {
         printProgress(`Manager：${String(event.payload.text ?? '')}`, out);
       }
     }
@@ -259,6 +262,39 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
           () =>
             `任务已${settledLabel(settled.status)}。\n${renderTaskDetail(settled)}\n\n` +
             nextStepHint(settled),
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  // -------------------------------------------------------------------------
+  // task（确定性控制平面，SPEC §13）
+  // -------------------------------------------------------------------------
+
+  const task = program
+    .command('task')
+    .description('任务的确定性控制平面（当前：cancel；19 号票补全其余子命令）');
+
+  addScriptOptions(task.command('cancel'))
+    .description('撤销一个任务：进终态并通知执行者停手')
+    .argument('<任务>', '任务 id，或 task:<任务 id>')
+    .requiredOption('--reason <理由>', '撤单理由（必填：事后只有这句话能解释这活为什么没了）')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const { client } = await connect(out, resolveAutoStart(command));
+        const taskId = ref.startsWith('task:') ? ref.slice('task:'.length) : ref;
+        const cancelled = await client.post<TaskView>(
+          `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
+          { reason: String(command.opts().reason) },
+        );
+        printResult(
+          cancelled,
+          () =>
+            `已撤单：${cancelled.title}\n` +
+            `  任务 ${cancelled.id} → ${taskStatusLabel(cancelled.status)}\n` +
+            `  已做出来的东西留在 ${cancelled.dir}`,
           out,
         );
         return EXIT_OK;

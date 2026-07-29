@@ -5,9 +5,8 @@ import { actorForAgent } from '../events/types.js';
 import { TASK_STATUSES } from '../tasks/state-machine.js';
 import { taskDirLayout } from '../tasks/directory.js';
 import type { ConversationRecord } from '../conversations/store.js';
-import type { TaskRecord } from '../tasks/types.js';
 import {
-  describeTask,
+  describeTaskForTool,
   guard,
   idempotencyArg,
   ok,
@@ -82,11 +81,6 @@ async function resolveConversation(
   );
 }
 
-/** 派单方视角的任务详情：带上它自己派的那些活的关键信息。 */
-async function loadTask(ctx: DelegatorToolContext, taskId: string): Promise<TaskRecord> {
-  return ctx.taskService.get(taskId);
-}
-
 export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolContext): void {
   const actor = actorForAgent(ctx.agent.id);
 
@@ -104,16 +98,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
       inputSchema: { taskId: requiredTaskId },
     },
     async ({ taskId }) =>
-      guard(async () => {
-        const task = await loadTask(ctx, taskId);
-        let spec: string | null = null;
-        try {
-          spec = ctx.taskService.readSpec(task);
-        } catch {
-          spec = null;
-        }
-        return ok(describeTask(task, spec));
-      }),
+      guard(async () => ok(describeTaskForTool(ctx, await ctx.taskService.get(taskId)))),
   );
 
   server.registerTool(

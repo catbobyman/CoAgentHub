@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { CoagentError } from '../../shared/errors.js';
 import { ID_PREFIX, newId } from '../../shared/ids.js';
@@ -172,6 +173,18 @@ const clip = (text: string, limit: number): string =>
   text.length <= limit ? text : `${text.slice(0, limit)}…`;
 
 /**
+ * 一次调用的内容指纹，用于把"重试同一次调用"与"换了内容却复用键"区分开。
+ *
+ * 各段按长度前缀拼接：直接用分隔符拼的话，`("ab","c")` 与 `("a","bc")` 会撞成同一个
+ * 指纹，而那意味着两次内容不同的派单被当成同一次重试——正是这个函数要防的事。
+ */
+const fingerprint = (...parts: string[]): string =>
+  createHash('sha256')
+    .update(parts.map((part) => `${part.length}:${part}`).join('|'))
+    .digest('hex')
+    .slice(0, 16);
+
+/**
  * 关单前要不要人放行的默认值（SPEC §5）。
  *
  * 规则只有一句：**看有没有第二个验收方**。
@@ -198,14 +211,24 @@ export class TaskService {
     this.inbox = new InboxProjection(options.eventLog);
   }
 
-  private withTaskLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.chains.get(taskId) ?? Promise.resolve();
+  /**
+   * 把同一个键上的操作排成队。
+   *
+   * 键通常是任务 id（{@link withTaskLock}），也可以是一次派单的幂等键——
+   * 那时任务还不存在，但"同键的两次调用不能并发"这条要求是一样的。
+   */
+  private withChain<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.chains.get(key) ?? Promise.resolve();
     const next = previous.then(fn, fn);
     this.chains.set(
-      taskId,
+      key,
       next.catch(() => undefined),
     );
     return next;
+  }
+
+  private withTaskLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    return this.withChain(taskId, fn);
   }
 
   /**
@@ -521,16 +544,24 @@ export class TaskService {
    * 只能靠启动对账兜底（SPEC §6），那是 10 号票的事。
    */
   delegate(input: DelegateTaskInput): Promise<TaskRecord> {
-    // 幂等作用域的"主体"用会话 id：派单发生时任务还不存在，而同一条会话上
-    // 重复 delegate 正是要防的那件事（Manager 重试一次就多一个任务）。
-    return this.idempotent(
-      'delegate_task',
-      {
-        callerId: input.delegatedBy,
-        subjectId: input.conversationId ?? null,
-        key: input.idempotencyKey ?? null,
-      },
-      () => this.doDelegate(input),
+    if (!input.idempotencyKey) return this.doDelegate(input);
+
+    // 幂等作用域的"主体"：会话 + **这次派单的内容指纹**。
+    //
+    // 派单时任务还不存在，所以主体只能取别的东西。光取会话 id 不够：Manager 在
+    // 同一条会话里拆两个子任务、又复用了同一个键（模型极爱用 "1" / "retry"），
+    // 第二个任务就会被静默回放成第一个——工具报成功、Worker 没活干、没人报错。
+    // 加上内容指纹之后，"同一次调用的重试"仍然命中，"换了活的复用键"则不会。
+    const scope: IdempotencyScope = {
+      callerId: input.delegatedBy,
+      subjectId: `${input.conversationId ?? '-'}:${fingerprint(input.title, input.assignee, input.spec)}`,
+      key: input.idempotencyKey,
+    };
+    // 必须串行化：idempotent 是"先查再做再记"，两个并发的同键调用会双双查不到
+    // 既有记录，于是各建一个任务、各通知一次 Worker，然后其中一个把另一个的结果
+    // 回放给调用方——多出来的那个任务连派单方都不知道它存在。
+    return this.withChain(`delegate:${scope.callerId}:${scope.subjectId}:${scope.key}`, () =>
+      this.idempotent('delegate_task', scope, () => this.doDelegate(input)),
     );
   }
 
@@ -682,7 +713,29 @@ export class TaskService {
     const manager = input.direct === true ? null : await this.findManager();
 
     if (manager !== null && !input.assignee) {
-      return this.startWorkViaManager(manager, { request: input.request, title, actor });
+      // 交给 Manager 的那条路上，"归属项目/团队"没有任何东西消费得了它们：
+      // delegate_task 还没有对应参数（05、08 号票才有团队与项目）。
+      // 静默丢掉是最坏的处理——人会以为自己指定成功了（SPEC §13：不静默猜测）。
+      const unsupported = [
+        input.projectId ? '--project' : null,
+        input.teamId ? '--team' : null,
+      ].filter((flag): flag is string => flag !== null);
+      if (unsupported.length > 0) {
+        throw new CoagentError(
+          'invalid_request',
+          `${unsupported.join('、')} 目前只在直派模式下生效（项目与团队分别是 08、05 号票的能力，` +
+            `Manager 的 delegate_task 还没有对应参数）。要指定它们请加 --direct 绕过 Manager。`,
+          { details: { unsupported, managerId: manager.id } },
+        );
+      }
+      return this.startWorkViaManager(manager, {
+        request: input.request,
+        title,
+        actor,
+        ...(input.requiresHumanAcceptance !== undefined
+          ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
+          : {}),
+      });
     }
 
     // 直派：路由先行，派不出去就别建会话，免得每次手滑都留一条空对话
@@ -759,7 +812,13 @@ export class TaskService {
    */
   private async startWorkViaManager(
     manager: TaskAgentRef,
-    input: { request: string; title: string; actor: string },
+    input: {
+      request: string;
+      title: string;
+      actor: string;
+      /** 人指定的验收方式：转成给 Manager 的硬要求，由它在 delegate_task 时带上 */
+      requiresHumanAcceptance?: boolean;
+    },
   ): Promise<StartWorkResult> {
     const conversation = await this.doCreateConversation({
       title: input.title,
@@ -780,6 +839,16 @@ export class TaskService {
         workers: workers
           .filter((w) => w.state !== 'disabled' && w.state !== 'error')
           .map((w) => ({ name: w.name, state: w.state })),
+        // 人的显式要求要原样带到派单那一刻，否则 `--review human` 在 manager 模式下
+        // 就是一个"接受了但没生效"的参数
+        ...(input.requiresHumanAcceptance !== undefined
+          ? {
+              hint:
+                input.requiresHumanAcceptance
+                  ? '人指定了这件事**需人工验收**：delegate_task 时请带 requiresHumanAcceptance: true。'
+                  : '人指定了这件事**自动验收**：delegate_task 时请带 requiresHumanAcceptance: false。',
+            }
+          : {}),
       }),
       actor: input.actor,
     });
@@ -998,10 +1067,12 @@ export class TaskService {
     }
 
     if (isSuccessResultStatus(parsed.status)) {
+      // 刻意不传 humanRelease：这条分支的前提就是 requiresHumanAcceptance 为 false，
+      // 关单闸门本来就不会触发。写一个 humanRelease: true 会让人以为"内核冒充了人放行"，
+      // 而事实是这个任务压根没要求人放行。
       const completed = await this.doAccept(task, {
         actor: ACTOR_KERNEL,
         note: '无派单方 Agent 且任务标了自动验收，内核按结构化结果关单',
-        humanRelease: true,
       });
       return { task: completed, reviewer: null };
     }
@@ -1401,6 +1472,10 @@ export class TaskService {
       teamId: task.teamId,
       projectId: task.projectId,
       ...(task.assigneeAgentId ? { agentId: task.assigneeAgentId } : {}),
+      // 同一个任务的同一轮不该在收件箱里堆出两条一样的待办：Manager 不带幂等键
+      // 重复调 accept_result 时，人看到的应该还是那一条，而不是越积越多。
+      // 返工次数进键，因为回炉之后那确实是**新的一轮**。
+      idempotencyKey: `notify:${type}:${task.id}:${task.revisionCount}`,
       payload: {
         needsHuman: true,
         taskId: task.id,

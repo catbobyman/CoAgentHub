@@ -117,8 +117,10 @@ export function renderClarifyMessage(
     '',
     request.trim(),
     '',
+    // 没有 Worker 时不要让它去调 request_human —— 那个工具还没实现（10 号票），
+    // 指向一个不存在的工具会让它白烧一轮额度试错
     workers.length === 0
-      ? '当前 Workspace 还没有可用的 Worker。若这件事需要派工，先用 request_human 告诉人该建谁。'
+      ? '当前 Workspace 还没有可用的 Worker，派不出去。用 send_message 把这件事告诉人，让他先建 Worker。'
       : `当前可派的 Worker：${workers.map((w) => `${w.name}${w.state && w.state !== 'active' ? `（${w.state}）` : ''}`).join('、')}`,
     ...(options.hint ? ['', options.hint] : []),
     '',

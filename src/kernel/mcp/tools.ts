@@ -30,27 +30,27 @@ export type { ToolContext } from './tool-kit.js';
 export type { WorkerToolContext } from './worker-tools.js';
 export type { DelegatorToolContext } from './delegator-tools.js';
 
-/** 某个角色能看到的工具全集。测试据此钉住分权边界。 */
-export function toolsForRole(role: string): readonly string[] {
-  switch (role) {
-    case 'manager':
-    case 'leader':
-      return DELEGATOR_MCP_TOOLS;
-    default:
-      return WORKER_MCP_TOOLS;
-  }
-}
+/**
+ * 哪些角色算"派单方"。
+ *
+ * 这个集合是**分权的唯一真相**：工具清单与注册两处都从它派生。
+ * 写成两份（一个 switch 一个 if）的话，06 号票加 Leader 的变体角色时
+ * 会出现"列表里说有、实际没注册"这种只在运行时才暴露的分叉。
+ */
+const DELEGATOR_ROLES: ReadonlySet<string> = new Set(['manager', 'leader']);
 
 /**
- * 按角色注册工具。
+ * 某个角色能看到的工具全集。测试据此钉住分权边界。
  *
  * 未知角色一律按 Worker 处理：给最小权限比给最大权限安全，而且 agents 表的 role
- * 是 TEXT（12/14 号票新增厂商时不改表），出现没见过的取值并非不可能。
+ * 是 TEXT（后续票新增角色时不改表），出现没见过的取值并非不可能。
  */
+export function toolsForRole(role: string): readonly string[] {
+  return DELEGATOR_ROLES.has(role) ? DELEGATOR_MCP_TOOLS : WORKER_MCP_TOOLS;
+}
+
+/** 按角色注册工具。与 {@link toolsForRole} 共用同一份角色划分。 */
 export function registerToolsForRole(server: McpServer, ctx: ToolContext): void {
-  if (ctx.agent.role === 'manager' || ctx.agent.role === 'leader') {
-    registerDelegatorTools(server, ctx);
-    return;
-  }
-  registerWorkerTools(server, ctx);
+  if (DELEGATOR_ROLES.has(ctx.agent.role)) registerDelegatorTools(server, ctx);
+  else registerWorkerTools(server, ctx);
 }

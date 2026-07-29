@@ -1,9 +1,11 @@
 import type { Express, Request, Response } from 'express';
 import { CoagentError } from '../../shared/errors.js';
+import { ACTOR_HUMAN } from '../events/types.js';
 import type { EventLog } from '../events/event-log.js';
 import type { TaskService } from '../tasks/service.js';
 import { readResultDocument } from '../tasks/directory.js';
 import {
+  cancelTaskSchema,
   conversationEventsQuerySchema,
   conversationMessageSchema,
   createConversationSchema,
@@ -94,6 +96,26 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
         result = null;
       }
       res.json({ ...task, spec, result });
+    }),
+  );
+
+  /**
+   * 撤单（SPEC §7 的人类介入原语之一："暂停/恢复/取消任务"）。
+   *
+   * 派单方有 `cancel_task` 工具，人也必须有对应的一条——否则 `cancelled` 就成了
+   * 一个只有 Agent 到得了的状态，而人眼看着一个跑偏的任务却按不了停。
+   * 与收件箱的放行/打回同样落在 {@link TaskService} 上，不是直写状态。
+   */
+  app.post(
+    '/api/tasks/:id/cancel',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(cancelTaskSchema, req.body ?? {}, '撤单');
+      const task = await taskService.cancel({
+        taskId: String(req.params.id),
+        actor: input.actor ?? ACTOR_HUMAN,
+        reason: input.reason,
+      });
+      res.json(task);
     }),
   );
 

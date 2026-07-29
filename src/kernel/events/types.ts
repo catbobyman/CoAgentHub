@@ -110,7 +110,16 @@ export const actorForAgent = (agentId: string): string => `agent:${agentId}`;
  * 用途是判定"这个任务的派单方是不是一个能被投递验收请求的 Agent"（SPEC §5 验收链）。
  * 解析规则只写这一处：散在各处 `startsWith('agent:')` 的话，某天 actor 格式一变
  * 就会有一半地方静默地把 Manager 认成人，而症状是验收请求发不出去也不报错。
+ * **CLI 侧也一律用它**，别在渲染代码里再写一次前缀判断。
  */
+export const agentIdOfActor = (actor: string | null | undefined): string | null => {
+  if (typeof actor !== 'string') return null;
+  const prefix = 'agent:';
+  if (!actor.startsWith(prefix)) return null;
+  const id = actor.slice(prefix.length).trim();
+  return id === '' ? null : id;
+};
+
 /**
  * 这个 actor 是不是"人"。
  *
@@ -121,11 +130,3 @@ export const actorForAgent = (agentId: string): string => `agent:${agentId}`;
  */
 export const isHumanActor = (actor: string | null | undefined): boolean =>
   typeof actor === 'string' && actor !== ACTOR_KERNEL && agentIdOfActor(actor) === null;
-
-export const agentIdOfActor = (actor: string | null | undefined): string | null => {
-  if (typeof actor !== 'string') return null;
-  const prefix = 'agent:';
-  if (!actor.startsWith(prefix)) return null;
-  const id = actor.slice(prefix.length).trim();
-  return id === '' ? null : id;
-};

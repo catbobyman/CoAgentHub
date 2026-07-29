@@ -6,7 +6,7 @@ import { taskDirLayout } from '../tasks/directory.js';
 import { RESULT_STATUSES } from '../tasks/result-document.js';
 import type { TaskRecord } from '../tasks/types.js';
 import {
-  describeTask,
+  describeTaskForTool,
   guard,
   idempotencyArg,
   ok,
@@ -81,17 +81,7 @@ export function registerWorkerTools(server: McpServer, ctx: WorkerToolContext): 
       inputSchema: { taskId: taskIdArg },
     },
     async ({ taskId }) =>
-      guard(async () => {
-        const task = await resolveTask(ctx, taskId);
-        let spec: string | null = null;
-        try {
-          spec = ctx.taskService.readSpec(task);
-        } catch {
-          // 需求文件读不到不该让整个查询失败——状态与目录信息仍然有用
-          spec = null;
-        }
-        return ok(describeTask(task, spec));
-      }),
+      guard(async () => ok(describeTaskForTool(ctx, await resolveTask(ctx, taskId)))),
   );
 
   server.registerTool(

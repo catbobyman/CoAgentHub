@@ -91,6 +91,24 @@ export function describeTask(task: TaskRecord, spec: string | null): string {
     .join('\n');
 }
 
+/**
+ * `get_task` 的返回文本：状态 + 目录布局 + spec.md 全文。
+ *
+ * Worker 面与派单方面共用一份（两边的 `get_task` 只在"taskId 能不能省"上不同）。
+ * 分成两份抄的话，任务目录协议改动时总有一边会漏改，而症状是某一类 Agent
+ * 收到一份过期的现场描述。
+ */
+export function describeTaskForTool(ctx: ToolContext, task: TaskRecord): string {
+  let spec: string | null = null;
+  try {
+    spec = ctx.taskService.readSpec(task);
+  } catch {
+    // 需求文件读不到不该让整个查询失败——状态与目录信息仍然有用
+    spec = null;
+  }
+  return describeTask(task, spec);
+}
+
 /** 任务列表里的一行。给模型看的，所以状态与谁在做要一眼可辨。 */
 export function taskLine(task: TaskRecord): string {
   return (

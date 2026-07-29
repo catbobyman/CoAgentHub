@@ -382,3 +382,13 @@ export const inboxRejectSchema = z.strictObject({
   /** 打回理由是必填的：不说为什么的返工只会原样再来一遍 */
   reason: z.string().min(1).max(20_000),
 });
+
+/**
+ * 撤单（SPEC §7 的人类介入原语）。
+ *
+ * reason 必填：撤单是终态且不可恢复，事后只有这句话能解释"这活为什么没了"。
+ */
+export const cancelTaskSchema = z.strictObject({
+  reason: z.string().min(1).max(20_000),
+  actor: z.string().min(1).max(200).optional(),
+});

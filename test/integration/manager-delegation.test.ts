@@ -197,6 +197,53 @@ describe('delegate_task：复用 03 的原子化领域服务 (SPEC §10)', () =>
     assert.equal((await env.taskService.list()).length, 1);
   });
 
+  /**
+   * 并发同键必须只落地一次。
+   *
+   * 刻意打在领域服务上而不是 MCP 客户端上：官方 MCP 客户端在同一条 transport 上
+   * 会把请求排队，用它根本制造不出这个竞态——而真正会并发撞进来的是
+   * "同一个 Manager 的两条 HTTP 请求"与将来 GUI/CLI 的并发调用。
+   */
+  it('并发的同键派单也只建一个任务，不会各建一个再回放其中之一', async () => {
+    const conversation = await env.taskService.createConversation({ title: '聊聊 X' });
+    const input = {
+      title: '写一份 X 调研报告',
+      spec: '调研 X，给出 3 条结论。',
+      assignee: worker.id,
+      delegatedBy: `agent:${manager.id}`,
+      conversationId: conversation.id,
+      idempotencyKey: 'race',
+    };
+    const [a, b] = await Promise.all([
+      env.taskService.delegate(input),
+      env.taskService.delegate(input),
+    ]);
+    assert.equal(a.id, b.id, '两次调用应当拿到同一个任务');
+
+    // 多建出来的那个任务连派单方都不知道它存在，Worker 却已经被通知干活了
+    const tasks = await env.taskService.list();
+    assert.equal(tasks.length, 1, `并发同键只该有一个任务，实得 ${tasks.length}`);
+    assert.equal(env.delivered.length, 1, '派单消息也只该投一次');
+    assert.deepEqual(fs.readdirSync(env.tasksRoot), [a.id], '不该留下孤儿任务目录');
+  });
+
+  it('换了活却复用同一个键不会被静默回放——那会让第二个 Worker 永远没活干', async () => {
+    const client = await connect(manager.token);
+    const conversation = await env.taskService.createConversation({ title: '聊聊 X' });
+    const first = await delegateViaTool(client, {
+      conversationId: conversation.id,
+      idempotencyKey: '1',
+    });
+    const second = await delegateViaTool(client, {
+      conversationId: conversation.id,
+      idempotencyKey: '1',
+      title: '另一件完全不同的活',
+      spec: '这件事和上一件毫无关系。',
+    });
+    assert.notEqual(first.id, second.id);
+    assert.equal(second.title, '另一件完全不同的活');
+  });
+
   it('派不出去时什么都不建，并把错误原样回给模型', async () => {
     const client = await connect(manager.token);
     const result = await client.callTool({
@@ -371,6 +418,27 @@ describe('cancel_task 与 unblock_task', () => {
     assert.match(textOf(again), /invalid_transition/);
   });
 
+  it('人也能撤单：cancelled 不该是只有 Agent 到得了的状态（SPEC §7 介入原语）', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+
+    const response = await fetch(`${baseUrl}/api/tasks/${task.id}/cancel`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ reason: '这活我不要了。' }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(((await response.json()) as { status: string }).status, 'cancelled');
+
+    // 理由必填：事后只有这句话能解释这活为什么没了
+    const noReason = await fetch(`${baseUrl}/api/tasks/${task.id}/cancel`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(noReason.status, 400);
+  });
+
   it('解除阻塞：SPEC §8.3 画了这条边，工具面补上它，任务回到待接单', async () => {
     const client = await connect(manager.token);
     const task = await delegateViaTool(client);
@@ -495,6 +563,45 @@ describe('人机频道与"聊两句不生成任务" (SPEC §4)', () => {
     });
     assert.deepEqual(posted.deliveredTo, [manager.id]);
     assert.match(env.delivered[0]!.message.text, /令牌桶/);
+  });
+
+  it('人指定的验收方式会作为硬要求带给 Manager，而不是被静默丢掉', async () => {
+    const started = await env.taskService.startWork({
+      request: '给订单服务加限流',
+      requiresHumanAcceptance: true,
+    });
+    const toManager = env.delivered.find((d) => d.agentId === manager.id);
+    assert.ok(toManager, '澄清消息应当投给 Manager');
+    assert.match(toManager!.message.text, /需人工验收/);
+    assert.match(toManager!.message.text, /requiresHumanAcceptance: true/);
+    assert.equal(started.task, null);
+  });
+
+  it('manager 模式下给不了归属项目/团队时吵闹地失败，而不是假装接受（SPEC §13）', async () => {
+    await assert.rejects(
+      env.taskService.startWork({ request: '给订单服务加限流', projectId: 'prj_1' }),
+      (error: unknown) => {
+        const err = error as { code?: string; message?: string };
+        assert.equal(err.code, 'invalid_request');
+        assert.match(String(err.message), /--project/);
+        assert.match(String(err.message), /--direct/);
+        return true;
+      },
+    );
+    // 失败得早：连会话都不该留下
+    assert.equal((await env.taskService.listConversations()).length, 0);
+  });
+
+  it('Manager 重复验收不会在收件箱里堆出两条一样的待办', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client, { requiresHumanAcceptance: true });
+    await workerCompletes(task);
+
+    await client.callTool({ name: 'accept_result', arguments: { taskId: task.id } });
+    await client.callTool({ name: 'accept_result', arguments: { taskId: task.id } });
+
+    const pending = await env.taskService.inboxProjection().pendingForTask(task.id);
+    assert.equal(pending.length, 1, `实得 ${pending.length} 条待办`);
   });
 
   it('--direct 绕过 Manager 直接派单，并说清楚为什么走了这条路（SPEC §12、§13）', async () => {

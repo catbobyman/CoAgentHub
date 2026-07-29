@@ -99,32 +99,6 @@ export class ConversationStore {
     return toRecord(rows[0]!);
   }
 
-  /**
-   * 把一个参与者加进这条线程（幂等）。
-   *
-   * 用 SQL 侧的去重而不是"读出来改了再写回"：人机频道的参与者会在
-   * 「人说话」与「Manager 被拉进来」两条并发路径上被同时写，读改写会丢更新。
-   */
-  async addParticipant(conversationId: string, actor: string): Promise<ConversationRecord> {
-    const { rows } = await this.db.query<ConversationRow>(
-      `UPDATE conversations
-          SET participants = CASE
-                WHEN participants @> $2::jsonb THEN participants
-                ELSE participants || $2::jsonb
-              END,
-              updated_at = now()
-        WHERE id = $1
-      RETURNING ${COLUMNS}`,
-      [conversationId, JSON.stringify([actor])],
-    );
-    if (rows.length === 0) {
-      throw new CoagentError('not_found', `找不到会话 "${conversationId}"`, {
-        details: { conversationId },
-      });
-    }
-    return toRecord(rows[0]!);
-  }
-
   /** 记下某个 Agent 在这条线程上用的 CLI 会话存档 id（SPEC §4 的 agent_session_ids）。 */
   async recordAgentSession(
     conversationId: string,
