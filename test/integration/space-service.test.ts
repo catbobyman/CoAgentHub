@@ -176,6 +176,29 @@ describe('人的编排入口：建空间、拉人、无边界（票上第 7 条�
     assert.equal(await spaces.countMembers(space.id), 1, '只有创建者');
   });
 
+  it('带同一个幂等键重复建空间只生效一次（SPEC §10：全员幂等）', async () => {
+    const first = await env.spaceService.createConversationSpace({
+      title: '后端小队',
+      createdBy: 'human',
+      idempotencyKey: 'retry-1',
+    });
+    const replayed = await env.spaceService.createConversationSpace({
+      title: '后端小队',
+      createdBy: 'human',
+      idempotencyKey: 'retry-1',
+    });
+    assert.equal(replayed.space.id, first.space.id, '重试回放首次结果，不建第二个空间');
+    assert.equal((await env.spaceService.list({ kind: 'conversation' })).length, 1);
+
+    // 换了内容却复用键：不该被回放成上一次（内容指纹参与作用域）
+    const different = await env.spaceService.createConversationSpace({
+      title: '前端小队',
+      createdBy: 'human',
+      idempotencyKey: 'retry-1',
+    });
+    assert.notEqual(different.space.id, first.space.id);
+  });
+
   it('Team 档的能力被声明为"没有"，而不是收下一个永远投不到的成员行', async () => {
     const { space } = await env.spaceService.createConversationSpace({
       title: '小队',

@@ -75,6 +75,7 @@ export function registerSpaceRoutes(app: Express, options: SpaceRoutesOptions): 
         ...(input.members !== undefined
           ? { members: input.members.map((ref) => parseMemberRef(ref)) }
           : {}),
+        idempotencyKey: input.idempotencyKey ?? null,
       });
       const detail = await spaceService.detail(created.space.id);
       res.status(201).json({ ...detail, conversation: created.conversation });

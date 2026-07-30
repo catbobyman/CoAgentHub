@@ -3,7 +3,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { CoagentError } from '../../shared/errors.js';
 import { actorForAgent } from '../events/types.js';
 import { formatMemberRef, parseMemberRef } from '../spaces/state-machine.js';
-import { guard, ok, type ToolContext } from './tool-kit.js';
+import { guard, idempotencyArg, ok, type ToolContext } from './tool-kit.js';
 
 /**
  * 内核 MCP 工具面 —— **Agent 的编排组**（24 号票）。
@@ -124,9 +124,10 @@ export function registerSpaceTools(server: McpServer, ctx: ToolContext): void {
           .max(50)
           .optional()
           .describe('初始成员；你自己恒在里面，不必写'),
+        idempotencyKey: idempotencyArg,
       },
     },
-    async ({ title, members }) =>
+    async ({ title, members, idempotencyKey }) =>
       guard(async () => {
         const refs = (members ?? []).map((ref) => parseMemberRef(ref));
         // 建空间时的初始成员同样要过 Agent 的边界校验：不过的话，"建空间"就成了
@@ -139,6 +140,7 @@ export function registerSpaceTools(server: McpServer, ctx: ToolContext): void {
           createdBy: actor,
           origin: 'agent',
           members: refs,
+          idempotencyKey: idempotencyKey ?? null,
         });
         const count = await ctx.spaceService.countMembers(space.id);
         return ok(

@@ -527,6 +527,8 @@ export const createSpaceSchema = z.strictObject({
   actor: z.string().min(1).max(200).optional(),
   /** 初始成员；不给则只有创建者。人无边界——可以跨项目、跨团队拉任何 Agent */
   members: z.array(memberRef).max(200).optional(),
+  /** 空间名不唯一，重试超时的创建会静默建出第二个——所以这条链必须可幂等 */
+  idempotencyKey: z.string().min(1).max(200).nullish(),
 });
 
 export const listSpacesQuerySchema = z.strictObject({

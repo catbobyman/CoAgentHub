@@ -3,7 +3,12 @@ import { ID_PREFIX, newId, parseTargetRef } from '../../shared/ids.js';
 import { ConversationStore, type ConversationRecord } from '../conversations/store.js';
 import type { Queryable } from '../db/queryable.js';
 import type { EventLog } from '../events/event-log.js';
-import { SerialChains } from '../events/idempotency.js';
+import {
+  fingerprint,
+  IdempotencyGuard,
+  SerialChains,
+  type IdempotencyScope,
+} from '../events/idempotency.js';
 import { ACTOR_HUMAN, ACTOR_KERNEL, agentIdOfActor, isHumanActor } from '../events/types.js';
 // 会话事件类型现居 tasks/events.ts（历史原因：Conversation 的物化链条由任务域实现）。
 // 只取常量、无运行时依赖，不构成循环。
@@ -104,16 +109,25 @@ export interface CreateSpaceRequest {
    * 是纯粹的摩擦。
    */
   members?: readonly SpaceMemberRef[];
+  /**
+   * 客户端幂等键（SPEC §10：全员幂等）。
+   *
+   * 空间名不唯一（两个"后端小队"合法），所以重试一次超时的 create_space 会
+   * 建出第二个一模一样的空间——**而且没有任何报错**。这正是幂等键要防的那类失败。
+   */
+  idempotencyKey?: string | null;
 }
 
 export class CollaborationSpaceService {
   private readonly spaces: SpaceStore;
   private readonly conversations: ConversationStore;
   private readonly chains = new SerialChains();
+  private readonly idempotency: IdempotencyGuard;
 
   constructor(private readonly options: SpaceServiceOptions) {
     this.spaces = new SpaceStore(options.db);
     this.conversations = new ConversationStore(options.db);
+    this.idempotency = new IdempotencyGuard(options.eventLog);
   }
 
   private withSpaceLock<T>(spaceId: string, fn: () => Promise<T>): Promise<T> {
@@ -271,7 +285,31 @@ export class CollaborationSpaceService {
    * 失败**不留半个东西**：space 那一步失败就把 conversation 行删掉。补偿式回滚而
    * 不是数据库事务——事件日志的追加不受调用方事务保护（与 delegate / createProject 同款）。
    */
-  async createConversationSpace(
+  createConversationSpace(
+    request: CreateSpaceRequest,
+  ): Promise<{ conversation: ConversationRecord; space: SpaceRecord }> {
+    if (!request.idempotencyKey) return this.doCreateConversationSpace(request);
+
+    // 幂等作用域的"主体"：标题 + 成员名单的内容指纹。空间还不存在，主体只能取
+    // 内容；光取标题不够——同一个调用方用同一个键建两个不同的小队时，第二个会被
+    // 静默回放成第一个（与 delegate / create_project 的作用域设计同一个理由）。
+    const createdBy = request.createdBy ?? ACTOR_HUMAN;
+    const scope: IdempotencyScope = {
+      callerId: createdBy,
+      subjectId: fingerprint(
+        request.title,
+        ...(request.members ?? []).map((m) => formatMemberRef(m)).sort(),
+      ),
+      key: request.idempotencyKey,
+    };
+    // 串行化理由同 delegate：idempotent 是"先查再做再记"，两个并发的同键调用
+    // 会双双查不到既有记录，各建一个空间。
+    return this.chains.run(`create-space:${scope.callerId}:${scope.subjectId}:${scope.key}`, () =>
+      this.idempotency.run('create_space', scope, () => this.doCreateConversationSpace(request)),
+    );
+  }
+
+  private async doCreateConversationSpace(
     request: CreateSpaceRequest,
   ): Promise<{ conversation: ConversationRecord; space: SpaceRecord }> {
     const createdBy = request.createdBy ?? ACTOR_HUMAN;
