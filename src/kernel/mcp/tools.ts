@@ -1,5 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { DELEGATOR_MCP_TOOLS, registerDelegatorTools } from './delegator-tools.js';
+import { LEADER_MCP_TOOLS, registerLeaderTools } from './leader-tools.js';
 import { MANAGER_MCP_TOOLS, registerManagerTools } from './manager-tools.js';
 import { SPACE_MCP_TOOLS, registerSpaceTools } from './space-tools.js';
 import { WORKER_MCP_TOOLS, registerWorkerTools } from './worker-tools.js';
@@ -11,8 +12,15 @@ import type { ToolContext } from './tool-kit.js';
  * | 角色 | 注册的工具集 | 谁实现 |
  * |---|---|---|
  * | `worker` | {@link WORKER_MCP_TOOLS} | worker-tools.ts（03 号票） |
- * | `leader` | {@link DELEGATOR_MCP_TOOLS} + {@link SPACE_MCP_TOOLS} | delegator-tools.ts（04 号票）+ space-tools.ts（24 号票） |
- * | `manager` | 派单方组 **+** {@link MANAGER_MCP_TOOLS} | 再叠一层 manager-tools.ts（10 号票） |
+ * | `leader` | {@link LEADER_MCP_TOOLS}（派单方组 + 空间组 + **承接方那一对**） | leader-tools.ts（06 号票，三段都是复用） |
+ * | `manager` | 派单方组 + 空间组 **+** {@link MANAGER_MCP_TOOLS} | 再叠一层 manager-tools.ts（10 号票） |
+ *
+ * ## 三层是三种形状，不是一条包含链
+ *
+ * Manager ⊅ Leader：Leader 有 `ack_task` / `submit_task` 而 Manager 没有。
+ * 理由见 leader-tools.ts —— Leader **对上是承接方**（Manager 派给它的那个任务
+ * 要由它交上去，Manager 才验得了团队总产出），而 Manager 头顶只有人，
+ * 人机频道走的是会话不是任务。给 Manager 这一对等于允许它自己接自己派的单。
  *
  * ## 协作空间的编排组也叠在派单方那一层（24 号票）
  *
@@ -38,8 +46,9 @@ import type { ToolContext } from './tool-kit.js';
  * Leader 与 Manager 共享；本文件的角色划分不因此改变。
  */
 
-export { WORKER_MCP_TOOLS, registerWorkerTools } from './worker-tools.js';
+export { WORKER_MCP_TOOLS, ASSIGNEE_MCP_TOOLS, registerWorkerTools } from './worker-tools.js';
 export { DELEGATOR_MCP_TOOLS, registerDelegatorTools } from './delegator-tools.js';
+export { LEADER_MCP_TOOLS, registerLeaderTools } from './leader-tools.js';
 export { MANAGER_MCP_TOOLS, registerManagerTools } from './manager-tools.js';
 export { SPACE_MCP_TOOLS, registerSpaceTools } from './space-tools.js';
 export type { AgentLifecyclePort } from './manager-tools.js';
@@ -47,37 +56,48 @@ export type { ToolContext } from './tool-kit.js';
 export type { WorkerToolContext } from './worker-tools.js';
 export type { DelegatorToolContext } from './delegator-tools.js';
 
-/**
- * 哪些角色算"派单方"。
- *
- * 这个集合是**分权的唯一真相**：工具清单与注册两处都从它派生。
- * 写成两份（一个 switch 一个 if）的话，06 号票加 Leader 的变体角色时
- * 会出现"列表里说有、实际没注册"这种只在运行时才暴露的分叉。
- */
-const DELEGATOR_ROLES: ReadonlySet<string> = new Set(['manager', 'leader']);
-
-/** Manager 专属那一层（SPEC §10：只给 manager，不给 leader）。 */
-const MANAGER_ROLES: ReadonlySet<string> = new Set(['manager']);
+/** Manager 的形状：派单方组 + 空间组 + 专属组（SPEC §10 的角色表，逐行叠加）。 */
+export const MANAGER_ROLE_TOOLS = [
+  ...DELEGATOR_MCP_TOOLS,
+  ...SPACE_MCP_TOOLS,
+  ...MANAGER_MCP_TOOLS,
+] as const;
 
 /**
- * 某个角色能看到的工具全集。测试据此钉住分权边界。
+ * 三层分权的**唯一真相**：角色 → （工具清单，注册函数）。
  *
- * 未知角色一律按 Worker 处理：给最小权限比给最大权限安全，而且 agents 表的 role
- * 是 TEXT（后续票新增角色时不改表），出现没见过的取值并非不可能。
+ * 清单与注册从同一行派生，是因为它们分开写就一定会分叉，而分叉的症状只在运行时
+ * 出现——"列表里说有、实际没注册"表现为某个角色的 Agent 静静地少了一个能力，
+ * 不报任何错。05→06 这一版尤其危险：Leader 的形状从"Manager 的子集"变成了
+ * "另一种形状"（多了承接方那一对），靠两个布尔集合判断已经表达不了它。
  */
-export function toolsForRole(role: string): readonly string[] {
-  if (!DELEGATOR_ROLES.has(role)) return WORKER_MCP_TOOLS;
-  const delegator = [...DELEGATOR_MCP_TOOLS, ...SPACE_MCP_TOOLS];
-  return MANAGER_ROLES.has(role) ? [...delegator, ...MANAGER_MCP_TOOLS] : delegator;
-}
+const ROLE_TOOLING: ReadonlyMap<
+  string,
+  { tools: readonly string[]; register: (server: McpServer, ctx: ToolContext) => void }
+> = new Map([
+  ['manager', { tools: MANAGER_ROLE_TOOLS as readonly string[], register: registerManagerRoleTools }],
+  ['leader', { tools: LEADER_MCP_TOOLS as readonly string[], register: registerLeaderTools }],
+  ['worker', { tools: WORKER_MCP_TOOLS as readonly string[], register: registerWorkerTools }],
+]);
 
-/** 按角色注册工具。与 {@link toolsForRole} 共用同一份角色划分。 */
-export function registerToolsForRole(server: McpServer, ctx: ToolContext): void {
-  if (!DELEGATOR_ROLES.has(ctx.agent.role)) {
-    registerWorkerTools(server, ctx);
-    return;
-  }
+function registerManagerRoleTools(server: McpServer, ctx: ToolContext): void {
   registerDelegatorTools(server, ctx);
   registerSpaceTools(server, ctx);
-  if (MANAGER_ROLES.has(ctx.agent.role)) registerManagerTools(server, ctx);
+  registerManagerTools(server, ctx);
+}
+
+/**
+ * 未知角色按 Worker 处理：给最小权限比给最大权限安全，而且 agents 表的 role
+ * 是 TEXT（后续票新增角色时不改表），出现没见过的取值并非不可能。
+ */
+const FALLBACK_TOOLING = ROLE_TOOLING.get('worker')!;
+
+/** 某个角色能看到的工具全集。测试据此钉住分权边界（逐一断言，不抽查）。 */
+export function toolsForRole(role: string): readonly string[] {
+  return (ROLE_TOOLING.get(role) ?? FALLBACK_TOOLING).tools;
+}
+
+/** 按角色注册工具。与 {@link toolsForRole} 共用同一张表，不可能分叉。 */
+export function registerToolsForRole(server: McpServer, ctx: ToolContext): void {
+  (ROLE_TOOLING.get(ctx.agent.role) ?? FALLBACK_TOOLING).register(server, ctx);
 }
