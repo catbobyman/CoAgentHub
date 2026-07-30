@@ -1,4 +1,6 @@
 import { CoagentError } from '../../shared/errors.js';
+// 措辞唯一实现（起 Leader 的三条路共用同一句话，见 agents/types.ts 的说明）
+import { teamLeaderConflict } from '../agents/types.js';
 import type { AgentRecord, CreateAgentInput, ListAgentsFilter } from '../agents/types.js';
 import type { EventLog } from '../events/event-log.js';
 import { ACTOR_HUMAN } from '../events/types.js';
@@ -43,6 +45,14 @@ import type {
 export interface TeamAgentPort {
   create(input: CreateAgentInput): Promise<AgentRecord>;
   list(filter: ListAgentsFilter): Promise<AgentRecord[]>;
+  /**
+   * 这个团队里**活着的** Leader（SPEC §5：一个团队一个 Leader）。
+   *
+   * 单独一个方法而不是让团队域拿 `list` 的结果自己过滤，是因为"什么算活着"
+   * 必须与迁移 009 那条唯一索引的 WHERE 子句同源。写在两处的话，团队域这一侧
+   * 与数据库那一侧对"error 态算不算活着"迟早有不同看法，而症状只在运行时出现。
+   */
+  liveLeaders(teamId: string): Promise<AgentRecord[]>;
 }
 
 export interface TeamServiceOptions {
@@ -421,18 +431,20 @@ export class TeamAssetService implements TeamAssetLookup {
    * "任务目录归谁、哪些结果不许 accept、不越级是什么意思"的派单方。
    * 06 号票补上了 `LEADER_PROTOCOL_PROMPT`，那个前提消失了，所以这里放行。
    *
-   * **但只放行"按模板"这一条路**：Leader 的身份提示词必须来自团队资产
-   * （`prompts/<成员>.md`）。手写身份起 Leader 的路依然不存在——Manager 的
-   * `spawn_worker` 手写分支写死了 `role: 'worker'`，人那一侧要起就得先把它写进
-   * 某个团队的 team.yaml。这不是多余的仪式：Leader 是一个团队的组织结构，
-   * 它该跟团队一起被人看见、被 git 管起来。
+   * **Agent 那一侧仍然只有"按模板"这一条路**：Manager 的 `spawn_worker` 手写身份
+   * 分支写死了 `role: 'worker'`，所以一个 Leader 必然带着团队资产里那份身份提示词
+   * 出生——它是团队的组织结构，该跟团队一起被人看见、被 git 管起来。
    *
-   * ## 一个团队只能有一个活着的 Leader
+   * **人那一侧不受此限**：`POST /api/agents { role: "leader", teamId }` 与
+   * `coagent agent create --role leader` 不经本服务，人可以手写身份起一个 Leader。
+   * 这是 SPEC §5 的"人是最高协调者、拥有绕过 Manager 的直接确定性控制面"，不是漏。
    *
-   * 模板那一侧 {@link TeamAssetService.addMember} 已经挡住"第二个 leader 成员位"，
-   * 但**实例那一侧还有一条路**：给同一个 leader 成员位起第二个实例（换个 name）。
-   * 两个 Leader 会各维护一份 plan.md、各自派单、各自验收，而团队频道上看起来只是
-   * "有人在重复干活"。所以这里也挡一道，并且明确告诉调用方怎么换人。
+   * ## 一个团队只能有一个活着的 Leader，执法在数据库
+   *
+   * 真正的执法者是迁移 009 的唯一索引（`role='leader' AND state<>'disabled'`），
+   * 因为起 Leader 有三条互不相交的路，其中"把停用的重新启用"这一条最阴——
+   * 见那条迁移的注释。这里先查一次只为把冲突翻译成人话，与 Manager 单例同款；
+   * 措辞复用 {@link teamLeaderConflict}，于是三条路上说的是同一句话。
    */
   async instantiate(request: InstantiateRequest): Promise<InstantiateResult> {
     const { team, member } = await this.requireMember(request.team, request.member);
@@ -478,38 +490,15 @@ export class TeamAssetService implements TeamAssetLookup {
   }
 
   /**
-   * 这个团队此刻有没有活着的 Leader 实例（SPEC §5：一个团队一个 Leader）。
+   * 起 Leader 之前的**友好前置检查**。真正的执法者是迁移 009 的唯一索引。
    *
-   * **`disabled` 不算活着**：人显式停用一个 Leader 正是"换人"的第一步，
-   * 若停用之后仍然起不了新的，这道闸门就从"防重复"变成了"锁死"。
-   * `error` 算活着——那是个还在册、待人排障的 Leader，多起一个只会让两份
-   * plan.md 同时存在，而根因一点没解决。
-   *
-   * ## 这道闸门守的是"按模板实例化"这条路，人的直接控制面绕得过去
-   *
-   * `POST /api/agents { role: "leader", teamId }` 与 `coagent agent create --role leader`
-   * 不经本服务，因此不受这道闸门约束。这是**故意留的**——SPEC §5：人是最高协调者，
-   * 拥有绕过 Manager 的直接确定性控制面。Agent 那一侧绕不过去：`spawn_worker` 的
-   * 手写身份分支写死了 `role: 'worker'`，模板分支落在这里。
+   * 判据不在这里重写一遍，而是走 {@link TeamAgentPort.liveLeaders}——它与索引的
+   * WHERE 子句逐字同源。在这里手写一遍 `role === 'leader' && state !== 'disabled'`
+   * 的话，两处迟早分叉，而分叉的症状是"这里查得到、索引却拦不住"（或反过来）。
    */
   private async assertNoLiveLeader(team: TeamAsset): Promise<void> {
-    const live = (await this.instances(team.name)).filter(
-      (agent) => agent.role === 'leader' && agent.state !== 'disabled',
-    );
-    if (live.length === 0) return;
-    throw new CoagentError(
-      'conflict',
-      `团队「${team.name}」已经有一个 Leader 在册了：${live.map((a) => `${a.name}（${a.state}）`).join('、')}。` +
-        '一个团队只能有一个 Leader（SPEC §5）——两个 Leader 会各维护一份 plan.md、各自派单各自验收，' +
-        '而在团队频道上只表现为"有人在重复干活"。' +
-        `要换人请先停用现有的那个：\`coagent agent disable ${live[0]!.name}\`，再实例化新的。`,
-      {
-        details: {
-          team: team.name,
-          liveLeaders: live.map((a) => ({ id: a.id, name: a.name, state: a.state })),
-        },
-      },
-    );
+    const live = await this.options.agents.liveLeaders(team.name);
+    if (live.length > 0) throw teamLeaderConflict(team.name, live);
   }
 }
 

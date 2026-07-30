@@ -249,6 +249,17 @@ export class AgentSupervisor {
     return this.store.list(filter);
   }
 
+  /**
+   * 这个团队里活着的 Leader（SPEC §5：一个团队一个 Leader；06 号票）。
+   *
+   * 透传到 store，因为"什么算活着"的判据必须与迁移 009 那条唯一索引同源
+   * （见 {@link AgentStore.liveLeadersOf}）。团队域经 `TeamAgentPort` 用它做
+   * 友好前置检查，真正的执法者是那条索引。
+   */
+  liveLeaders(teamId: string): Promise<AgentRecord[]> {
+    return this.store.liveLeadersOf(teamId);
+  }
+
   /** 当前子进程 pid；没跑就是 null。测试与 `/api/status` 用。 */
   processIdOf(agentId: string): number | null {
     return this.running.get(agentId)?.session.pid ?? null;

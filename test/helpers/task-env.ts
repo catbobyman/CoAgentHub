@@ -107,6 +107,10 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     async list(filter) {
       return agentStore.list(filter);
     },
+    // 真实现：判据要与迁移 009 那条唯一索引同源，假掉它就等于不验那道闸门
+    async liveLeaders(teamId) {
+      return agentStore.liveLeadersOf(teamId);
+    },
   };
 
   const teamService = new TeamAssetService({ teamsRoot, eventLog, agents: teamAgents });

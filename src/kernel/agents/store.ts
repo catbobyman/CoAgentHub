@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { Queryable } from '../db/queryable.js';
 import { CoagentError } from '../../shared/errors.js';
 import { newId } from '../../shared/ids.js';
+import { teamLeaderConflict } from './types.js';
 import type { AgentRecord, AgentState, CreateAgentInput, ListAgentsFilter } from './types.js';
 import type { VendorId } from '../adapters/types.js';
 
@@ -110,6 +111,11 @@ export class AgentStore {
       const existing = await this.findManager();
       if (existing !== null) throw managerConflict(existing);
     }
+    // 同款：一个团队一个活着的 Leader（迁移 009 的唯一索引在执法，这里只翻译成人话）
+    if (role === 'leader' && input.teamId) {
+      const live = await this.liveLeadersOf(input.teamId);
+      if (live.length > 0) throw teamLeaderConflict(input.teamId, live);
+    }
 
     let rows: AgentRow[];
     try {
@@ -139,9 +145,33 @@ export class AgentStore {
         const existing = await this.findManager();
         if (existing !== null) throw managerConflict(existing);
       }
+      if (role === 'leader' && input.teamId && isUniqueViolation(error)) {
+        const live = await this.liveLeadersOf(input.teamId);
+        if (live.length > 0) throw teamLeaderConflict(input.teamId, live);
+      }
       throw error;
     }
     return toRecord(rows[0]!);
+  }
+
+  /**
+   * 一个团队里**活着的** Leader（SPEC §5：一个团队一个 Leader）。
+   *
+   * 判据与迁移 009 的唯一索引逐字一致（`role = 'leader' AND state <> 'disabled'`）——
+   * 两处分叉的话，这里查得到而索引拦不住（或反过来）都只会在运行时出现，
+   * 而症状是"报错说已经有 Leader 了，可我一个都看不见"。
+   *
+   * **不带 limit**：它的用途是判"有没有"与拼一句错误信息，拿一页去数是本项目的红线。
+   * 一个团队的活 Leader 至多一个，这里返回列表只是为了把索引失效那种异常状态如实说出来。
+   */
+  async liveLeadersOf(teamId: string): Promise<AgentRecord[]> {
+    const { rows } = await this.db.query<AgentRow>(
+      `SELECT ${COLUMNS} FROM agents
+        WHERE team_id = $1 AND role = 'leader' AND state <> 'disabled'
+        ORDER BY id ASC`,
+      [teamId],
+    );
+    return rows.map(toRecord);
   }
 
   /** 当前的 Manager（SPEC §5 单例）；没有就是 null。 */
@@ -316,12 +346,28 @@ export class AgentStore {
     };
     if (options.lastError !== undefined) sets.push(`last_error = ${bind(options.lastError)}`);
 
-    const { rows } = await this.db.query<AgentRow>(
-      `UPDATE agents SET ${sets.join(', ')}
+    let rows: AgentRow[];
+    try {
+      ({ rows } = await this.db.query<AgentRow>(
+        `UPDATE agents SET ${sets.join(', ')}
        WHERE id = $1 AND state = ANY(${bind([...from])})
        RETURNING ${COLUMNS}`,
-      params,
-    );
+        params,
+      ));
+    } catch (error) {
+      // 从 disabled 迁出来时会撞上「一个团队一个活着的 Leader」那条唯一索引
+      // （迁移 009）。这一档必须翻译成人话：这里恰恰是最容易走到的那条路——
+      // 服务层拒绝第二个 Leader 时给的建议就是"先 disable 现有的再起新的"，
+      // 于是 disable L1 → 起 L2 → **enable L1** 这个序列由错误信息本身教出来。
+      // 不翻译的话，人在最后一步收到的是一句 duplicate key value violates…
+      if (!isUniqueViolation(error)) throw error;
+      const current = await this.findById(id);
+      if (current?.role === 'leader' && current.teamId) {
+        const live = (await this.liveLeadersOf(current.teamId)).filter((a) => a.id !== id);
+        if (live.length > 0) throw teamLeaderConflict(current.teamId, live);
+      }
+      throw error;
+    }
     return rows.length > 0 ? toRecord(rows[0]!) : null;
   }
 }

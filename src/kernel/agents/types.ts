@@ -1,3 +1,4 @@
+import { CoagentError } from '../../shared/errors.js';
 import type { VendorId } from '../adapters/types.js';
 
 /**
@@ -46,6 +47,40 @@ export function wakesOnMessage(state: AgentState): boolean {
 
 /** 三层协调角色（SPEC §5）。02 号票只用 worker，04/06 号票铺开另两个。 */
 export type AgentRole = 'manager' | 'leader' | 'worker';
+
+/**
+ * 「一个团队只有一个活着的 Leader」这句冲突的**唯一措辞**（SPEC §5；06 号票）。
+ *
+ * 起一个 Leader 有三条互不相交的路——按模板实例化（团队域）、人直接建
+ * （`POST /api/agents`）、把停用的重新启用（监督者）——三处各写一份措辞的话，
+ * 人在其中两条路上会读到一句没有下一步指引的干巴巴的冲突。放在 types.ts 而不是
+ * store.ts，是为了让团队域用它时不必运行时依赖 agents 的存储层（模块边界）。
+ *
+ * 真正的执法者是迁移 009 的唯一索引，这个函数只负责把它翻译成人话。
+ */
+export function teamLeaderConflict(
+  teamId: string,
+  live: ReadonlyArray<{ id: string; name: string; state: string }>,
+): CoagentError {
+  const first = live[0];
+  return new CoagentError(
+    'conflict',
+    `团队「${teamId}」已经有一个 Leader 在册了：` +
+      `${live.map((a) => `${a.name}（${a.state}）`).join('、') || '（另一个 Leader）'}。` +
+      '一个团队只能有一个 Leader（SPEC §5）——两个 Leader 会各维护一份 plan.md、各自派单各自验收，' +
+      '而在团队频道上只表现为"有人在重复干活"。' +
+      (first
+        ? `要换人请先停用现有的那个：\`coagent agent disable ${first.name}\`，再起新的。`
+        : '要换人请先停用现有的那个，再起新的。') +
+      '（你若是 Manager：停用是人的闸门，这一步要经 `request_human` 请人来做。）',
+    {
+      details: {
+        team: teamId,
+        liveLeaders: live.map((a) => ({ id: a.id, name: a.name, state: a.state })),
+      },
+    },
+  );
+}
 
 export interface AgentRecord {
   id: string;
