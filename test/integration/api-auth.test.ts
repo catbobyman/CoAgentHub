@@ -232,11 +232,26 @@ describe('REST 与 WS：同一份凭据、同一个判决', () => {
     assert.equal(rest.wwwAuthenticate, 'Bearer realm="coagenthub"');
   });
 
-  it('未知 WS 路径回结构化 404（不是 ws 默认那句纯文本 400）', async () => {
-    const rejected = await tryWs(`Bearer ${TEST_KERNEL_TOKEN}`, '/nope');
-    assert.equal(rejected.ok, false);
-    assert.equal(rejected.status, 404);
-    assert.equal(rejected.body.error.code, 'not_found');
+  it('未知 WS 路径：带对凭据才谈 404，不带凭据先撞 401（与 REST 同序）', async () => {
+    const authed = await tryWs(`Bearer ${TEST_KERNEL_TOKEN}`, '/nope');
+    assert.equal(authed.ok, false);
+    assert.equal(authed.status, 404, 'ws 默认给的是一句纯文本 400，这里要结构化 404');
+    assert.equal(authed.body.error.code, 'not_found');
+
+    // 顺序必须与 REST 一致：REST 的鉴权中间件在路由之前，所以不带凭据打未知端点
+    // 拿到的是 401（不白送"哪些端点存在"）。WS 若先判路径就会回 404——
+    // 同一个输入两个面给出不同答案，正是"唯一判据"要防的分叉（收尾评审抓到过一次）。
+    const anonymous = await tryWs(undefined, '/nope');
+    assert.equal(anonymous.ok, false);
+    assert.equal(anonymous.status, 401);
+    assert.equal(anonymous.body.error.details.reason, 'token_missing');
+    const rest = await rawCall('GET', '/nope');
+    assert.equal(rest.status, 401);
+    assert.equal(
+      anonymous.body.error.message,
+      rest.body.error.message,
+      'REST 与 WS 对同一个未知端点必须给出同一句话',
+    );
   });
 
   it('带对凭据的 WS 能正常订阅并收到事件（回归：鉴权不该把功能挡掉）', async () => {
@@ -270,6 +285,11 @@ describe('豁免名单在真面上的行为', () => {
   it('POST /api/health 不在豁免内：401 而不是 404', async () => {
     const result = await rawCall('POST', '/api/health');
     assert.equal(result.status, 401);
+  });
+
+  it('HEAD /api/health 与 GET 同档：不带凭据也通（curl -I 走同一条路由）', async () => {
+    const response = await fetch(`${baseUrl}/api/health`, { method: 'HEAD' });
+    assert.equal(response.status, 200, 'express 用 GET 的处理器回 HEAD，两者不该分叉');
   });
 
   it('GET /api/status 不豁免（它报任务、项目、Agent、PG 连接串）', async () => {

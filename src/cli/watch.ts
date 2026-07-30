@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import { CoagentError, toErrorCode } from '../shared/errors.js';
+import { kernelAuthHeader } from '../shared/kernel-token.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
 import type { KernelEvent } from '../kernel/events/types.js';
 
@@ -53,7 +54,7 @@ export function watchEvents(options: WatchOptions): Promise<void> {
     // 令牌走 Authorization 头而不是查询串：查询串会进各种访问日志与 shell 历史，
     // 而这是一份长期有效的凭据。`ws` 库支持自定义头（浏览器的 WebSocket API 不支持，
     // 那是 16 号 GUI 票要单独解决的问题，见 api/server.ts 顶部的说明）。
-    const socket = new WebSocket(url, { headers: { authorization: `Bearer ${options.token}` } });
+    const socket = new WebSocket(url, { headers: kernelAuthHeader(options.token) });
     let received = 0;
     let settled = false;
     let timer: NodeJS.Timeout | undefined;

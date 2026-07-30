@@ -4,7 +4,7 @@ import type { Duplex } from 'node:stream';
 import type { EventLog } from '../events/event-log.js';
 import type { KernelEvent } from '../events/types.js';
 import { CoagentError, toErrorPayload } from '../../shared/errors.js';
-import { judgeKernelAuth, normalizeApiPath, type KernelCredential } from './auth.js';
+import { judgeKernelAuth, normalizeRequestPath, type KernelCredential } from './auth.js';
 import { parseOrThrow, wsClientMessageSchema } from './schemas.js';
 
 interface SubscriptionFilter {
@@ -110,7 +110,7 @@ export class WsHub {
   private closed = false;
 
   constructor(private readonly options: WsHubOptions) {
-    this.path = normalizeApiPath(options.path ?? '/ws');
+    this.path = normalizeRequestPath(options.path ?? '/ws');
     // noServer 而不是 `{ server }`：鉴权必须发生在**握手阶段**，连接建立之后再赶人
     // 等于已经让对方进门了（而且那时只能发一条 WS error 帧，客户端未必读）。
     // 代价是 upgrade 事件要自己接、路径要自己判——ws 的 `path` 选项也在这一步。
@@ -128,22 +128,20 @@ export class WsHub {
   }
 
   /**
-   * 升级握手：先认路径，再认凭据，两关都过才让 ws 接手。
+   * 升级握手：**先认凭据，再认路径**，两关都过才让 ws 接手。
    *
    * 判据只有 {@link judgeKernelAuth} 一个，与 REST 中间件共用——REST 那边加豁免、
    * 改文案、改比较方式，这一边自动跟着变，不存在"两个面对同一组输入给出不同判决"
    * 的可能（测试用笛卡尔积把这条钉死）。
+   *
+   * 顺序也得跟 REST 一致：REST 的鉴权中间件挂在路由之前，所以没凭据打一个不存在的
+   * 端点拿到的是 401 而不是 404（不白送"哪些端点存在"）。这里若先判路径，
+   * 同一个请求在 WS 面就会拿到 404——两个面对同一输入给出不同答案，正是这套
+   * "唯一判据"要防的分叉。收尾评审就是在这一处抓到的。
    */
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     if (this.closed) {
       socket.destroy();
-      return;
-    }
-    const requestPath = normalizeApiPath(req.url ?? '');
-    if (requestPath !== this.path) {
-      // `{ server }` 模式下 ws 对不匹配的路径回 400 纯文本；这里给结构化 404，
-      // 与 REST 的未知接口保持同一个码。
-      rejectUpgrade(socket, new CoagentError('not_found', `未知 WebSocket 端点 ${requestPath}`));
       return;
     }
 
@@ -157,6 +155,14 @@ export class WsHub {
     );
     if (!verdict.allowed) {
       rejectUpgrade(socket, verdict.error!);
+      return;
+    }
+
+    const requestPath = normalizeRequestPath(req.url ?? '');
+    if (requestPath !== this.path) {
+      // `{ server }` 模式下 ws 对不匹配的路径回 400 纯文本；这里给结构化 404，
+      // 与 REST 的未知接口保持同一个码。
+      rejectUpgrade(socket, new CoagentError('not_found', `未知 WebSocket 端点 ${requestPath}`));
       return;
     }
 

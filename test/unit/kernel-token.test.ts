@@ -142,7 +142,11 @@ describe('客户端读取：读不到时的错误要能自诊断', () => {
       error = e;
     }
     assert.ok(error instanceof CoagentError);
-    assert.equal(error.code, 'unauthorized');
+    // precondition_failed 而不是 unauthorized：文件不在是**要人去环境里动手**的那一档
+    // （shared/errors.ts 里 22 号票定的分界），退出码 7 才能让脚本分清
+    // "环境没就绪"与"命令写错了"
+    assert.equal(error.code, 'precondition_failed');
+    assert.equal(error.exitCode, 7);
     assert.ok(
       error.message.includes(paths.kernelTokenFile),
       `文案必须给出真实路径，实得：${error.message}`,

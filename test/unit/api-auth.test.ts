@@ -4,7 +4,7 @@ import {
   AUTH_EXEMPTIONS,
   findAuthExemption,
   judgeKernelAuth,
-  normalizeApiPath,
+  normalizeRequestPath,
   type AuthVerdict,
   type KernelCredential,
 } from '../../src/kernel/api/auth.js';
@@ -115,8 +115,9 @@ const MATRIX: Array<{
     path: '/ws',
     expected: PROTECTED_BY_PRESENTATION,
   },
-  // 豁免项：存活探测（只 GET）
+  // 豁免项：存活探测（GET 与 HEAD 同档——express 用 GET 的处理器回 HEAD）
   { label: '存活探测', method: 'GET', path: '/api/health', expected: ALWAYS_EXEMPT_HEALTH },
+  { label: '存活探测（HEAD）', method: 'HEAD', path: '/api/health', expected: ALWAYS_EXEMPT_HEALTH },
   {
     // 豁免只给 GET：POST /api/health 不是探活，别顺手一起放
     label: '存活探测（POST）',
@@ -168,6 +169,15 @@ describe('豁免名单本身', () => {
     }
   });
 
+  it('存活探测的 GET 与 HEAD 必须同档（curl -I 走的是同一条路由）', () => {
+    assert.equal(findAuthExemption('HEAD', '/api/health')?.id, 'health-liveness');
+    assert.equal(findAuthExemption('GET', '/api/health')?.id, 'health-liveness');
+    // 但别扩到别的方法：POST/PUT/DELETE 不是探活
+    for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
+      assert.equal(findAuthExemption(method, '/api/health'), null, method);
+    }
+  });
+
   it('只有两条：MCP 工具面与存活探测', () => {
     // 这条断言的用途是"加洞要有人签字"：加豁免会让它红，改它的人必须在提交里
     // 解释新洞的理由，而不是让第三条豁免混在一堆改动里进来。
@@ -177,15 +187,15 @@ describe('豁免名单本身', () => {
 
 describe('路径归一化：与 express 的匹配语义对齐', () => {
   it('尾斜杠、重复斜杠、大小写都归一', () => {
-    assert.equal(normalizeApiPath('/api/health/'), '/api/health');
-    assert.equal(normalizeApiPath('//api//health'), '/api/health');
-    assert.equal(normalizeApiPath('/API/Health'), '/api/health');
-    assert.equal(normalizeApiPath('/'), '/');
-    assert.equal(normalizeApiPath(''), '');
+    assert.equal(normalizeRequestPath('/api/health/'), '/api/health');
+    assert.equal(normalizeRequestPath('//api//health'), '/api/health');
+    assert.equal(normalizeRequestPath('/API/Health'), '/api/health');
+    assert.equal(normalizeRequestPath('/'), '/');
+    assert.equal(normalizeRequestPath(''), '');
   });
 
   it('查询串不参与判定', () => {
-    assert.equal(normalizeApiPath('/ws?since=0'), '/ws');
+    assert.equal(normalizeRequestPath('/ws?since=0'), '/ws');
   });
 
   it('express 会路由到 health 的写法，这里同样认作豁免（否则探活被误 401）', () => {

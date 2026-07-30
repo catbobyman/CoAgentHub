@@ -1,4 +1,5 @@
 import { CoagentError, toErrorCode } from '../shared/errors.js';
+import { kernelAuthHeader } from '../shared/kernel-token.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
 
 /**
@@ -52,7 +53,8 @@ export function createApiClient(state: DaemonState, options: ApiClientOptions): 
         headers: {
           // 每个请求都带：REST 面默认要凭据，豁免只有存活探测与 /mcp（见 api/auth.ts）。
           // 用户不需要配置任何东西——零配置是 SPEC §1.2 的产品定位。
-          authorization: `Bearer ${options.token}`,
+          // 头由 kernelAuthHeader 一处拼，别在这里就地写 `Bearer ${…}`。
+          ...kernelAuthHeader(options.token),
           ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),

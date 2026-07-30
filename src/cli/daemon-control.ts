@@ -10,7 +10,7 @@ import {
   readDaemonState,
   type DaemonState,
 } from '../kernel/daemon-state.js';
-import { readKernelTokenOrNull } from '../shared/kernel-token.js';
+import { kernelAuthHeader, readKernelTokenOrNull } from '../shared/kernel-token.js';
 import { stopPostgres } from '../kernel/docker/postgres.js';
 
 export interface DaemonProbe {
@@ -391,7 +391,7 @@ export async function stopDaemon(
     try {
       await fetchWithTimeout(`${daemonBaseUrl(state)}/api/daemon/stop`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${token}` },
+        headers: kernelAuthHeader(token),
       });
     } catch {
       /* 连接在停机过程中被切断是正常的 */

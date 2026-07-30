@@ -90,7 +90,10 @@ export const AUTH_EXEMPTIONS: readonly AuthExemption[] = [
   },
   {
     id: 'health-liveness',
-    methods: ['GET'],
+    // HEAD 必须与 GET 同档：express 用 GET 的处理器回 HEAD，`curl -I /api/health`
+    // 走的就是同一条路由。只豁免 GET 会造出"GET 200 / HEAD 401"这种谁也解释不通的
+    // 分叉——探活工具默认用 HEAD 的比比皆是。
+    methods: ['GET', 'HEAD'],
     match: (p) => p === '/api/health',
     reason:
       '存活探测必须在"还没有令牌"和"令牌不对"两种状态下都能回答。' +
@@ -115,8 +118,11 @@ export const AUTH_EXEMPTIONS: readonly AuthExemption[] = [
  * **刻意不解析 `..`**：Node 与 express 都不做路径规范化，`/api/health/../tasks`
  * 在路由层是一个字面上不存在的路径（404），在这里也不等于 `/api/health`（于是要鉴权）。
  * 两边都不认，方向是安全的那一侧。
+ *
+ * 名字是"请求路径"而不是"API 路径"：WS 的升级握手也用它归一化 `/ws`，
+ * 那不是一条 /api 路径。
  */
-export function normalizeApiPath(path: string): string {
+export function normalizeRequestPath(path: string): string {
   const noQuery = path.split('?')[0] ?? '';
   const collapsed = noQuery.replace(/\/{2,}/g, '/').toLowerCase();
   return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
@@ -124,7 +130,7 @@ export function normalizeApiPath(path: string): string {
 
 /** 命中哪一条豁免；都不中返回 null。 */
 export function findAuthExemption(method: string, path: string): AuthExemption | null {
-  const normalizedPath = normalizeApiPath(path);
+  const normalizedPath = normalizeRequestPath(path);
   const normalizedMethod = method.toUpperCase();
   for (const exemption of AUTH_EXEMPTIONS) {
     const methodOk =

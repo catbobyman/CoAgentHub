@@ -20,7 +20,13 @@ export const ERROR_HTTP_STATUS = {
   task_not_found: 404,
   /** 项目不存在（§4 的一等对象，与 task/agent 同款专用码） */
   project_not_found: 404,
-  /** 调用方身份无法确认（内核 MCP 工具面的凭据认不出来） */
+  /**
+   * 凭据认不出来。两条路共用这个码：内核 MCP 工具面的 per-Agent token 对不上任何
+   * Agent（03 号票），以及 REST/WS 面的本地凭据缺失/不符（23 号票）。
+   *
+   * 与 precondition_failed 的分界：这里说的是"内核收到了凭据但不认账"；
+   * "令牌文件根本不在"那类**要人去环境里动手**的情况归 precondition_failed。
+   */
   unauthorized: 401,
   /**
    * 与当前状态冲突（重复创建、并发修改、对已停用的 Agent 发消息等）。

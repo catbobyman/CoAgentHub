@@ -170,16 +170,20 @@ export function hardenToOwnerOnly(filePath: string): FilePermissionReport {
     };
   }
 
+  // chmod 与回读**一起**放在 try 里：回读也会抛（文件刚被删、EIO、网络盘），
+  // 而漏在外面的那一次 statSync 会一路冒到 startKernel，把"权限没收住"
+  // 升级成"内核起不来"——正是本函数开头那句承诺不做的事。
+  let mode: number;
   try {
     fs.chmodSync(filePath, KERNEL_TOKEN_FILE_MODE);
+    mode = fs.statSync(filePath).mode & 0o777;
   } catch (error) {
     return {
       hardened: false,
       mechanism: 'none',
-      detail: `chmod 0600 失败：${(error as Error).message}`,
+      detail: `收敛文件权限失败：${(error as Error).message}`,
     };
   }
-  const mode = fs.statSync(filePath).mode & 0o777;
   if (mode === KERNEL_TOKEN_FILE_MODE) {
     return { hardened: true, mechanism: 'posix-mode', detail: '文件权限 0600（仅当前用户可读写）' };
   }
@@ -255,7 +259,13 @@ export function ensureKernelToken(paths: DataPaths): EnsuredKernelToken {
 
   const permission = hardenToOwnerOnly(file);
   fs.writeFileSync(file, `${token}\n`, { mode: KERNEL_TOKEN_FILE_MODE });
-  return { token, file, created: true, permission };
+  // 写完**回读一次，以盘上那份为准**。这是并发首启那条窄路的收口：wx 只挡住了
+  // "两个都去建"，挡不住"两个都撞上一个内容不可用的残文件、于是都接管"。
+  // 不回读的话，输的那一方会拿着一个盘上没有的令牌上线——内核与 CLI 从此对不上，
+  // 症状是永远的 401 且毫无线索。回读之后 "文件是唯一真相" 对两边同时成立
+  // （CLI 本来就每次重读文件）。
+  const onDisk = readTokenFile(file);
+  return { token: onDisk ?? token, file, created: true, permission };
 }
 
 /**
@@ -268,8 +278,12 @@ export function ensureKernelToken(paths: DataPaths): EnsuredKernelToken {
 export function readKernelTokenOrThrow(paths: DataPaths): string {
   const token = readTokenFile(paths.kernelTokenFile);
   if (token !== null) return token;
+  // 码是 precondition_failed 而不是 unauthorized：按 shared/errors.ts 里 22 号票
+  // 定的分界，**要人去环境里动手的**（文件不在、目录不对）归 precondition_failed；
+  // unauthorized 说的是"内核认了你的凭据但不认账"。分对了退出码才有意义——
+  // 脚本看到 7 知道是环境没就绪（跑一次 daemon restart 就好），看到 2 会以为是自己命令写错了。
   throw new CoagentError(
-    'unauthorized',
+    'precondition_failed',
     `读不到内核本地凭据：${paths.kernelTokenFile}\n` +
       `这个文件由守护进程在启动时生成，CLI 靠它访问内核 REST 面。可能的原因：\n` +
       `  · 它被删了或被写坏了 —— 执行 \`coagent daemon restart\` 让内核重新生成（在跑的 Agent 不受影响）；\n` +
@@ -282,4 +296,16 @@ export function readKernelTokenOrThrow(paths: DataPaths): string {
 /** 只读一下、不抛错的版本；给"没有令牌也要能继续"的路径用（如强杀兜底的停机）。 */
 export function readKernelTokenOrNull(paths: DataPaths): string | null {
   return readTokenFile(paths.kernelTokenFile);
+}
+
+/**
+ * 把令牌拼成请求头。**客户端这一侧唯一的拼装点。**
+ *
+ * 与服务端 `judgeKernelAuth` 是同一条纪律的两半：那边只有一个判据，这边只有一个
+ * 拼装点。三处客户端（REST 客户端、WS 订阅、停机请求）各写一遍 `Bearer ${token}`
+ * 的代价不是难看，而是 SPEC §1.3 已经写明将来 GUI 要换载体（cookie / 一次性 ticket）
+ * ——换的时候必须一处全改，漏一处的症状是"某条路径悄悄还在用旧载体"。
+ */
+export function kernelAuthHeader(token: string): { authorization: string } {
+  return { authorization: `Bearer ${token}` };
 }
