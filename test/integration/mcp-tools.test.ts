@@ -119,6 +119,75 @@ describe('MCP 工具面：Worker 侧 (SPEC §10)', () => {
     assert.equal(thread[0]!.agentId, worker.id);
   });
 
+  /**
+   * 21 号票：kind 三档走**真 MCP 协议**（zod schema + 工具 handler），不止是
+   * 直接调 TaskService。这里补的是 mcp-tools.test.ts 之前没覆盖到的一层——
+   * agent-messaging-e2e.test.ts 虽然也走真协议，但那边是真子进程，跑得慢，
+   * 不适合逐个分支穷举；这里用假投递，跑得快，穷举参数校验与基本投递。
+   */
+  describe('send_message 的 kind（21 号票，真 MCP 协议）', () => {
+    it('request 共处空间即可真投递唤醒，isError 应为 undefined', async () => {
+      const peer = await env.createAgent({ name: 'w2' });
+      await env.spaceService.createConversationSpace({
+        title: 'w1 与 w2 的小队',
+        createdBy: `agent:${worker.id}`,
+        origin: 'agent',
+        members: [{ type: 'agent', id: peer.id }],
+      });
+      const task = await delegate();
+      const client = await connect();
+      const result = await client.callTool({
+        name: 'send_message',
+        arguments: {
+          taskId: task.id,
+          kind: 'request',
+          to: 'w2',
+          requestType: 'question',
+          text: '这段接口你之前写过吗？',
+        },
+      });
+      assert.equal(result.isError, undefined, JSON.stringify(result));
+      assert.equal(
+        env.delivered.filter((d) => d.agentId === peer.id).length,
+        1,
+        '真投递应当经 AgentDispatcher.send 到达 w2',
+      );
+    });
+
+    it('kind 给非法枚举值会被 zod schema 当场拒绝', async () => {
+      const task = await delegate();
+      const client = await connect();
+      const result = await client.callTool({
+        name: 'send_message',
+        arguments: { taskId: task.id, text: 'x', kind: 'bogus' },
+      });
+      assert.equal(result.isError, true);
+    });
+
+    it('request 缺 requestType：内核报 invalid_request，不是静默当成 inform', async () => {
+      const task = await delegate();
+      const client = await connect();
+      const result = await client.callTool({
+        name: 'send_message',
+        arguments: { taskId: task.id, text: 'x', kind: 'request', to: 'w1' },
+      });
+      assert.equal(result.isError, true);
+      assert.match(textOf(result), /invalid_request/);
+    });
+
+    it('request 指向不共处任何空间的收件人：报错并给出指引，不静默不投', async () => {
+      await env.createAgent({ name: 'w2' }); // 不与 w1 共处任何空间
+      const task = await delegate();
+      const client = await connect();
+      const result = await client.callTool({
+        name: 'send_message',
+        arguments: { taskId: task.id, text: 'x', kind: 'request', requestType: 'question', to: 'w2' },
+      });
+      assert.equal(result.isError, true);
+      assert.match(textOf(result), /经派单方|协作空间/);
+    });
+  });
+
   it('submit_task 前内核先校验 result.md，格式不对就拒绝并把正确写法告诉 Worker', async () => {
     const task = await delegate();
     const client = await connect();

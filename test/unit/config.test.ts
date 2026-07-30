@@ -130,6 +130,37 @@ describe('Codex 厂商配置（票 012）', () => {
     );
   });
 
+  it('防循环三段式的两个上限有默认值，且明显满足 无进展 > 因果链 TTL（21 号票）', () => {
+    const defaults = loadConfig(base).agents;
+    assert.equal(defaults.maxChainDepth, 6);
+    assert.equal(defaults.maxNoProgressMessages, 20);
+    assert.ok(defaults.maxNoProgressMessages > defaults.maxChainDepth);
+  });
+
+  it('两个上限能被环境变量与配置文件覆写', () => {
+    const overridden = loadConfig({
+      ...base,
+      env: { COAGENTHUB_MESSAGE_MAX_CHAIN_DEPTH: '4' },
+      readFile: () => JSON.stringify({ agents: { maxNoProgressMessages: 10 } }),
+    }).agents;
+    assert.equal(overridden.maxChainDepth, 4);
+    assert.equal(overridden.maxNoProgressMessages, 10);
+  });
+
+  it('maxNoProgressMessages 不大于 maxChainDepth 时启动即报错——否则 TTL 永远走不到', () => {
+    assert.throws(
+      () =>
+        loadConfig({
+          ...base,
+          env: {
+            COAGENTHUB_MESSAGE_MAX_CHAIN_DEPTH: '10',
+            COAGENTHUB_MESSAGE_MAX_NO_PROGRESS: '10',
+          },
+        }),
+      /maxNoProgressMessages.*必须大于.*maxChainDepth/,
+    );
+  });
+
   it('零配置也能用：命令名与两个取舍项都有默认值', () => {
     const codex = loadConfig(base).agents.vendors.codex;
     assert.equal(codex.command, 'codex');

@@ -149,6 +149,22 @@ export interface AgentsConfig {
    */
   maxNudges: number;
   /**
+   * 因果链 TTL（21 号票：Agent 间 request/escalate 投递的防循环三段式之一）。
+   *
+   * 连续多少条投递消息算一条未重置的因果链，到顶转人。默认 6：一次"提问 → 回答"
+   * 是两跳，6 等于**三个完整来回**的澄清——量级参考 `maxNudges`（催办是纯开销，
+   * 上限小；这里是真协作，放宽到三倍）。人发起的消息或任务状态推进都会重开新链。
+   */
+  maxChainDepth: number;
+  /**
+   * 无进展预算（21 号票：防循环三段式的另一半）。
+   *
+   * 同一任务连续多少条投递消息没有任何状态推进就转人。**必须明显大于
+   * `maxChainDepth`**，否则预算会先撞上、TTL 那一段永远走不到——启动时会校验
+   * 这条关系并明确报错，而不是接受一个自相矛盾的配置。默认 20。
+   */
+  maxNoProgressMessages: number;
+  /**
    * 默认静态审批策略。
    *
    * 默认 accept-edits 而不是 bypass：Worker 要能自己写文件才干得成活，
@@ -292,6 +308,38 @@ function parseBoolean(value: unknown, fallback: boolean, label: string): boolean
 }
 
 /**
+ * 防循环三段式的两个上限（21 号票）。
+ *
+ * 单独拆出来是因为它们之间有一条**跨字段**的不变量：`maxNoProgressMessages`
+ * 必须明显大于 `maxChainDepth`，否则无进展预算会先撞上、因果链 TTL 那一段
+ * 永远走不到，等于白写（推演 §4.6）。这条不变量只在这里校验一次。
+ */
+function loadLoopGuardConfig(
+  file: Record<string, any>,
+  env: Record<string, string | undefined>,
+): Pick<AgentsConfig, 'maxChainDepth' | 'maxNoProgressMessages'> {
+  const maxChainDepth = parseCount(
+    env.COAGENTHUB_MESSAGE_MAX_CHAIN_DEPTH ?? file.maxChainDepth,
+    6,
+    'agents.maxChainDepth',
+  );
+  const maxNoProgressMessages = parseCount(
+    env.COAGENTHUB_MESSAGE_MAX_NO_PROGRESS ?? file.maxNoProgressMessages,
+    20,
+    'agents.maxNoProgressMessages',
+  );
+  if (maxNoProgressMessages <= maxChainDepth) {
+    throw new CoagentError(
+      'invalid_request',
+      `agents.maxNoProgressMessages（${maxNoProgressMessages}）必须大于 agents.maxChainDepth` +
+        `（${maxChainDepth}）——否则无进展预算会先撞上，因果链 TTL 永远走不到，等于白配。`,
+      { details: { maxChainDepth, maxNoProgressMessages } },
+    );
+  }
+  return { maxChainDepth, maxNoProgressMessages };
+}
+
+/**
  * Agent 相关配置（SPEC §6）。
  *
  * 全部有默认值——守护进程必须在零配置下就能拉起一个 Claude Code Agent，
@@ -383,6 +431,7 @@ function loadAgentsConfig(
       'agents.taskStallTimeoutMs',
     ),
     maxNudges: parseCount(env.COAGENTHUB_TASK_MAX_NUDGES ?? file.maxNudges, 2, 'agents.maxNudges'),
+    ...loadLoopGuardConfig(file, env),
     permissionMode,
     vendors: {
       claudeCode: {

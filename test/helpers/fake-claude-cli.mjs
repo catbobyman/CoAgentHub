@@ -32,6 +32,10 @@
  *   worker          真的走一遍 Worker 的内核 MCP 工具面（见下）
  *   manager         真的走一遍 Manager 的内核 MCP 工具面（见下）
  *
+ * `worker.peerAsk` / `worker.replyTo`（21 号票，见 runWorkerFlow）：让两个假
+ * Worker 真的用 kind: request 互相唤醒一次，验"Worker 提问 → 对方回答 →
+ * Worker 收到回答继续干活"这条端到端链路，不止是平台单侧各自的模拟。
+ *
  * ## 一份配置，两种角色
  *
  * Manager 与 Worker 是同一个 CoAgenthub 守护进程拉起来的两个进程，共享同一份
@@ -121,6 +125,13 @@ function bumpTurn() {
  *   resultStatus 写进 result.md 的状态，默认 SUCCESS
  *   summary      写进 result.md 的摘要
  *   skipAck      跳过 ack_task（用于验"没接单就提交"被内核挡住）
+ *   peerAsk      { to, requestType, question }（21 号票）：ack + get_task 之后，
+ *                先用 kind: request 向 `to` 提一个问题，本回合到此为止——不写
+ *                result.md、不 submit_task，等对方的回信把自己重新唤醒。
+ *   replyTo      { requestType, answer }（21 号票）：纯"应答方"角色，不承接任何
+ *                自己的任务；收到一条 kind: request 的消息就照配置回一句话
+ *                （taskId 取自来信里提到的那个、to 取来信"来自 XXX"里的那个），
+ *                不走 ack/get_task/submit 那一套。
  */
 /** 内核注入的平台协议层里写着我是谁。认不出就当 Worker（与内核的最小权限一致）。 */
 function detectRole() {
@@ -240,9 +251,75 @@ async function runManagerFlow(text) {
   }
 }
 
+/** peerAsk 用：跨回合记住"我已经问出去了"，第二次被唤醒时别重新 ack（会报错）。 */
+const peerAskState = { asked: false, taskId: null, resultPath: null, deliverables: null };
+
+async function finishWorkerTask(call, worker, taskId, resultPath, deliverables) {
+  if (resultPath) {
+    const status = worker.mode === 'blocked' ? 'BLOCKED' : (worker.resultStatus ?? 'SUCCESS');
+    const summary = worker.summary ?? '假 Worker 已按需求完成，产出在 deliverables/。';
+    if (deliverables && worker.mode !== 'blocked') {
+      fs.writeFileSync(path.join(deliverables, 'report.md'), '# 报告\n\n假 Worker 的产出。\n', 'utf8');
+    }
+    fs.writeFileSync(resultPath, `# 结果\n\n状态：${status}\n\n## 摘要\n\n${summary}\n`, 'utf8');
+  }
+  const submitted = await call('submit_task', { taskId });
+  emit(assistantText(`[worker] submit_task → ${submitted.isError ? `失败：${submitted.text}` : '成功'}`));
+}
+
 async function runWorkerFlow(text) {
   const worker = behavior.worker ?? {};
   if (worker.mode === 'ignore') return;
+
+  // ## 检查顺序很重要
+  //
+  // `behavior.worker` 是**同一份** JSON，被同一个守护进程下的每一个 Worker 子进程
+  // 共用（见 manager-e2e.test.ts 的说明：环境变量在守护进程第一次启动时就定死了，
+  // 之后没有办法按 Agent 分别注入）。所以 `peerAsk` 与 `replyTo` 可以同时出现在
+  // 同一份配置里，让"提问的那个"与"回答的那个"两个假 CLI 进程各自从**自己的
+  // 运行时状态**（而不是配置本身）分辨自己此刻该干什么：
+  //
+  //   1. 先判"这是不是我自己问出去之后收到的回信"（靠 per-进程的 `peerAskState`，
+  //      只有真的调用过 peerAsk 发送的那个进程这个标记才会是 true）；
+  //   2. 走不到 1 才判"这是不是别人问我的一条 request"（`replyTo`）。
+  //
+  // 顺序反过来的话，提问方收到对方的回信时会先被 replyTo 分支拦下，
+  // 把"我的回信"误当成"有人在问我"，两边就开始互相回信，永远收不了尾。
+
+  // peerAsk 场景的第二次唤醒：这是我自己问出去之后收到的回信，直接收尾，
+  // 不要重新走 ack/get_task（此刻早已是 in_progress，重新 ack 会被状态机拒绝）。
+  if (worker.peerAsk && peerAskState.asked && /^【request/.test(text.trim())) {
+    emit(assistantText(`[worker] 收到回信，继续完成任务：${text.slice(0, 60)}…`));
+    const { client, call } = await connectKernelTools('fake-claude-worker');
+    try {
+      await finishWorkerTask(call, worker, peerAskState.taskId, peerAskState.resultPath, peerAskState.deliverables);
+    } finally {
+      await client.close().catch(() => undefined);
+    }
+    return;
+  }
+
+  // 纯"应答方"角色（21 号票）：不承接自己的任务，收到一条 kind: request
+  // 就照配置回一句话。taskId 取自来信（对方任务的 id），to 取来信"来自 XXX"。
+  if (worker.replyTo && /^【request/.test(text.trim())) {
+    const fromName = /来自\s+(\S+)/.exec(text)?.[1] ?? null;
+    const askerTaskId = /任务 id：(tsk_[A-Za-z0-9]+)/.exec(text)?.[1] ?? null;
+    if (fromName === null || askerTaskId === null) return;
+    const { client, call } = await connectKernelTools('fake-claude-peer');
+    try {
+      const replied = await call('send_message', {
+        taskId: askerTaskId,
+        kind: 'request',
+        to: fromName,
+        requestType: worker.replyTo.requestType ?? 'action',
+        text: worker.replyTo.answer ?? '收到，可以继续。',
+      });
+      emit(assistantText(`[worker] send_message(回信给 ${fromName}) → ${replied.isError ? replied.text : '成功'}`));
+    } finally {
+      await client.close().catch(() => undefined);
+    }
+    return;
+  }
 
   const taskId = /任务 id：(tsk_[A-Za-z0-9]+)/.exec(text)?.[1] ?? null;
   if (taskId === null) return;
@@ -257,31 +334,32 @@ async function runWorkerFlow(text) {
 
     const detail = await call('get_task', { taskId });
     emit(assistantText(`[worker] get_task → ${detail.isError ? '失败' : '成功'}`));
-    const resultPath = /你的结果：(.+)/.exec(detail.text)?.[1]?.trim();
-    const deliverables = /交付物：(.+)/.exec(detail.text)?.[1]?.trim();
+    const resultPath = /你的结果：(.+)/.exec(detail.text)?.[1]?.trim() ?? null;
+    const deliverables = /交付物：(.+)/.exec(detail.text)?.[1]?.trim() ?? null;
 
     await call('send_message', { taskId, text: '[worker] 已读需求，开始干活。' });
 
-    if (resultPath) {
-      const status =
-        worker.mode === 'blocked' ? 'BLOCKED' : (worker.resultStatus ?? 'SUCCESS');
-      const summary = worker.summary ?? '假 Worker 已按需求完成，产出在 deliverables/。';
-      if (deliverables && worker.mode !== 'blocked') {
-        fs.writeFileSync(
-          path.join(deliverables, 'report.md'),
-          '# 报告\n\n假 Worker 的产出。\n',
-          'utf8',
-        );
-      }
-      fs.writeFileSync(
-        resultPath,
-        `# 结果\n\n状态：${status}\n\n## 摘要\n\n${summary}\n`,
-        'utf8',
+    if (worker.peerAsk) {
+      const asked = await call('send_message', {
+        taskId,
+        kind: 'request',
+        to: worker.peerAsk.to,
+        requestType: worker.peerAsk.requestType ?? 'question',
+        text: worker.peerAsk.question ?? '需要你确认一件事。',
+      });
+      emit(
+        assistantText(
+          `[worker] send_message(request) → ${asked.isError ? asked.text : '成功，等对方回信'}`,
+        ),
       );
+      peerAskState.asked = true;
+      peerAskState.taskId = taskId;
+      peerAskState.resultPath = resultPath;
+      peerAskState.deliverables = deliverables;
+      return; // 本回合到此为止，等对方的回信把自己重新唤醒
     }
 
-    const submitted = await call('submit_task', { taskId });
-    emit(assistantText(`[worker] submit_task → ${submitted.isError ? `失败：${submitted.text}` : '成功'}`));
+    await finishWorkerTask(call, worker, taskId, resultPath, deliverables);
   } finally {
     await client.close().catch(() => undefined);
   }

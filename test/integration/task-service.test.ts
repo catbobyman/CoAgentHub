@@ -6,10 +6,15 @@ import path from 'node:path';
 import { createTestDb, type TestDb } from '../helpers/db.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
-import { TaskService } from '../../src/kernel/tasks/service.js';
+import { TaskService, type TaskServiceOptions } from '../../src/kernel/tasks/service.js';
 import { CollaborationSpaceService } from '../../src/kernel/spaces/service.js';
-import { TASK_EVENT_TYPES, NOTIFICATION_TASK_EVENT_TYPES } from '../../src/kernel/tasks/events.js';
+import {
+  CONVERSATION_EVENT_TYPES,
+  TASK_EVENT_TYPES,
+  NOTIFICATION_TASK_EVENT_TYPES,
+} from '../../src/kernel/tasks/events.js';
 import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
+import { toolsForRole } from '../../src/kernel/mcp/tools.js';
 import { CoagentError } from '../../src/shared/errors.js';
 import type { AgentDispatcher, TaskAgentRef } from '../../src/kernel/tasks/types.js';
 
@@ -63,15 +68,20 @@ function createFakeDispatcher(): FakeDispatcher {
 }
 
 let dispatcher: FakeDispatcher;
+/**
+ * 协作空间服务用真实现：它没有外部副作用，而"任务线程的成员表到底写进去了没有"
+ * 正是 24 号票要验的东西、"可达性判定给不给出正确答案"正是 21 号票要验的东西，
+ * 假掉它等于不验。提到模块作用域是因为 21 号票的测试要直接操它建 peer 空间、
+ * 冻结空间。
+ */
+let spaces: CollaborationSpaceService;
 
 beforeEach(async () => {
   testDb = await createTestDb();
   eventLog = new EventLog(testDb.db);
   tasksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-tasks-'));
   dispatcher = createFakeDispatcher();
-  // 协作空间服务用真实现：它没有外部副作用，而"任务线程的成员表到底写进去了没有"
-  // 正是 24 号票要验的东西，假掉它等于不验。
-  const spaces = new CollaborationSpaceService({ db: testDb.db, eventLog, agents: dispatcher });
+  spaces = new CollaborationSpaceService({ db: testDb.db, eventLog, agents: dispatcher });
   service = new TaskService({ db: testDb.db, eventLog, tasksRoot, agents: dispatcher, spaces });
 });
 
@@ -79,6 +89,15 @@ afterEach(async () => {
   await testDb?.close();
   removeTempDir(tasksRoot);
 });
+
+/**
+ * 建一个与主 `service` 共享 DB/事件日志/假投递/空间服务、但可以自定义防循环
+ * 上限的 TaskService（21 号票）。只用在需要小上限快速撞线的测试里，
+ * 不影响其余测试用的那个默认配置的 `service`。
+ */
+function createServiceWithLoopGuard(loopGuard: TaskServiceOptions['loopGuard']): TaskService {
+  return new TaskService({ db: testDb.db, eventLog, tasksRoot, agents: dispatcher, spaces, loopGuard });
+}
 
 const delegate = (overrides: Partial<Parameters<TaskService['delegate']>[0]> = {}) =>
   service.delegate({
@@ -448,5 +467,753 @@ describe('list 的 keyset 分页', () => {
       [first.id],
       'desc + afterId 应当只返回比游标更早的行',
     );
+  });
+});
+
+/**
+ * Agent 间消息投递语义（21 号票）。
+ *
+ * 覆盖：kind 三档参数校验、request 的可达性判定与错误指引、escalate 沿派单边
+ * 解析、四种 UndeliveredReason、防循环三段式（TTL/预算/熔断）、任务线程冻结
+ * 执法、afterCompleted 收掉的接口债、成员身份不授予派活能力、
+ * request(approval) 与 submit_task 的分界。
+ */
+function addPeer(id: string, name: string): TaskAgentRef {
+  const ref: TaskAgentRef = { id, name, role: 'worker', state: 'sleeping', teamId: null, projectId: null };
+  dispatcher.agents.push(ref);
+  return ref;
+}
+
+describe('kind 三档：参数校验（21 号票）', () => {
+  it('默认 inform：只落日志，不投递、不唤醒——与本票之前的行为一致', async () => {
+    const task = await delegate();
+    const before = dispatcher.delivered.length;
+    const { event, delivery } = await service.postTaskMessage({
+      taskId: task.id,
+      text: '已读完需求，开始检索。',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+    });
+    assert.equal(event.payload.kind, 'inform');
+    assert.deepEqual(delivery, { attempted: false });
+    assert.equal(dispatcher.delivered.length, before, 'inform 不该触发任何新投递');
+  });
+
+  it('inform 给了 to / requestType / reason 会被拒绝——不能让人以为它们生效了', async () => {
+    const task = await delegate();
+    await assert.rejects(
+      service.postTaskMessage({
+        taskId: task.id,
+        text: 'x',
+        actor: 'agent:agt_w1',
+        agentId: 'agt_w1',
+        to: 'agt_w1',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_request');
+        return true;
+      },
+    );
+  });
+
+  it('request 缺 to 或 requestType 时报 invalid_request', async () => {
+    const task = await delegate();
+    await assert.rejects(
+      service.postTaskMessage({ taskId: task.id, text: 'x', actor: 'agent:agt_w1', agentId: 'agt_w1', kind: 'request' }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_request');
+        return true;
+      },
+    );
+    await assert.rejects(
+      service.postTaskMessage({
+        taskId: task.id,
+        text: 'x',
+        actor: 'agent:agt_w1',
+        agentId: 'agt_w1',
+        kind: 'request',
+        to: 'w1',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_request');
+        return true;
+      },
+    );
+  });
+
+  it('escalate 缺 reason 时报 invalid_request；给了 to 也报 invalid_request（收件人由内核解析）', async () => {
+    const task = await delegate();
+    await assert.rejects(
+      service.postTaskMessage({ taskId: task.id, text: 'x', actor: 'agent:agt_w1', agentId: 'agt_w1', kind: 'escalate' }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_request');
+        return true;
+      },
+    );
+    await assert.rejects(
+      service.postTaskMessage({
+        taskId: task.id,
+        text: 'x',
+        actor: 'agent:agt_w1',
+        agentId: 'agt_w1',
+        kind: 'escalate',
+        reason: 'blocked',
+        to: 'agt_w1',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_request');
+        return true;
+      },
+    );
+  });
+
+  it('request/escalate 只能由 Agent 发起，人的 actor 会被拒绝', async () => {
+    const task = await delegate();
+    await assert.rejects(
+      service.postTaskMessage({
+        taskId: task.id,
+        text: 'x',
+        actor: 'human',
+        kind: 'request',
+        to: 'w1',
+        requestType: 'question',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_request');
+        return true;
+      },
+    );
+  });
+});
+
+describe('kind: request（21 号票 §二：可达性判定）', () => {
+  it('共处一个协作空间的两个 Worker 之间直接 request 跑通，唤醒对方', async () => {
+    addPeer('agt_w2', 'w2');
+    const task = await delegate(); // w1 承接
+    const { space: peer } = await spaces.createConversationSpace({
+      title: 'w1 与 w2 的小队',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+
+    const before = dispatcher.delivered.length;
+    const { delivery } = await service.postTaskMessage({
+      taskId: task.id,
+      text: '这段接口你之前写过吗？',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+
+    if (!delivery.attempted) throw new Error('expected attempted');
+    if (!delivery.delivered) throw new Error(`expected delivered, got ${JSON.stringify(delivery)}`);
+    assert.equal(delivery.toAgentId, 'agt_w2');
+    assert.equal(delivery.viaSpaceId, peer.id);
+    assert.equal(dispatcher.delivered.length, before + 1);
+    const sent = dispatcher.delivered[dispatcher.delivered.length - 1]!;
+    assert.equal(sent.agentId, 'agt_w2');
+    assert.match(sent.text, /request/);
+    assert.match(sent.text, /这段接口你之前写过吗/);
+  });
+
+  it('to 也接受 `agent:<id>` 形态（Worker 从 get_task 读到的派单方就是这个形态）', async () => {
+    addPeer('agt_w2', 'w2');
+    const task = await delegate();
+    await spaces.createConversationSpace({
+      title: 'peer',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+    const { delivery } = await service.postTaskMessage({
+      taskId: task.id,
+      text: 'x',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'agent:agt_w2',
+      requestType: 'question',
+    });
+    if (!delivery.attempted || !delivery.delivered) throw new Error('expected delivered');
+    assert.equal(delivery.toAgentId, 'agt_w2');
+  });
+
+  it('不共处任何空间时报错，而不是静默不投；错误里给出「经派单方或拉进同一空间」的指引', async () => {
+    addPeer('agt_w2', 'w2');
+    const task = await delegate();
+    await assert.rejects(
+      service.postTaskMessage({
+        taskId: task.id,
+        text: 'x',
+        actor: 'agent:agt_w1',
+        agentId: 'agt_w1',
+        kind: 'request',
+        to: 'w2',
+        requestType: 'question',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'conflict');
+        assert.match(error.message, /经派单方|协作空间/);
+        return true;
+      },
+    );
+  });
+
+  it('收件人就是自己：same_member 报错', async () => {
+    const task = await delegate();
+    await assert.rejects(
+      service.postTaskMessage({
+        taskId: task.id,
+        text: 'x',
+        actor: 'agent:agt_w1',
+        agentId: 'agt_w1',
+        kind: 'request',
+        to: 'w1',
+        requestType: 'question',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'conflict');
+        return true;
+      },
+    );
+  });
+
+  it('recipient_undeliverable：收件人可达但此刻投不进去（停用/异常），报错且线程留下审计事件', async () => {
+    addPeer('agt_w2', 'w2');
+    const task = await delegate();
+    await spaces.createConversationSpace({
+      title: 'peer',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+    dispatcher.failNextSend = 'w2 已停用，消息不会唤醒它';
+    await assert.rejects(
+      service.postTaskMessage({
+        taskId: task.id,
+        text: 'x',
+        actor: 'agent:agt_w1',
+        agentId: 'agt_w1',
+        kind: 'request',
+        to: 'w2',
+        requestType: 'question',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'conflict');
+        assert.match(error.message, /w2 已停用/);
+        return true;
+      },
+    );
+    const undelivered = await eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.messageUndelivered],
+    });
+    assert.equal(undelivered.length, 1);
+    assert.equal(undelivered[0]!.payload.reason, 'recipient_undeliverable');
+  });
+});
+
+describe('kind: escalate（沿派单边解析，21 号票）', () => {
+  it('自动解析到派单方 Agent——发起者不需要知道它是谁', async () => {
+    addPeer('agt_mgr', 'manager');
+    const task = await delegate({ delegatedBy: 'agent:agt_mgr' });
+    const before = dispatcher.delivered.length;
+    const { delivery } = await service.postTaskMessage({
+      taskId: task.id,
+      text: '这活卡住了，缺一份配置文件。',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'escalate',
+      reason: 'blocked',
+    });
+    if (!delivery.attempted || !delivery.delivered) throw new Error('expected delivered');
+    assert.equal(delivery.toAgentId, 'agt_mgr');
+    assert.equal(dispatcher.delivered.length, before + 1);
+    const sent = dispatcher.delivered[dispatcher.delivered.length - 1]!;
+    assert.equal(sent.agentId, 'agt_mgr');
+    assert.match(sent.text, /escalate/);
+  });
+
+  it('escalate 不受空间约束——即使没有额外共处的空间，派单方与承接方恒共处任务线程本身', async () => {
+    addPeer('agt_mgr', 'manager');
+    const task = await delegate({ delegatedBy: 'agent:agt_mgr' });
+    const { delivery } = await service.postTaskMessage({
+      taskId: task.id,
+      text: 'x',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'escalate',
+      reason: 'timeout',
+    });
+    assert.equal(delivery.attempted, true);
+  });
+
+  it('解析不到 Agent（派单方是人）时转人，不静默丢弃', async () => {
+    const task = await delegate(); // delegatedBy 默认 'human'
+    const { delivery } = await service.postTaskMessage({
+      taskId: task.id,
+      text: '需要人来决定',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'escalate',
+      reason: 'conflict',
+    });
+    if (!delivery.attempted) throw new Error('expected attempted');
+    if (delivery.delivered) throw new Error('expected not delivered to an agent');
+    assert.equal(delivery.reason, 'escalated_to_human');
+
+    const notifications = await eventLog.query({
+      types: [NOTIFICATION_TASK_EVENT_TYPES.messageEscalated],
+      taskId: task.id,
+    });
+    assert.equal(notifications.length, 1);
+    const undelivered = await eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.messageUndelivered],
+    });
+    assert.equal(undelivered.length, 1);
+    assert.equal(undelivered[0]!.payload.reason, 'escalated_to_human');
+  });
+
+  it('发起者本身就是派单方时也转人——06 号票 Leader 层落地前没有更上一级可去', async () => {
+    addPeer('agt_mgr', 'manager');
+    const task = await delegate({ delegatedBy: 'agent:agt_mgr' });
+    const { delivery } = await service.postTaskMessage({
+      taskId: task.id,
+      text: '我自己缺一个决定',
+      actor: 'agent:agt_mgr',
+      agentId: 'agt_mgr',
+      kind: 'escalate',
+      reason: 'conflict',
+    });
+    if (!delivery.attempted) throw new Error('expected attempted');
+    if (delivery.delivered) throw new Error('expected not delivered');
+    assert.equal(delivery.reason, 'escalated_to_human');
+  });
+});
+
+describe('防循环三段式（21 号票；推演 §3.4、§4.6）', () => {
+  it('状态推进（ack）把链深与无进展计数一并清零', async () => {
+    addPeer('agt_w2', 'w2');
+    const task = await delegate();
+    await spaces.createConversationSpace({
+      title: 'peer',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+    await service.postTaskMessage({
+      taskId: task.id,
+      text: 'q1',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    let fresh = await service.get(task.id);
+    assert.equal(fresh.chainDepth, 1);
+    assert.equal(fresh.noProgressCount, 1);
+
+    await service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    fresh = await service.get(task.id);
+    assert.equal(fresh.chainDepth, 0, '状态推进应清零链深');
+    assert.equal(fresh.noProgressCount, 0, '状态推进也应清零无进展预算');
+  });
+
+  it('人发起的消息重开因果链，但不清空无进展预算——两者的重置条件不同', async () => {
+    addPeer('agt_w2', 'w2');
+    const task = await delegate();
+    await spaces.createConversationSpace({
+      title: 'peer',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+    await service.postTaskMessage({
+      taskId: task.id,
+      text: 'q1',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    // 人插一句话（v1 尚无 CLI/REST 入口，这里直连内核 API——见 service.ts 的说明）
+    await service.postTaskMessage({ taskId: task.id, text: '人插一句', actor: 'human' });
+
+    const fresh = await service.get(task.id);
+    assert.equal(fresh.chainDepth, 0, '人发起的消息应清空链深');
+    assert.equal(fresh.noProgressCount, 1, '但不该清空无进展预算');
+  });
+
+  it('因果链 TTL：连续投递超过上限即熔断转人，不再投给原定收件人', async () => {
+    addPeer('agt_w2', 'w2');
+    const custom = createServiceWithLoopGuard({ maxChainDepth: 2, maxNoProgressMessages: 50 });
+    const task = await custom.delegate({ title: 'x', spec: 'y', assignee: 'w1', delegatedBy: 'human' });
+    await spaces.createConversationSpace({
+      title: 'peer',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+
+    const first = await custom.postTaskMessage({
+      taskId: task.id,
+      text: 'q1',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    if (!first.delivery.attempted || !first.delivery.delivered) throw new Error('第一条应正常投递');
+
+    const second = await custom.postTaskMessage({
+      taskId: task.id,
+      text: 'q2',
+      actor: 'agent:agt_w2',
+      agentId: 'agt_w2',
+      kind: 'request',
+      to: 'w1',
+      requestType: 'question',
+    });
+    if (!second.delivery.attempted || !second.delivery.delivered) throw new Error('第二条应正常投递');
+
+    const third = await custom.postTaskMessage({
+      taskId: task.id,
+      text: 'q3',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    if (!third.delivery.attempted) throw new Error('expected attempted');
+    if (third.delivery.delivered) throw new Error('第三条应撞上 TTL，不该投成');
+    assert.equal(third.delivery.reason, 'chain_ttl');
+    assert.equal(third.delivery.chainDepth, 3);
+
+    const notifications = await eventLog.query({
+      types: [NOTIFICATION_TASK_EVENT_TYPES.messageEscalated],
+      taskId: task.id,
+    });
+    assert.equal(notifications.length, 1);
+    const undelivered = await eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.messageUndelivered],
+    });
+    assert.equal(undelivered.length, 1);
+    assert.equal(undelivered[0]!.payload.reason, 'chain_ttl');
+  });
+
+  it('无进展预算：链深因人发起消息反复重置，但预算持续累积直至熔断', async () => {
+    addPeer('agt_w2', 'w2');
+    const custom = createServiceWithLoopGuard({ maxChainDepth: 2, maxNoProgressMessages: 4 });
+    const task = await custom.delegate({ title: 'x', spec: 'y', assignee: 'w1', delegatedBy: 'human' });
+    await spaces.createConversationSpace({
+      title: 'peer',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+
+    // 连续 5 次：request → 人插一句重开链深（不清预算）。链深因此稳定停在 1，
+    // 从不撞上 maxChainDepth=2；但无进展预算每次都 +1，第 5 次（5 > 4）熔断。
+    for (let i = 0; i < 5; i += 1) {
+      const { delivery } = await custom.postTaskMessage({
+        taskId: task.id,
+        text: `q${i}`,
+        actor: 'agent:agt_w1',
+        agentId: 'agt_w1',
+        kind: 'request',
+        to: 'w2',
+        requestType: 'question',
+      });
+      if (i < 4) {
+        if (!delivery.attempted || !delivery.delivered) {
+          throw new Error(`第 ${i + 1} 次应正常投递，实得 ${JSON.stringify(delivery)}`);
+        }
+        assert.equal(delivery.chainDepth, 1, '每次都在人插话后重开，链深应稳定为 1');
+        await custom.postTaskMessage({ taskId: task.id, text: '人插一句', actor: 'human' });
+      } else {
+        if (!delivery.attempted) throw new Error('expected attempted');
+        if (delivery.delivered) throw new Error('第 5 次应撞上无进展预算，不该投成');
+        assert.equal(delivery.reason, 'no_progress_budget');
+        assert.equal(delivery.noProgressCount, 5);
+      }
+    }
+  });
+
+  it('TTL 先判、预算后判：两者同时撞上时报 chain_ttl（更接近根因）', async () => {
+    addPeer('agt_w2', 'w2');
+    const custom = createServiceWithLoopGuard({ maxChainDepth: 2, maxNoProgressMessages: 2 });
+    const task = await custom.delegate({ title: 'x', spec: 'y', assignee: 'w1', delegatedBy: 'human' });
+    await spaces.createConversationSpace({
+      title: 'peer',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+    await custom.postTaskMessage({
+      taskId: task.id,
+      text: 'q1',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    await custom.postTaskMessage({
+      taskId: task.id,
+      text: 'q2',
+      actor: 'agent:agt_w2',
+      agentId: 'agt_w2',
+      kind: 'request',
+      to: 'w1',
+      requestType: 'question',
+    });
+    const { delivery } = await custom.postTaskMessage({
+      taskId: task.id,
+      text: 'q3',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    if (!delivery.attempted) throw new Error('expected attempted');
+    if (delivery.delivered) throw new Error('expected breach');
+    assert.equal(delivery.chainDepth, 3);
+    assert.equal(delivery.noProgressCount, 3);
+    assert.equal(delivery.reason, 'chain_ttl', '两个上限同时撞上时应报更接近根因的 chain_ttl');
+  });
+
+  /**
+   * 链深按"对话对象"区分，不是按任务整体池化（收口复核提的问题：per-任务列
+   * 与"消息带链深度"这条因果链概念之间有一层需要澄清的差别）。
+   *
+   * 反例场景：Worker 依次问两个互不相关的 peer 各一句话——这是正常的并行协作，
+   * 不是打转。如果链深按任务整体累加，第二问就会被错记成"链深 2"，无端逼近
+   * 熔断；这里验证它们各自都记成链深 1。
+   */
+  it('依次问两个不相关的 peer：链深不该互相污染，各自都是链深 1', async () => {
+    addPeer('agt_w2', 'w2');
+    addPeer('agt_w3', 'w3');
+    const task = await delegate(); // w1 承接
+    await spaces.createConversationSpace({
+      title: 'w1 与 w2',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+    await spaces.createConversationSpace({
+      title: 'w1 与 w3',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w3' }],
+    });
+
+    const toW2 = await service.postTaskMessage({
+      taskId: task.id,
+      text: '问 w2 一件事',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    if (!toW2.delivery.attempted || !toW2.delivery.delivered) throw new Error('expected delivered');
+    assert.equal(toW2.delivery.chainDepth, 1);
+
+    const toW3 = await service.postTaskMessage({
+      taskId: task.id,
+      text: '问 w3 一件不相关的事',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w3',
+      requestType: 'question',
+    });
+    if (!toW3.delivery.attempted || !toW3.delivery.delivered) throw new Error('expected delivered');
+    assert.equal(
+      toW3.delivery.chainDepth,
+      1,
+      '换了不相关的对话对象，链深应当从 1 重新算起，不是接着 w1↔w2 那条链累加成 2',
+    );
+
+    // 但无进展预算仍按任务整体累加——它是这类"多方同时都有点动静"场景的后备防线
+    assert.equal(toW3.delivery.noProgressCount, 2);
+
+    // 回到与 w2 的对话：链深重新从 1 算起（因为上一次记的对话对象是 w1-w3）
+    const backToW2 = await service.postTaskMessage({
+      taskId: task.id,
+      text: '继续问 w2',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    if (!backToW2.delivery.attempted || !backToW2.delivery.delivered) throw new Error('expected delivered');
+    assert.equal(backToW2.delivery.chainDepth, 1);
+  });
+});
+
+describe('任务线程投递前执法空间冻结（收掉 24 号票留下的接口债）', () => {
+  it('任务收尾后，投递即时失效——含 inform，不止是 request/escalate', async () => {
+    const task = await delegate();
+    // 冻结前：inform 正常落库
+    await service.postTaskMessage({ taskId: task.id, text: '开工了', actor: 'agent:agt_w1', agentId: 'agt_w1' });
+
+    await service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    fs.writeFileSync(taskDirLayout(task.dir).result, '状态：SUCCESS\n\n干完了。', 'utf8');
+    await service.submit({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    await service.accept({ taskId: task.id, actor: 'human' });
+    assert.equal((await service.get(task.id)).status, 'completed');
+
+    await assert.rejects(
+      service.postTaskMessage({ taskId: task.id, text: '还能说话吗', actor: 'agent:agt_w1', agentId: 'agt_w1' }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'conflict');
+        assert.match(error.message, /冻结/);
+        return true;
+      },
+    );
+  });
+});
+
+describe('afterCompleted 遵守会话冻结（收掉 24 号票留下的接口债）', () => {
+  async function setupCompletableTask(): Promise<{ conversationId: string; taskId: string }> {
+    addPeer('agt_mgr', 'manager');
+    const conversation = await service.createConversation({ title: '聊聊', createdBy: 'agent:agt_mgr' });
+    const task = await delegate({ delegatedBy: 'agent:agt_mgr', conversationId: conversation.id });
+    await service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    fs.writeFileSync(taskDirLayout(task.dir).result, '状态：SUCCESS\n\n干完了。', 'utf8');
+    await service.submit({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    return { conversationId: conversation.id, taskId: task.id };
+  }
+
+  it('会话未冻结：验收方通过后在人机频道收到完工报告', async () => {
+    const { taskId } = await setupCompletableTask();
+    const before = dispatcher.delivered.filter((d) => d.agentId === 'agt_mgr').length;
+    await service.accept({ taskId, actor: 'agent:agt_mgr', agentId: 'agt_mgr' });
+    const after = dispatcher.delivered.filter((d) => d.agentId === 'agt_mgr').length;
+    assert.equal(after, before + 1, '验收方应额外收到一条完工报告');
+    assert.match(dispatcher.delivered[dispatcher.delivered.length - 1]!.text, /已关单/);
+  });
+
+  it('会话已冻结：验收方不再收到完工报告，但会话线程仍留下"任务已完成"的事件（历史可读）', async () => {
+    const { conversationId, taskId } = await setupCompletableTask();
+    await spaces.freeze({ spaceRef: `conversation:${conversationId}`, actor: 'human' });
+
+    const before = dispatcher.delivered.filter((d) => d.agentId === 'agt_mgr').length;
+    await service.accept({ taskId, actor: 'agent:agt_mgr', agentId: 'agt_mgr' });
+    const after = dispatcher.delivered.filter((d) => d.agentId === 'agt_mgr').length;
+    assert.equal(after, before, '会话已冻结，验收方不该再收到完工报告直投');
+
+    const completedEvents = await eventLog.query({
+      conversationId,
+      types: [CONVERSATION_EVENT_TYPES.taskCompleted],
+    });
+    assert.equal(completedEvents.length, 1, '会话线程仍应留下"任务已完成"的事件');
+  });
+});
+
+describe('共处一个空间只给通信能力，不给派活能力（21 号票语境下的回归锁）', () => {
+  it('两个 Worker 之间的 request 跑通之后，Worker 的工具面依然没有 delegate_task', async () => {
+    addPeer('agt_w2', 'w2');
+    const task = await delegate();
+    await spaces.createConversationSpace({
+      title: 'peer',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+    const { delivery } = await service.postTaskMessage({
+      taskId: task.id,
+      text: '帮我看看这个',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    if (!delivery.attempted || !delivery.delivered) throw new Error('通信必须先跑通，否则下面的断言没有意义');
+
+    // 共处空间不影响"派活"这条本来就存在、也本来就不受空间约束的能力——
+    // 派活是否可行由 delegate_task 自己的规则决定，与空间成员身份无关。
+    const secondTask = await service.delegate({
+      title: '另一件事',
+      spec: 's',
+      assignee: 'w2',
+      delegatedBy: 'agent:agt_w1',
+    });
+    assert.equal(secondTask.assigneeAgentId, 'agt_w2');
+
+    // 但 Worker 的 MCP 工具面永远没有 delegate_task——分权靠"没注册"，
+    // 与它此刻共处哪些空间毫无关系。
+    assert.ok(!toolsForRole('worker').includes('delegate_task'));
+  });
+});
+
+describe('request(approval) 与 submit_task 的语义分界（推演 §4.4 的真实风险）', () => {
+  it('request(approval) 从不改变任务状态——即使被当成"提交"误用', async () => {
+    addPeer('agt_mgr', 'manager');
+    const task = await delegate({ delegatedBy: 'agent:agt_mgr' });
+    await service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    assert.equal((await service.get(task.id)).status, 'in_progress');
+    // ack 本身就是一次状态迁移；下面要断言的是"这条 request(approval) 没有*再*
+    // 产生一次"，所以先记下此刻已有几条，用变化量而不是绝对数判断。
+    const statusChangesBefore = await eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.statusChanged],
+    });
+
+    const { delivery } = await service.postTaskMessage({
+      taskId: task.id,
+      text: '这活我做完了，方案 A 还是方案 B？',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'manager',
+      requestType: 'approval',
+    });
+    if (!delivery.attempted || !delivery.delivered) throw new Error('expected delivered');
+
+    const after = await service.get(task.id);
+    assert.equal(after.status, 'in_progress', 'request(approval) 绝不能推进任务状态');
+    assert.equal(after.resultStatus, null, '也绝不能带出一个结构化结果');
+
+    const statusChangesAfter = await eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.statusChanged],
+    });
+    assert.equal(
+      statusChangesAfter.length,
+      statusChangesBefore.length,
+      'request(approval) 不该产生任何新的状态迁移事件',
+    );
+    const submissions = await eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.resultSubmitted, TASK_EVENT_TYPES.reviewRequested],
+    });
+    assert.equal(submissions.length, 0, 'request(approval) 不该被内核当成提交或验收请求处理');
+
+    const sent = dispatcher.delivered[dispatcher.delivered.length - 1]!;
+    assert.match(sent.text, /不是请你验收/, '投给收件人的正文要把 approval 与验收的分界讲清楚');
   });
 });

@@ -555,6 +555,46 @@ describe('通用工具：list_tasks / read_thread / send_message', () => {
     assert.equal(thread.length, 1);
     assert.equal(thread[0]!.payload.text, '优先做前两条。');
   });
+
+  /**
+   * 21 号票：kind 只在 taskId 一路生效；conversationId 一路的投递规则是既有的
+   * `deliver ?? !isAgentSpeaking`，与 kind 无关——给了 kind 等参数必须报错，
+   * 不能静默忽略（本项目红线）。
+   */
+  it('kind 在 taskId 一路生效；conversationId 一路给了 kind 会被拒绝而不是静默忽略', async () => {
+    const client = await connect(manager.token);
+    const task = await delegateViaTool(client);
+    // delegate_task 本身已经投过一次派单消息，下面要断言的是"这次 request
+    // 又多投了一次"，所以先记下此刻的投递数，用变化量而不是绝对数判断。
+    const deliveredBefore = env.delivered.filter((d) => d.agentId === worker.id).length;
+    const result = await client.callTool({
+      name: 'send_message',
+      arguments: {
+        taskId: task.id,
+        text: '这个决定需要你拍板：要不要提前发布？',
+        kind: 'request',
+        to: worker.name,
+        requestType: 'approval',
+      },
+    });
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.equal(
+      env.delivered.filter((d) => d.agentId === worker.id).length,
+      deliveredBefore + 1,
+      'Manager 的 request 应当真的多投递一次给 Worker',
+    );
+
+    const conversation = await env.taskService.createConversation({
+      title: '人机频道',
+      participants: ['human', `agent:${manager.id}`],
+    });
+    const rejected = await client.callTool({
+      name: 'send_message',
+      arguments: { conversationId: conversation.id, text: 'x', kind: 'inform' },
+    });
+    assert.equal(rejected.isError, true);
+    assert.match(textOf(rejected), /invalid_request/);
+  });
 });
 
 describe('人机频道与"聊两句不生成任务" (SPEC §4)', () => {

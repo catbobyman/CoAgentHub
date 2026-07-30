@@ -31,13 +31,15 @@ interface TaskRow {
   result_summary: string | null;
   revision_count: number | string;
   last_note: string | null;
+  chain_depth: number | string;
+  no_progress_count: number | string;
   created_at: Date | string;
   updated_at: Date | string;
 }
 
 const COLUMNS = `id, title, status, dir, delegated_by, assignee_agent_id, team_id, project_id,
        requires_human_acceptance, result_status, result_summary, revision_count, last_note,
-       created_at, updated_at`;
+       chain_depth, no_progress_count, created_at, updated_at`;
 
 const toIso = (value: Date | string): string =>
   value instanceof Date ? value.toISOString() : new Date(value).toISOString();
@@ -57,6 +59,8 @@ function toRecord(row: TaskRow): TaskRecord {
     resultSummary: row.result_summary,
     revisionCount: Number(row.revision_count),
     lastNote: row.last_note,
+    chainDepth: Number(row.chain_depth),
+    noProgressCount: Number(row.no_progress_count),
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
@@ -162,6 +166,11 @@ export class TaskStore {
    *
    * 返回 null 表示"行还在，但状态已经不是期望的那个了"——调用方据此报 conflict。
    * 这是并发下唯一可靠的做法：先 SELECT 判断再 UPDATE 之间总有窗口。
+   *
+   * **顺带把防循环三段式的两个计数清零**（21 号票）：`transition` 就是"状态推进"
+   * 的唯一实现，票上"因果链 TTL 与无进展预算均被任何状态推进重置"落在这一处即可，
+   * 不必在每个调用点各记一次——那样迟早会漏一个触发器忘记清零。`chain_peer_key`
+   * 一并清空：状态真的推进了，无论上一次链深是跟谁积累的都该整体清零。
    */
   async transition(
     id: string,
@@ -169,7 +178,13 @@ export class TaskStore {
     to: TaskStatus,
     patch: TransitionPatch = {},
   ): Promise<TaskRecord | null> {
-    const sets: string[] = ['status = $3', 'updated_at = now()'];
+    const sets: string[] = [
+      'status = $3',
+      'updated_at = now()',
+      'chain_depth = 0',
+      'no_progress_count = 0',
+      'chain_peer_key = NULL',
+    ];
     const params: unknown[] = [id, expected, to];
     const bind = (value: unknown): string => {
       params.push(value);
@@ -188,6 +203,59 @@ export class TaskStore {
       params,
     );
     return rows.length > 0 ? toRecord(rows[0]!) : null;
+  }
+
+  /**
+   * 因果链 TTL + 无进展预算，原子自增（21 号票）。
+   *
+   * **一条 `UPDATE` 就是全部实现**：不读旧值、不在应用层算"+1"，天然免疫并发下
+   * 的丢失更新——本项目严禁用带 limit 的列表扫描去数（见类注释），这是它的
+   * 正面替代方案。返回值是自增**之后**的计数，调用方（TaskService）拿它去过
+   * `evaluateLoopGuard` 纯函数。
+   *
+   * `pairKey` 是这一跳投递的"对话对象"键（见 loop-guard.ts 的 {@link chainPeerKey}）：
+   * 与上一次记的不是同一对时，先把链深重置到 1 再继续，而不是接着累加——
+   * 否则同一任务上两条互不相关的对话会共享一个计数，误伤正常的多方协作。
+   * `no_progress_count` 不受这条影响，始终按任务整体自增（票面定案：per-任务）。
+   */
+  async bumpLoopCounters(
+    id: string,
+    pairKey: string,
+  ): Promise<{ chainDepth: number; noProgressCount: number }> {
+    const { rows } = await this.db.query<{ chain_depth: number | string; no_progress_count: number | string }>(
+      `UPDATE tasks
+          SET chain_depth = CASE
+                WHEN chain_peer_key IS DISTINCT FROM $2 THEN 1
+                ELSE chain_depth + 1
+              END,
+              no_progress_count = no_progress_count + 1,
+              chain_peer_key = $2,
+              updated_at = now()
+        WHERE id = $1
+        RETURNING chain_depth, no_progress_count`,
+      [id, pairKey],
+    );
+    if (rows.length === 0) {
+      throw new CoagentError('task_not_found', `找不到任务 "${id}"`, { details: { taskId: id } });
+    }
+    return {
+      chainDepth: Number(rows[0]!.chain_depth),
+      noProgressCount: Number(rows[0]!.no_progress_count),
+    };
+  }
+
+  /**
+   * 人发起消息时重开因果链（只清链深与对话对象，**不清无进展预算**）。
+   *
+   * 两者的重置条件刻意不同（推演 §3.4、§4.6）：无进展预算只应被"任务真的动了"
+   * 清零，否则人偶尔插一句无关的话就会连带把预算也免单，预算就形同虚设——
+   * 拦不住"每次都靠一次轻量重置反复重开新链，任务却始终不动"的慢速振荡。
+   */
+  async resetChainDepth(id: string): Promise<void> {
+    await this.db.query(
+      'UPDATE tasks SET chain_depth = 0, chain_peer_key = NULL, updated_at = now() WHERE id = $1',
+      [id],
+    );
   }
 
   /**

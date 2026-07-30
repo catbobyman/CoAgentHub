@@ -280,6 +280,12 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       tasksRoot: config.paths.tasks,
       agents: supervisor,
       spaces: spaceService,
+      // 防循环三段式的两个上限（21 号票），来自 shared/config.ts（可配置，
+      // 且启动时已校验 maxNoProgressMessages > maxChainDepth）。
+      loopGuard: {
+        maxChainDepth: config.agents.maxChainDepth,
+        maxNoProgressMessages: config.agents.maxNoProgressMessages,
+      },
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('任务服务出错', error),
     });

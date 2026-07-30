@@ -4,8 +4,10 @@ import { CoagentError } from '../../shared/errors.js';
 import { actorForAgent } from '../events/types.js';
 import { TASK_STATUSES } from '../tasks/state-machine.js';
 import { taskDirLayout } from '../tasks/directory.js';
+import { ESCALATE_REASONS, MESSAGE_KINDS, REQUEST_TYPES } from '../tasks/types.js';
 import type { ConversationRecord } from '../conversations/store.js';
 import {
+  describeMessageDelivery,
   describeTaskForTool,
   guard,
   idempotencyArg,
@@ -176,17 +178,44 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
     {
       title: '发消息',
       description:
-        '说一句话。传 conversationId → 说给人机频道里的人；传 taskId → 说给任务线程里的 Worker。' +
-        '两个都不传时，若你名下只有一条会话就默认说给它。' +
-        '**需求不清楚时用它把问题问回去，不要自己替人拍板。**',
+        '说一句话。传 conversationId → 说给人机频道里的人；传 taskId → 说给任务线程' +
+        '（**kind 只在这一路生效**，见下）。两个都不传时，若你名下只有一条会话就默认说给它。' +
+        '**需求不清楚时用它把问题问回去，不要自己替人拍板。**\n' +
+        '任务线程上的 kind 决定投不投、唤不唤醒——与消息内容无关：\n' +
+        '- inform（默认）：纯进度播报，不投递、不唤醒任何人。\n' +
+        '- request：向 to 指定的收件人提问/请它决定/请它拍板/请它做一件事，会唤醒对方，' +
+        '收件人不必是这个任务的参与者，共处一个协作空间即可。' +
+        '**approval 是请对方为一个决定拍板，不是请对方验收成果**——验收走 accept_result/request_revision。\n' +
+        '- escalate：够不着该找的人时用，内核沿派单边解析收件人；解析不到转人。',
       inputSchema: {
         text: z.string().min(1).max(100_000).describe('消息正文'),
         conversationId: z.string().min(1).max(128).optional().describe('说给这条会话（人机频道）'),
         taskId: z.string().min(1).max(128).optional().describe('说给这个任务的线程'),
+        kind: z
+          .enum(MESSAGE_KINDS)
+          .optional()
+          .describe(
+            '仅 taskId 一路生效：inform（默认，不投递）/ request（唤醒 to）/ ' +
+              'escalate（唤醒沿派单边解析出的人）',
+          ),
+        to: z
+          .string()
+          .min(1)
+          .max(300)
+          .optional()
+          .describe('kind: request 必填，收件人（Agent id 或名称，也接受 agent:<id> 形态）'),
+        requestType: z
+          .enum(REQUEST_TYPES)
+          .optional()
+          .describe('kind: request 必填的子类型：question / decision / approval / action'),
+        reason: z
+          .enum(ESCALATE_REASONS)
+          .optional()
+          .describe('kind: escalate 必填的子类型：blocked / risk / conflict / timeout / loop'),
         idempotencyKey: idempotencyArg,
       },
     },
-    async ({ text, conversationId, taskId, idempotencyKey }) =>
+    async ({ text, conversationId, taskId, kind, to, requestType, reason, idempotencyKey }) =>
       guard(async () => {
         if (taskId && conversationId) {
           throw new CoagentError(
@@ -196,14 +225,28 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
         }
         if (taskId) {
           const task = await ctx.taskService.get(taskId);
-          await ctx.taskService.postTaskMessage({
+          const { delivery } = await ctx.taskService.postTaskMessage({
             taskId: task.id,
             text,
             actor,
             agentId: ctx.agent.id,
+            ...(kind !== undefined ? { kind } : {}),
+            ...(to !== undefined ? { to } : {}),
+            ...(requestType !== undefined ? { requestType } : {}),
+            ...(reason !== undefined ? { reason } : {}),
             idempotencyKey: idempotencyKey ?? null,
           });
-          return ok(`消息已发到任务 ${task.id} 的线程。`);
+          return ok(`消息已发到任务 ${task.id} 的线程。${describeMessageDelivery(delivery)}`);
+        }
+        if (kind !== undefined || to !== undefined || requestType !== undefined || reason !== undefined) {
+          // 会话频道现有的投递规则（人说话投递、Agent 说话默认不投）是独立定案的
+          // 一套（21 号票推演 §5.3：本票不覆盖会话频道），kind 等参数在这里没有
+          // 实现——给了却静默忽略正是本项目红线，所以直接报错说清楚。
+          throw new CoagentError(
+            'invalid_request',
+            'kind / to / requestType / reason 只在 taskId 一路生效；会话频道（conversationId）' +
+              '的投递规则是人说话投递、Agent 说话默认不投，与 kind 无关，请不要传这些参数。',
+          );
         }
         const conversation = await resolveConversation(ctx, conversationId);
         await ctx.taskService.postConversationMessage({

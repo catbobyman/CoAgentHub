@@ -6,7 +6,7 @@ import { renderTaskBriefing } from '../prompts/dispatch.js';
 import type { ProjectService } from '../projects/service.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import type { TaskService } from '../tasks/service.js';
-import type { TaskRecord } from '../tasks/types.js';
+import type { MessageDeliveryOutcome, TaskRecord } from '../tasks/types.js';
 import type { AgentRecord } from '../agents/types.js';
 // 只取类型，`import type` 在编译后被完全擦除，因此与 manager-tools 之间不构成运行时循环。
 import type { AgentLifecyclePort } from './manager-tools.js';
@@ -156,6 +156,33 @@ const clip = (text: string, limit = 600): string =>
 
 const str = (value: unknown): string =>
   value === undefined || value === null ? '' : String(value);
+
+/**
+ * 把 `postTaskMessage` 的投递结果翻译成一句给模型看的话（21 号票）。
+ *
+ * Worker 面与派单方面共用一份：kind 的四种收尾（不投递 / 投成 / 撞熔断转人 /
+ * escalate 解析不到人转人）分叉写两遍的话，措辞迟早不一致，而模型据此判断
+ * "对方到底收到了没有"，含糊的措辞会让它反复重发。
+ *
+ * `recipient_undeliverable` 不在这里处理——那一档由 `postTaskMessage` 直接
+ * throw，走的是 `fail()` 那条路，不会走到这个函数。
+ */
+export function describeMessageDelivery(delivery: MessageDeliveryOutcome): string {
+  if (!delivery.attempted) {
+    return '这是 inform，不投递也不唤醒任何人——只落了这条日志，人在 GUI/CLI 上看得见。';
+  }
+  if (delivery.delivered) {
+    return (
+      `已投递给 ${delivery.toAgentName}（经协作空间 ${delivery.viaSpaceId} 判定可达），` +
+      '它会被唤醒处理（正在忙的话会在这一回合结束后收到）。'
+    );
+  }
+  if (delivery.reason === 'escalated_to_human') {
+    return `内核沿派单边解析不到 Agent，已转人处理：${delivery.detail}`;
+  }
+  // chain_ttl / no_progress_budget：撞上防循环熔断
+  return `触发了防循环熔断（${delivery.reason}），已转人处理，不再投给原定收件人：${delivery.detail}`;
+}
 
 /**
  * 线程里的一条事件渲染成一行（`read_thread` 用）。
