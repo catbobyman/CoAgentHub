@@ -1000,6 +1000,76 @@ describe('防循环三段式（21 号票；推演 §3.4、§4.6）', () => {
     assert.equal(delivery.noProgressCount, 3);
     assert.equal(delivery.reason, 'chain_ttl', '两个上限同时撞上时应报更接近根因的 chain_ttl');
   });
+
+  /**
+   * 链深按"对话对象"区分，不是按任务整体池化（收口复核提的问题：per-任务列
+   * 与"消息带链深度"这条因果链概念之间有一层需要澄清的差别）。
+   *
+   * 反例场景：Worker 依次问两个互不相关的 peer 各一句话——这是正常的并行协作，
+   * 不是打转。如果链深按任务整体累加，第二问就会被错记成"链深 2"，无端逼近
+   * 熔断；这里验证它们各自都记成链深 1。
+   */
+  it('依次问两个不相关的 peer：链深不该互相污染，各自都是链深 1', async () => {
+    addPeer('agt_w2', 'w2');
+    addPeer('agt_w3', 'w3');
+    const task = await delegate(); // w1 承接
+    await spaces.createConversationSpace({
+      title: 'w1 与 w2',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w2' }],
+    });
+    await spaces.createConversationSpace({
+      title: 'w1 与 w3',
+      createdBy: 'agent:agt_w1',
+      origin: 'agent',
+      members: [{ type: 'agent', id: 'agt_w3' }],
+    });
+
+    const toW2 = await service.postTaskMessage({
+      taskId: task.id,
+      text: '问 w2 一件事',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    if (!toW2.delivery.attempted || !toW2.delivery.delivered) throw new Error('expected delivered');
+    assert.equal(toW2.delivery.chainDepth, 1);
+
+    const toW3 = await service.postTaskMessage({
+      taskId: task.id,
+      text: '问 w3 一件不相关的事',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w3',
+      requestType: 'question',
+    });
+    if (!toW3.delivery.attempted || !toW3.delivery.delivered) throw new Error('expected delivered');
+    assert.equal(
+      toW3.delivery.chainDepth,
+      1,
+      '换了不相关的对话对象，链深应当从 1 重新算起，不是接着 w1↔w2 那条链累加成 2',
+    );
+
+    // 但无进展预算仍按任务整体累加——它是这类"多方同时都有点动静"场景的后备防线
+    assert.equal(toW3.delivery.noProgressCount, 2);
+
+    // 回到与 w2 的对话：链深重新从 1 算起（因为上一次记的对话对象是 w1-w3）
+    const backToW2 = await service.postTaskMessage({
+      taskId: task.id,
+      text: '继续问 w2',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    if (!backToW2.delivery.attempted || !backToW2.delivery.delivered) throw new Error('expected delivered');
+    assert.equal(backToW2.delivery.chainDepth, 1);
+  });
 });
 
 describe('任务线程投递前执法空间冻结（收掉 24 号票留下的接口债）', () => {

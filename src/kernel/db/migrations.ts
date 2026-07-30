@@ -529,6 +529,21 @@ ON CONFLICT DO NOTHING;
 -- 否则"人偶尔插一句无关的话"就会连带把无进展预算也免单，预算就形同虚设。
 ALTER TABLE tasks ADD COLUMN chain_depth      INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN no_progress_count INTEGER NOT NULL DEFAULT 0;
+
+-- chain_peer_key：链深绑定的"对话对象"（内部字段，不出现在 TaskRecord/API 上）。
+--
+-- 无进展预算按票面定案是 per-任务（"per-任务连续计数"，字面明确），但因果链 TTL
+-- 描述的是"消息带链深度、被消息唤醒后发出的消息深度递增"——这是一条**因果链**
+-- 的概念，同一任务上"我问 A"与"我问 B"是两条互不相关的链，不该共享同一个计数。
+-- 若只按任务池化，Worker 依次问几个不相关的人一句话就会被错记成一条越来越深的链，
+-- 无端逼近熔断（假阳性），而这正是因果链 TTL 要避免误伤的那类正常协作。
+--
+-- 处置：记住"上一次是在跟谁（哪一对）对话"，对方变了就先把链深重置到 1 再继续，
+-- 对方不变（同一对真在来回）才继续累加——这样典型的"A/B 反复打转"仍然会被
+-- 正确地累计到熔断，只是不再被无关的第三方对话污染。
+-- 三方及以上同时互相打转的极端情形（A↔B 与 A↔C 同时交替进行）没有被这一层
+-- 单独兜住，但 no_progress_count（per-任务、不受此列影响）仍然是它的后备防线。
+ALTER TABLE tasks ADD COLUMN chain_peer_key TEXT;
 `,
   },
 ];

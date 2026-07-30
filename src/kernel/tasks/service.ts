@@ -55,6 +55,7 @@ import {
 } from './events.js';
 import {
   DEFAULT_LOOP_GUARD_SETTINGS,
+  chainPeerKey,
   evaluateLoopGuard,
   type LoopGuardSettings,
 } from './loop-guard.js';
@@ -857,6 +858,10 @@ export class TaskService {
    * 计数**先自增再判断**——即使这一次因为熔断没投给原定收件人，这次尝试本身
    * 仍然计入链深与无进展预算（它确实是一次"想推进"的尝试，不计入的话熔断
    * 本身就可能被绕开）。
+   *
+   * 链深按"对话对象"（`chainPeerKey`）区分——同一任务上"我问 A"与"我问 B"是
+   * 两条互不相关的链，不该共享一个计数（见 loop-guard.ts 的说明）。
+   * `no_progress_count` 不受这条影响，仍按任务整体累加（票面定案：per-任务）。
    */
   private async attemptLoopGuardedDelivery(
     task: TaskRecord,
@@ -871,7 +876,8 @@ export class TaskService {
       kindLabel: string;
     },
   ): Promise<MessageDeliveryOutcome> {
-    const bumped = await this.tasks.bumpLoopCounters(task.id);
+    const pairKey = chainPeerKey(input.senderAgentId, input.recipientAgentId);
+    const bumped = await this.tasks.bumpLoopCounters(task.id, pairKey);
     const verdict = evaluateLoopGuard(bumped, this.loopGuard);
     if (verdict.tripped) {
       const detail =
