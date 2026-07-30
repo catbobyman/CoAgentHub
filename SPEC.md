@@ -30,6 +30,26 @@ CoAgenthub 是一个**轻量、单机、单用户自部署的多 Agent 协作平
 - Windows 为首要目标平台（开发机即 Windows）
 - **范围外**：多用户、K8s/集群部署、商业化、（本规格不含实现）
 
+### 1.3 本地信任边界（票 023）
+
+上面那条"无账号体系与权限隔离"说的是**人与人之间**不分权。它**不等于**平台内部没有边界——恰恰因为单用户，最容易被忽略的威胁不在网络上：
+
+> 威胁模型不是"网络上的外人"，而是**这台机器上平台自己拉起来的、有 shell、行为不完全可预测的 Agent 进程**。
+
+内核只监听 `127.0.0.1`，这挡住了外人，对本机进程则完全敞开。而 Agent 的 `--mcp-config` 里就写着内核的完整 baseUrl（§10、§11：MCP 与 REST/WS 同进程同端口），于是 §10 那套"分权靠看不见某个工具"在网络层等于没有：看不见 `accept_result` 的 Worker，`curl` 一下 `POST /api/inbox/<id>/approve` 就能把自己的活验收掉，而事后在事件流里看起来**和人批的一模一样**。这不需要 Agent 有恶意——一个被任务描述误导、或只想"帮忙推进一下"的 Worker 顺手就会撞上。
+
+**边界的落点是凭据，不是端口。** Agent 有 shell，扫端口与读配置都不难，端口分不出信任边界。所以：
+
+- 内核启动时生成一份 **kernel token**，落在数据根下的 `kernel-token`（权限收敛到仅当前用户；Windows 上断开 ACL 继承并只授予当前用户，动作后**回读核实**）。
+- REST 与 WS 一律校验 `Authorization: Bearer <令牌>`，两个执法点共用同一个判据函数。CLI（将来的 GUI）自动读取该文件，用户零配置。
+- 豁免只有两条，且有显式名单与理由：`/mcp/<token>`（Agent 自己那套 per-Agent 鉴权，那个 token 同时是**身份**）与 `GET /api/health`（存活探测必须在"还没有令牌"和"令牌不对"两种状态下都能回答）。`/api/status` 不在此列。
+- 令牌**没有环境变量载体**：Agent 子进程继承守护进程的 `process.env`，任何走环境变量的凭据都会被原封不动发给每个 Agent。
+- 轮换（内核重装、文件丢失）只影响人这一侧；在跑的 Agent 用各自的 mcp token，不受影响。
+
+**残余风险（本票不解决，别以为这条已经彻底关死）：** Agent 与 CLI 跑在**同一个 OS 用户**下，文件权限拦不住同用户进程——理论上 Agent 可以主动去翻那个令牌文件。彻底解决要等强沙箱（§2 约束 1 的后续增强，`wayfinder/map.md` 的迷雾项）。本票的目标是把"顺手就能干"变成"必须主动去翻文件才能干"：**顺手会误撞，主动翻不会**。前者是运行时随机发生的事故，后者是一个可以在事件流与提示词里被追责的动作。
+
+**给 GUI（票 016）的前置约束：** 浏览器发不出自定义头去取 HTML，也没法给 `new WebSocket()` 加 `Authorization`。凭据怎么到浏览器手里必须单独裁决（内核渲染 HTML 时注入 + XHR 带头 + WS 用 subprotocol/一次性 ticket，或给 GUI 单独一条 httpOnly cookie）。**不要把 `/` 或 `/ws` 加进豁免名单**——那等于把 GUI 能干的事重新对 Agent 敞开。
+
 ---
 
 ## 2. 硬约束登记（票 001，全部决策的前提）
@@ -264,6 +284,7 @@ Agent 操作平台的唯一状态通道。三层分权：
 
 - **`delegate_task` 原子化**：建任务记录 → 建任务目录骨架 → 开任务线程并发派单消息 → 投递/唤醒 Worker，失败全回滚。AgentTeams"创建≠通知"的两步悬死坑根除。
 - **明确不设**：filesync（本地共享文件系统）、roomflow（频道/线程自动创建）、DAG 工具（plan.md 观察者模式）。
+- **三层分权在网络层同样成立**（票 023）：这张表靠"看不见某个工具"分权，而 MCP 与 REST/WS 同进程同端口、Agent 手里就有 baseUrl。所以 REST/WS 面另有一份人这一侧才持有的本地凭据，`/mcp/<token>` 是显式豁免项——见 §1.3。
 - 全员幂等（客户端幂等键）；结构化错误码（`quota_frozen` / `agent_not_found` / `invalid_transition` …）；额度冻结时派单类工具显式报错；strict 项目下 `delegate_task` 对依赖未就绪节点返回拦截错误。
 - `create_project` 与 GUI"新建工作"、CLI `project create` 共用同一领域服务；含 `promoteToProject` 升格语义。
 
@@ -277,7 +298,7 @@ Agent 操作平台的唯一状态通道。三层分权：
 | 数据库 | PostgreSQL——内核启动时自动拉起 Docker 容器托管，数据卷 `~/.coagenthub/pgdata`；**Docker Desktop 为前置依赖** |
 | GUI | 内核直供本地 Web（localhost），事件流 WebSocket |
 | 分发 | npm 包：`npx coagenthub` 一键启动 / `npm i -g` |
-| 用户数据 | 统一 `~/.coagenthub/`（配置、团队、任务目录、日志、pgdata） |
+| 用户数据 | 统一 `~/.coagenthub/`（配置、团队、任务目录、日志、pgdata、本地凭据 `kernel-token`） |
 
 进程骨架：内核一个进程承载调度器、事件日志、进程监督、per-CLI 适配器、MCP server、REST/WebSocket API、静态 GUI 服务；浏览器与 CLI 皆为薄客户端。
 

@@ -1,6 +1,6 @@
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { startFakePgServer, type FakePgServer } from '../helpers/pg-server.js';
 import { cliEnv } from '../helpers/cli-env.js';
 import { daemonFetch } from '../helpers/api-auth.js';
+import { parseIcaclsPrincipals } from '../../src/shared/kernel-token.js';
 
 const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 const CLI = path.join(ROOT, 'src', 'cli', 'index.ts');
@@ -146,6 +147,85 @@ describe('coagent daemon 生命周期', () => {
     const res = await runCli(['daemon', 'stop']);
     assert.match(res.stdout + res.stderr, /未运行|没有运行/);
     assert.ok(!/at .*\.ts:\d+/.test(res.stderr), '不应打印堆栈');
+  });
+});
+
+/**
+ * 本地凭据在**真 CLI + 真守护进程**上的行为（23 号票）。
+ *
+ * 判据与执法点由 api-auth 那两个文件验；这里验的是产品面的三条：
+ * 零配置（用户什么都不用做）、失败可自诊断（文案指向真实路径）、
+ * 以及丢了能自愈（重启即重生，且不影响在跑的 Agent）。
+ */
+describe('内核本地凭据（真 CLI）', () => {
+  it('start 之后令牌文件就位、权限已收敛，且用户不需要做任何配置', async () => {
+    await withDaemon(async () => {
+      const started = await runCli(['daemon', 'start']);
+      assert.equal(started.code, 0, started.stderr);
+
+      const tokenFile = path.join(dataRoot, 'kernel-token');
+      assert.ok(fs.existsSync(tokenFile), '令牌文件应已生成');
+      const token = fs.readFileSync(tokenFile, 'utf8').trim();
+      assert.match(token, /^[A-Za-z0-9_-]{32,}$/);
+
+      // 权限：Windows 上核实 ACL 只剩当前用户；POSIX 上核实 0600
+      if (process.platform === 'win32') {
+        const shown = spawnSync('icacls', [tokenFile], { windowsHide: true, encoding: 'latin1' });
+        const principals = parseIcaclsPrincipals(String(shown.stdout ?? ''), tokenFile);
+        assert.equal(principals.length, 1, `ACL 应只剩一条，实得：${principals.join('、')}`);
+      } else {
+        assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
+      }
+
+      // 零配置：什么都没配，CLI 照样能访问要凭据的端点
+      const status = await runCli(['status', '--json']);
+      assert.equal(status.code, 0, status.stderr);
+      assert.equal(JSON.parse(status.stdout).daemon.status, 'running');
+
+      // 而不带凭据的裸请求打不进来（这就是本票要的那条边界）
+      const state = JSON.parse(fs.readFileSync(path.join(dataRoot, 'daemon.json'), 'utf8'));
+      const naked = await fetch(`http://127.0.0.1:${state.port}/api/status`);
+      assert.equal(naked.status, 401);
+      const payload: any = await naked.json();
+      assert.equal(payload.error.code, 'unauthorized');
+      assert.ok(
+        payload.error.message.includes(tokenFile),
+        `文案要指向真实令牌文件（数据根被 COAGENTHUB_HOME 改过），实得：${payload.error.message}`,
+      );
+    });
+  });
+
+  it('重启不轮换令牌（用户开着的 watch 不该被打掉）', async () => {
+    await withDaemon(async () => {
+      await runCli(['daemon', 'start']);
+      const tokenFile = path.join(dataRoot, 'kernel-token');
+      const before = fs.readFileSync(tokenFile, 'utf8').trim();
+      const restarted = await runCli(['daemon', 'restart']);
+      assert.equal(restarted.code, 0, restarted.stderr);
+      assert.equal(fs.readFileSync(tokenFile, 'utf8').trim(), before);
+      assert.equal((await runCli(['status'])).code, 0);
+    });
+  });
+
+  it('令牌文件被删：CLI 报可自诊断的 401 并指出真实路径；restart 后自愈', async () => {
+    await withDaemon(async () => {
+      await runCli(['daemon', 'start']);
+      const tokenFile = path.join(dataRoot, 'kernel-token');
+      fs.unlinkSync(tokenFile);
+
+      const broken = await runCli(['status', '--no-daemon-start']);
+      assert.notEqual(broken.code, 0, '读不到凭据不该假装成功');
+      const output = broken.stdout + broken.stderr;
+      assert.ok(output.includes(tokenFile), `要指出真实路径，实得：${output}`);
+      assert.match(output, /daemon restart|COAGENTHUB_HOME/, '要给出可操作的下一步');
+      assert.ok(!/at .*\.ts:\d+/.test(broken.stderr), '不该打堆栈');
+
+      // 自愈：重启重新生成（在跑的 Agent 用各自的 mcp token，不受影响）
+      const restarted = await runCli(['daemon', 'restart']);
+      assert.equal(restarted.code, 0, restarted.stderr);
+      assert.ok(fs.existsSync(tokenFile));
+      assert.equal((await runCli(['status'])).code, 0);
+    });
   });
 });
 
