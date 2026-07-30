@@ -155,7 +155,6 @@ export function registerWorkerTools(server: McpServer, ctx: WorkerToolContext): 
         return ok(`消息已发到任务 ${task.id} 的线程。${describeMessageDelivery(delivery)}`);
       }),
   );
-
 }
 
 /**

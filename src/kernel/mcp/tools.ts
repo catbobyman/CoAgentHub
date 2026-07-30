@@ -66,10 +66,16 @@ export const MANAGER_ROLE_TOOLS = [
 /**
  * 三层分权的**唯一真相**：角色 → （工具清单，注册函数）。
  *
- * 清单与注册从同一行派生，是因为它们分开写就一定会分叉，而分叉的症状只在运行时
- * 出现——"列表里说有、实际没注册"表现为某个角色的 Agent 静静地少了一个能力，
- * 不报任何错。05→06 这一版尤其危险：Leader 的形状从"Manager 的子集"变成了
- * "另一种形状"（多了承接方那一对），靠两个布尔集合判断已经表达不了它。
+ * 一行一角色，是为了让"清单"与"注册"在阅读时贴在一起，改一个必然看见另一个。
+ * **但这只是让分叉难发生，不是让它不可能**：这一行配的是一个数组加一个独立的
+ * 函数，没有任何东西在类型上阻止 `LEADER_MCP_TOOLS` 多出一个
+ * `registerLeaderTools` 从不注册的名字。真正的执法者是
+ * `manager-delegation.test.ts` 里那条"打真 MCP 端点 listTools，三层逐层与清单
+ * 逐字对齐"的测试——分叉的症状只在运行时出现（某个角色的 Agent 静静地少了一个
+ * 能力，不报任何错），所以它必须由一条真的连上去问一遍的测试兜住。
+ *
+ * 05→06 这一版尤其容易分叉：Leader 的形状从"Manager 的子集"变成了"另一种形状"
+ * （多了承接方那一对），靠两个布尔集合判断已经表达不了它。
  */
 const ROLE_TOOLING: ReadonlyMap<
   string,
@@ -97,7 +103,7 @@ export function toolsForRole(role: string): readonly string[] {
   return (ROLE_TOOLING.get(role) ?? FALLBACK_TOOLING).tools;
 }
 
-/** 按角色注册工具。与 {@link toolsForRole} 共用同一张表，不可能分叉。 */
+/** 按角色注册工具。与 {@link toolsForRole} 共用同一张表（分叉由测试兜住，见上）。 */
 export function registerToolsForRole(server: McpServer, ctx: ToolContext): void {
   (ROLE_TOOLING.get(ctx.agent.role) ?? FALLBACK_TOOLING).register(server, ctx);
 }

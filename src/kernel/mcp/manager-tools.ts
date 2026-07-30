@@ -22,6 +22,18 @@ import { guard, ok, type ToolContext } from './tool-kit.js';
  * 新 Worker 的话，"当前有几个进程在烧额度"就不再有单一负责人（SPEC §2 约束 2：
  * 额度按账号共享，并发扇出可让全队同时停摆）。
  *
+ * ## 对 SPEC 的一处补齐：`spawn_worker` 也能起 Leader（06 号票）
+ *
+ * §5 的字面是"Manager 可从既有模板自主实例化/休眠 **Worker**"。但 §5 同时要求
+ * "有 Leader 的团队，Manager 把活派给 Leader"，而团队模板里的 leader 成员位起初
+ * 是没有实例的——Manager 若起不出 Leader，那条规矩就永远触发不了：它眼前只有
+ * 一队 Worker，只能自己直接派，也就是**规格自己把不越级堵死了**。
+ *
+ * 所以这里放行 leader 成员位，但**只经模板那条路**（手写身份分支仍写死
+ * `role: 'worker'`）：Leader 是团队的组织结构，它该跟团队一起被人看见、被 git
+ * 管起来。"建新团队 / 加新成员"依然必须经 `request_human`，那一条没有松动。
+ * 一个团队只能有一个活着的 Leader，执法在迁移 009 的唯一索引上。
+ *
  * ## 这一组**不做**的事，以及为什么
  *
  * - **没有 `disable_agent` / `enable_agent`**。停用是人对 Agent 的一道闸门
@@ -125,16 +137,20 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
   server.registerTool(
     'spawn_worker',
     {
-      title: '起一个 Worker',
+      title: '按模板起一个团队成员（Worker 或 Leader）',
       description:
-        '注册并拉起一个新的 Worker Agent。**先用 `list_agents` 看看现有的够不够用**——' +
-        '每多一个常驻 Worker 就多一份订阅额度消耗，而额度是全队共享的。' +
+        '注册并拉起一个新的 Agent。**先用 `list_agents` 看看现有的够不够用**——' +
+        '每多一个常驻进程就多一份订阅额度消耗，而额度是全队共享的。' +
         '\n\n**两条路，优先走模板那条：**' +
         '\n1. **按团队模板实例化（推荐）**：给 `team` + `member`，内核照 `team.yaml` 取厂商、' +
-        '模型与身份提示词（`prompts/<成员>.md`）把它起出来。这些文件是**人维护的资产**——' +
+        '模型、**角色**与身份提示词（`prompts/<成员>.md`）把它起出来。这些文件是**人维护的资产**——' +
         '人改了提示词，下次重起的它就是新版本。名字默认 `<团队>-<成员>`。' +
+        '\n   **模板里角色是 leader 的成员位，这条路会把 Team Leader 起出来**：' +
+        '一个团队要开工而它的 Leader 还没实例化时，先起 Leader，再把整块活派给它，' +
+        '由它在团队内部拆解与分派。一个团队只能有一个活着的 Leader。' +
         '\n2. **手写身份起一个通用 Worker**：给 `name`（+ 可选 `vendor` / `prompt`）。' +
-        '这份身份只活在这一个 Agent 上，人在文件里看不到它。临时活才用这条。' +
+        '这份身份只活在这一个 Agent 上，人在文件里看不到它，**角色一律是 worker**——' +
+        '要 Leader 就必须走模板那条，因为 Leader 是团队的组织结构。临时活才用这条。' +
         '\n\n**没有"建新团队/新成员"的工具**——那要经 `request_human` 问人（SPEC §5）。' +
         '\ncwd 省略时用你自己的工作目录；**编码类任务应当显式指定仓库目录**，' +
         '因为 CLI 的会话按目录作用域，目录选错了之后每次续接都回错地方。',

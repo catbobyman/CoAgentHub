@@ -43,7 +43,11 @@ import type { ToolContext } from './tool-kit.js';
  */
 
 /**
- * Leader 能看到的工具全集。**顺序即拼装顺序**，测试据此逐一断言（不抽查）。
+ * Leader 能看到的工具全集。
+ *
+ * 顺序照拼装顺序写（派单方 → 空间 → 承接方），但**不要依赖它**：
+ * 消费方一律排序后比对，因为"哪一组先注册"是实现细节，而工具清单是集合语义。
+ * 测试据此逐一断言每一个名字（不抽查），见 manager-delegation.test.ts 的判决表。
  */
 export const LEADER_MCP_TOOLS = [
   ...DELEGATOR_MCP_TOOLS,

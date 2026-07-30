@@ -96,12 +96,7 @@ function conversationBriefing(conversation: ConversationRecord): string[] {
   ];
 }
 
-/**
- * 人机频道的开场（SPEC §4、§14：先建 Conversation → 与 Manager 澄清 → 开始执行时才物化 Task）。
- *
- * **这条消息刻意不带任务 id，因为此刻还没有任务。** 这是 04 号票最核心的行为改变：
- * 人说一句话不再等于生成一个任务，Manager 得先弄清楚要做什么。
- */
+/** 开场消息里"可派的人"名单上的一个人。 */
 export interface ClarifyCandidate {
   name: string;
   state?: string | undefined;
@@ -118,8 +113,12 @@ const candidateLabel = (who: ClarifyCandidate): string =>
  *
  * 早先这里只列 `role: worker` 的 Agent，于是一个三层 Workspace 里，Manager 收到的
  * 是"当前可派的 Worker：core-dev1、core-dev2"，而队里那个 Leader 它压根不知道存在。
- * 提示词里写着"不越级、有 Leader 的团队把活派给 Leader"，眼前的名单却只有 Worker
- * ——这等于平台自己在教它越级。名单必须与规矩一致，否则规矩不可能被遵守。
+ * 提示词里写着"不越级、有 Leader 的团队把活派给 Leader"，眼前的名单却只有 Worker。
+ *
+ * **推导**（不是实测）：名单与规矩打架时，模型多半跟眼前这份具体的名单，而不是
+ * 上文那条抽象的规矩。本分支没有接真实模型验证过这一点——三层演示跑的是假 CLI。
+ * 但即使这条推导错了，"名单里根本没有 Leader"也已经让它无从遵守规矩：
+ * 它不知道那个 Leader 存在，也就谈不上派给它。所以这个修法不依赖那条推导成立。
  */
 function candidateBlock(leaders: ClarifyCandidate[], workers: ClarifyCandidate[]): string[] {
   if (leaders.length === 0 && workers.length === 0) {
@@ -152,6 +151,12 @@ function candidateBlock(leaders: ClarifyCandidate[], workers: ClarifyCandidate[]
   ];
 }
 
+/**
+ * 人机频道的开场（SPEC §4、§14：先建 Conversation → 与 Manager 澄清 → 开始执行时才物化 Task）。
+ *
+ * **这条消息刻意不带任务 id，因为此刻还没有任务。** 这是 04 号票最核心的行为改变：
+ * 人说一句话不再等于生成一个任务，Manager 得先弄清楚要做什么。
+ */
 export function renderClarifyMessage(
   conversation: ConversationRecord,
   request: string,
@@ -179,7 +184,11 @@ export function renderClarifyMessage(
     '接下来按平台协议做一件事，二选一：',
     '1. 需求还不够清楚 → 调 send_message（带 conversationId）把问题问回人机频道，然后停下等回答。',
     '   **不要自己替人拍板需求。**',
-    `2. 需求已经清楚、可以开工 → 调 delegate_task（带 conversationId: ${conversation.id}）物化任务并派给 Worker。`,
+    // **不要在这里写"派给 Worker"**：它紧跟在上面那张名单后面，而名单可能刚说完
+    // "有 Leader 的团队整块活派给 Leader"。两句话打架时模型跟的是最后这一句——
+    // 那正是本票要根除的形态（06 号票，见 candidateBlock 的说明）。
+    `2. 需求已经清楚、可以开工 → 调 delegate_task（带 conversationId: ${conversation.id}）物化任务，` +
+      '派给**上面名单里的**执行者（有 Leader 的团队派给 Leader）。',
     '   任务在这一刻才被创建；在此之前聊多少轮都不会产生任务。',
   ].join('\n');
 }

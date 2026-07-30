@@ -388,10 +388,16 @@ async function runLeaderSegment(text) {
       emit(assistantText(`[leader] accept_result → ${accepted.isError ? accepted.text : '成功'}`));
 
       // 还剩几个子任务没收尾？数到 0 才轮到"把团队总产出交上去"这一步。
-      const listed = await call('list_tasks', {});
+      //
+      // **显式给一个大 limit 并核对没被截断**：拿一页默认列表去"数还剩几个"正是
+      // 本项目栽过四次的形态（list_tasks 默认 limit 50）。截断之后这个数会静静地
+      // 停住，而症状是团队总产出提前交上去、或者永远不交，两种都不报错。
+      const listed = await call('list_tasks', { limit: 200 });
+      const total = Number(/共 (\d+) 个任务/.exec(listed.text)?.[1] ?? '0');
+      if (total >= 200) throw new Error(`子任务超过一页（${total}），这个计数不可信`);
       const open = (listed.text.match(/\[(assigned|in_progress|revision|blocked|submitted)\]/g) ?? [])
         .length;
-      emit(assistantText(`[leader] 还剩 ${open} 个子任务没收尾`));
+      emit(assistantText(`[leader] 共 ${total} 个子任务，还剩 ${open} 个没收尾`));
       if (open > 0) return;
 
       const state = readLeaderState();

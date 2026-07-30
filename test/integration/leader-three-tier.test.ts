@@ -314,6 +314,104 @@ describe('三层验收链：一个需求 → Leader 拆两个子任务 → 逐�
   });
 });
 
+describe('Leader 打回重做：票面点名的动词，要走完整回路', () => {
+  it('Leader request_revision → Worker 重新接单改完再交 → Leader 验收 → 交回 Manager', async () => {
+    const managerClient = await connect(manager.token);
+    const leaderClient = await connect(leader.token);
+    const devClient = await connect(dev1.token);
+
+    const teamTaskId = taskIdIn(
+      await callOk(managerClient, 'delegate_task', {
+        title: '团队总任务',
+        spec: '做一件事。验收标准：结论满 3 条。',
+        assignee: leader.name,
+      }),
+    );
+    await callOk(leaderClient, 'ack_task', { taskId: teamTaskId });
+    const subOne = taskIdIn(
+      await callOk(leaderClient, 'delegate_task', {
+        title: '子任务一',
+        spec: '给出 3 条结论。验收标准：结论满 3 条且各有依据。',
+        assignee: dev1.name,
+      }),
+    );
+
+    // ---- 第一轮：Worker 交了一份不达标的 ----
+    await callOk(devClient, 'ack_task', { taskId: subOne });
+    writeResult(await env.taskService.get(subOne), 'SUCCESS', '只给出了 2 条结论。');
+    await callOk(devClient, 'submit_task', { taskId: subOne });
+    assert.equal((await env.taskService.get(subOne)).status, 'submitted');
+
+    // ---- Leader 打回。**这一步必须立刻回炉**，否则任务停在 revision 没人推 ----
+    const before = deliveriesTo(dev1.id).length;
+    const revised = await callOk(leaderClient, 'request_revision', {
+      taskId: subOne,
+      reason: 'spec.md 要求结论满 3 条，你只给了 2 条，请补齐第三条并写清依据。',
+    });
+    assert.match(revised, /第 1 次返工/);
+
+    const afterRevision = await env.taskService.get(subOne);
+    assert.equal(afterRevision.status, 'assigned', '打回之后要自动回炉重派，不是停在 revision');
+    assert.equal(afterRevision.revisionCount, 1);
+    // 意见要真的投给原 Worker——不投的话它永远不知道要改什么
+    const revisionMsgs = deliveriesTo(dev1.id).slice(before);
+    assert.equal(revisionMsgs.length, 1);
+    assert.match(revisionMsgs[0]!.text, /【打回重做】/);
+    assert.match(revisionMsgs[0]!.text, /结论满 3 条/);
+    // Manager 全程不该被惊动：这是团队内部的一轮返工
+    assert.equal(
+      deliveriesTo(manager.id).filter((d) => d.text.startsWith('【待你验收】')).length,
+      0,
+      '团队内部的返工不该越级惊动 Manager',
+    );
+
+    // ---- 第二轮：Worker 重新接单、改完再交 → Leader 这次验收通过 ----
+    await callOk(devClient, 'ack_task', { taskId: subOne });
+    writeResult(await env.taskService.get(subOne), 'SUCCESS', '已补齐第三条结论，各条都带依据。');
+    await callOk(devClient, 'submit_task', { taskId: subOne });
+    await callOk(leaderClient, 'accept_result', { taskId: subOne, note: '三条都在，通过。' });
+    assert.equal((await env.taskService.get(subOne)).status, 'completed');
+
+    // ---- 返工过的团队产出照样交得回 Manager，链条没被打断 ----
+    writeResult(await env.taskService.get(teamTaskId), 'SUCCESS', '子任务返工一轮后达标。');
+    await callOk(leaderClient, 'submit_task', { taskId: teamTaskId });
+    await callOk(managerClient, 'accept_result', { taskId: teamTaskId, note: '团队产出达标。' });
+    assert.equal((await env.taskService.get(teamTaskId)).status, 'completed');
+  });
+
+  it('Worker 自评 REVISION_NEEDED 时，Leader 不被允许 accept（这道闸门对 Leader 同样成立）', async () => {
+    const managerClient = await connect(manager.token);
+    const leaderClient = await connect(leader.token);
+    const devClient = await connect(dev1.token);
+
+    const teamTaskId = taskIdIn(
+      await callOk(managerClient, 'delegate_task', {
+        title: '团队总任务',
+        spec: 'X。验收标准：X。',
+        assignee: leader.name,
+      }),
+    );
+    await callOk(leaderClient, 'ack_task', { taskId: teamTaskId });
+    const subOne = taskIdIn(
+      await callOk(leaderClient, 'delegate_task', {
+        title: '子任务一',
+        spec: 'A。验收标准：A。',
+        assignee: dev1.name,
+      }),
+    );
+    await callOk(devClient, 'ack_task', { taskId: subOne });
+    writeResult(await env.taskService.get(subOne), 'REVISION_NEEDED', '我自评没达标。');
+    await callOk(devClient, 'submit_task', { taskId: subOne });
+
+    const refused = await callFails(leaderClient, 'accept_result', { taskId: subOne });
+    assert.match(refused, /REVISION_NEEDED/);
+    assert.match(refused, /不算成功/);
+    // 没有绕过的参数：force 只给人
+    assert.doesNotMatch(refused, /force: true/);
+    assert.equal((await env.taskService.get(subOne)).status, 'submitted', '闸门挡住时状态不该动');
+  });
+});
+
 describe('一个需求进来时，Manager 手上的名单必须与"不越级"这条规矩一致', () => {
   it('`coagent do` 的澄清消息把 Leader 单独列出来，并说清队里的 Worker 要经它', async () => {
     const started = await env.taskService.startWork({ request: '给订单服务加限流' });

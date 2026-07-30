@@ -18,8 +18,8 @@ import type { KernelEvent } from '../../src/kernel/events/types.js';
  * ## 链路上什么是真的，什么是假的
  *
  * 真的：CLI 进程、守护进程、REST/WS、PostgreSQL 线路协议、MCP 协议往返、
- * 内置 coding 团队模板（leader + dev + review 三个成员位）、按模板实例化、
- * 任务目录、事件流、状态机、**三层分权**（三个角色拿到的工具集互不相同）。
+ * 建团队与按模板实例化（含 Leader 那一档）、任务目录、事件流、状态机、
+ * **三层分权**（三个角色拿到的工具集互不相同）。
  *
  * 假的只有最末端的 `claude` 可执行文件——本机它在无头调用下未登录。替代方案与
  * manager-e2e.test.ts 同款：假 CLI **从内核注入的平台协议层提示词里认出自己是
@@ -40,24 +40,38 @@ let agentCwd: string;
 let leaderStateFile: string;
 
 /**
+ * 演示用的团队，**现建现用，全员 claude-code**（成员名带 `coagenthub-test-` 前缀所在的
+ * 团队名，符合测试资源命名约定）。
+ *
+ * 刻意不用内置的 `coding` 模板：它的 `review` 成员是 `vendor: codex`
+ * （teams/builtin.ts），而这个文件只假掉了 claude 那个二进制。照 mixed-team-e2e
+ * 补一套 codex 环境变量当然能过沙箱那关，但接着就会去拉**真的** codex 进程烧真额度——
+ * 而这个用例要验的是三层协调链路，不是厂商矩阵（那是 mixed-team-e2e 的事）。
+ */
+const TEAM = 'coagenthub-test-tri';
+const LEADER = `${TEAM}-lead`;
+const DEV1 = `${TEAM}-dev1`;
+const DEV2 = `${TEAM}-dev2`;
+
+/**
  * 三个角色共用同一份行为配置（守护进程起来时就定死了，之后改不了）。
  * 每个假 CLI 进程按内核注入给它的协议层认出自己该演谁。
  */
 function behaviorOf(): Record<string, unknown> {
   return {
-    manager: { mode: 'delegate', assignee: 'coding-leader', title: '给订单服务加限流' },
+    manager: { mode: 'delegate', assignee: LEADER, title: '给订单服务加限流' },
     leader: {
       leaderStateFile,
       subtasks: [
         {
           title: '实现限流中间件',
           spec: '实现令牌桶限流中间件。验收标准：速率可配置，且有单测。',
-          assignee: 'coding-dev',
+          assignee: DEV1,
         },
         {
           title: '写接入说明',
           spec: '写一份接入说明。验收标准：含配置项表格与一个示例。',
-          assignee: 'coding-review',
+          assignee: DEV2,
         },
       ],
       summary: '限流中间件 + 接入说明，两个子任务均已逐个验收通过。',
@@ -173,15 +187,33 @@ afterEach(async () => {
 
 describe('三层端到端 (SPEC §5、§14；06 号票第 5 条)', () => {
   it('一个需求 → Leader 拆两个子任务派两个 Worker → 逐个验收 → Manager 总验收 → 汇报', async () => {
-    // ---- 0. 起 Manager 与内置 coding 团队的三个成员（leader + dev + review）----
+    // ---- 0. 起 Manager，建一支纯 claude 的三人小队，再把三个成员都实例化 ----
     assert.equal((await runCli(['manager', 'init', '--json'])).code, 0);
-    for (const member of ['leader', 'dev', 'review']) {
-      const spawned = await runCli(['team', 'spawn', 'coding', member, '--cwd', agentCwd, '--json']);
-      assert.equal(spawned.code, 0, `起 coding/${member} 失败：${spawned.stderr}`);
-      const agent = json<{ agent: { name: string; role: string } }>(spawned).agent;
-      assert.equal(agent.name, `coding-${member}`);
+    const created = await runCli([
+      'team',
+      'create',
+      TEAM,
+      '--title',
+      '三层演示小队',
+      '--leader',
+      'lead',
+      '--member',
+      'dev1',
+      '--member',
+      'dev2',
+      '--vendor',
+      'claude-code',
+      '--json',
+    ]);
+    assert.equal(created.code, 0, `建团队失败：${created.stderr}`);
+    for (const member of ['lead', 'dev1', 'dev2']) {
+      const spawned = await runCli(['team', 'spawn', TEAM, member, '--cwd', agentCwd, '--json']);
+      assert.equal(spawned.code, 0, `起 ${TEAM}/${member} 失败：${spawned.stderr}`);
+      const agent = json<{ agent: { name: string; role: string; vendor: string } }>(spawned).agent;
+      assert.equal(agent.name, `${TEAM}-${member}`);
+      assert.equal(agent.vendor, 'claude-code', '这个演示不该拉起真的 codex 进程');
       // Leader 那一档正是 05 号票拒绝、06 号票解锁的那条路
-      assert.equal(agent.role, member === 'leader' ? 'leader' : 'worker');
+      assert.equal(agent.role, member === 'lead' ? 'leader' : 'worker');
     }
 
     // ---- 1. 人提一个需求 ----
@@ -205,15 +237,15 @@ describe('三层端到端 (SPEC §5、§14；06 号票第 5 条)', () => {
       '/api/agents',
     );
     const idOf = (name: string): string => agents.agents.find((a) => a.name === name)!.id;
-    assert.equal(parent.assigneeAgentId, idOf('coding-leader'), 'Manager 该把整块活派给 Leader');
+    assert.equal(parent.assigneeAgentId, idOf(LEADER), 'Manager 该把整块活派给 Leader');
     assert.equal(parent.delegatedBy, `agent:${idOf('manager')}`);
     for (const sub of subtasks) {
-      assert.equal(sub.delegatedBy, `agent:${idOf('coding-leader')}`, '子任务的派单方必须是 Leader');
-      assert.equal(sub.teamId, 'coding', '子任务也要挂在团队上，团队频道才看得全');
+      assert.equal(sub.delegatedBy, `agent:${idOf(LEADER)}`, '子任务的派单方必须是 Leader');
+      assert.equal(sub.teamId, TEAM, '子任务也要挂在团队上，团队频道才看得全');
     }
     assert.deepEqual(
       subtasks.map((t) => t.assigneeAgentId).sort(),
-      [idOf('coding-dev'), idOf('coding-review')].sort(),
+      [idOf(DEV1), idOf(DEV2)].sort(),
       '两个子任务该分别派给两个 Worker',
     );
 
@@ -222,8 +254,8 @@ describe('三层端到端 (SPEC §5、§14；06 号票第 5 条)', () => {
       const text = fs.readFileSync(path.join(parent.dir, 'plan.md'), 'utf8');
       return /assigned_to/.test(text) ? text : null;
     });
-    assert.match(plan, /coding-dev/);
-    assert.match(plan, /coding-review/);
+    assert.ok(plan.includes(DEV1), plan);
+    assert.ok(plan.includes(DEV2), plan);
 
     // ---- 4. 验收链一路跑到底：两个子任务 → 团队总任务，全部 completed ----
     const closed = await until('三层验收链全部跑完', 240_000, async () => {
@@ -250,7 +282,7 @@ describe('三层端到端 (SPEC §5、§14；06 号票第 5 条)', () => {
 
     // ---- 6. 不越级：Manager 从没给任何一个 Team Worker 发过消息 ----
     const managerActor = `agent:${idOf('manager')}`;
-    for (const worker of ['coding-dev', 'coding-review']) {
+    for (const worker of [DEV1, DEV2]) {
       const { events, count } = await api<{ events: KernelEvent[]; count: number }>(
         `/api/events?agentId=${idOf(worker)}&types=agent.message.user&limit=200`,
       );
@@ -267,7 +299,7 @@ describe('三层端到端 (SPEC §5、§14；06 号票第 5 条)', () => {
     // ---- 7. 团队频道：一条 `watch team:coding` 就看得全三层 ----
     const watched = await runCli([
       'watch',
-      'team:coding',
+      `team:${TEAM}`,
       '--since',
       '0',
       '--timeout',
@@ -279,7 +311,7 @@ describe('三层端到端 (SPEC §5、§14；06 号票第 5 条)', () => {
       .split(/\r?\n/)
       .filter((line) => line.trim() !== '')
       .map((line) => JSON.parse(line) as KernelEvent);
-    for (const event of channel) assert.equal(event.teamId, 'coding');
+    for (const event of channel) assert.equal(event.teamId, TEAM);
     const taskIdsInChannel = new Set(channel.map((e) => e.taskId).filter(Boolean));
     for (const task of closed) {
       assert.ok(taskIdsInChannel.has(task.id), `团队频道里看不到任务 ${task.title}`);

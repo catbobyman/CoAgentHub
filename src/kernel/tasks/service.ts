@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { CoagentError } from '../../shared/errors.js';
 import { ID_PREFIX, newId } from '../../shared/ids.js';
+// 「这个状态会不会被消息唤醒」的唯一判据（SPEC §7）。散落的手写副本正是它要消灭的东西。
+import { wakesOnMessage, type AgentState } from '../agents/types.js';
 import type { Queryable } from '../db/queryable.js';
 import type { EventLog } from '../events/event-log.js';
 import {
@@ -1020,15 +1022,29 @@ export class TaskService {
     }
 
     const workers = await this.options.agents.list({ role: 'worker' });
-    const usable = workers.filter((a) => a.state !== 'disabled' && a.state !== 'error');
+    // 判据走 wakesOnMessage（同 startWorkViaManager）：手写的 `!== disabled && !== error`
+    // 每多一处就多一个"新增第五个状态时会漏改"的地方
+    const usable = workers.filter(
+      (a) => a.state !== undefined && wakesOnMessage(a.state as AgentState),
+    );
 
     if (usable.length === 0) {
+      // "没有 Worker"与"有 Leader 但没有 Worker"的下一步不一样（06 号票）：
+      // 直派这条路是人绕过 Manager 的控制面，它不该在队里明明站着一个 Leader 时
+      // 只会说"先建一个 Worker"——那是把人往"自己拆活直接派"上引，正是不越级要防的。
+      const leaders = (await this.options.agents.list({ role: 'leader' })).filter(
+        (a) => a.state !== undefined && wakesOnMessage(a.state as AgentState),
+      );
       throw new CoagentError(
         'precondition_failed',
-        workers.length === 0
+        (workers.length === 0
           ? '当前没有任何 Worker Agent。先建一个：`coagent agent create <名称> --cwd <目录>`。'
-          : '现有的 Worker Agent 都处于停用或异常态，无法派单。用 `coagent agent list` 查看，再 `coagent agent wake <名称>` 恢复。',
-        { details: { workerCount: workers.length } },
+          : '现有的 Worker Agent 都处于停用或异常态，无法派单。用 `coagent agent list` 查看，再 `coagent agent wake <名称>` 恢复。') +
+          (leaders.length > 0
+            ? `\n（可用的 Team Leader：${leaders.map((a) => a.name).join('、')}。` +
+              '整块活可以直接派给 Leader，由它在团队内部拆解与分派：`--agent <Leader 名>`。)'
+            : ''),
+        { details: { workerCount: workers.length, leaderCount: leaders.length } },
       );
     }
     if (usable.length > 1) {
@@ -1426,10 +1442,15 @@ export class TaskService {
     //
     // **Leader 必须一起查出来**（06 号票）：只查 role: worker 的话，一个三层
     // Workspace 里 Manager 收到的名单只有 Worker，而它的协议层同时写着
-    // "有 Leader 的团队把活派给 Leader"——名单与规矩打架时，模型跟的是眼前的名单。
-    // 那等于平台自己在教它越级。
+    // "有 Leader 的团队把活派给 Leader"——名单里根本没有那个 Leader，
+    // 它无从遵守这条规矩。措辞与取舍见 renderClarifyMessage 的 candidateBlock。
+    //
+    // 过滤判据走 `wakesOnMessage` 而不是就地写 `!== 'disabled' && !== 'error'`：
+    // 那个函数存在的全部理由就是消灭这类散落的手写副本（agents/types.ts），
+    // 每多一处就多一个"将来新增第五个状态时会漏改"的地方，而漏改的症状是
+    // 名单上出现一个消息唤不醒的执行者，Manager 派过去当场失败。
     const usable = <T extends { state?: string | undefined }>(list: T[]): T[] =>
-      list.filter((a) => a.state !== 'disabled' && a.state !== 'error');
+      list.filter((a) => a.state !== undefined && wakesOnMessage(a.state as AgentState));
     const [workers, leaders] = await Promise.all([
       this.options.agents.list({ role: 'worker' }),
       this.options.agents.list({ role: 'leader' }),
