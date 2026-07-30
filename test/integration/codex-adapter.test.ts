@@ -247,11 +247,50 @@ describe('Codex 审批策略 → 旗标（SPEC §2 约束 5、6）', () => {
 
   it('声明了 Codex 不支持的策略字段要被点名，不许静默忽略', () => {
     const result = buildPermissionArgs(
-      { mode: 'accept-edits', approvalTool: 'mcp__coagenthub__approve', disallowedTools: ['Bash'] },
+      { mode: 'accept-edits', disallowedTools: ['Bash'], allowedTools: ['Read'] },
       { platform: 'linux', windowsSandbox: 'bypass' },
     );
-    assert.ok(result.unsupported.some((s) => s.includes('approvalTool')));
     assert.ok(result.unsupported.some((s) => s.includes('disallowedTools')));
+    assert.ok(result.unsupported.some((s) => s.includes('allowedTools')));
+  });
+
+  /**
+   * 15 号票把 approvalTool 从"忽略并告警"升级成"拒绝拉起"。
+   *
+   * 立论与 windowsSandboxRefusal 同款：一个以为自己开了逐操作审批、实际跑在无审批
+   * 状态下的 Codex Worker，是本项目所有失败形态里代价最高的一种——用户按"有人把关"
+   * 的心理预期把危险操作交给它，而唯一的告知是一条无人值守时没人会看的事件。
+   *
+   * 这是**第二个执法点**（主执法点在 AgentSupervisor.startProcess），判据与它共用
+   * `decideApprovalTool`，文案共用 `approvalRefusalError`。
+   */
+  it('approvalTool 不再进"已忽略"名单，而是直接拒绝拉起（15 号票）', () => {
+    assert.throws(
+      () =>
+        buildPermissionArgs(
+          { mode: 'accept-edits', approvalTool: 'mcp__coagenthub__approval_prompt' },
+          { platform: 'linux', windowsSandbox: 'bypass' },
+        ),
+      (error: any) => {
+        assert.equal(error.code, 'precondition_failed');
+        assert.equal(error.details.reason, 'per_operation_approval_unsupported');
+        assert.match(String(error.message), /perOperationApproval = false/);
+        // 文案要自带出路：说不清怎么改就等于说不清
+        assert.match(String(error.message), /where-supported/);
+        return true;
+      },
+    );
+  });
+
+  it('where-supported 档下监督者压根不传 approvalTool，所以走不到那道闸门', () => {
+    // 这条钉的是"两个执法点不会互相打架"：上层按策略决定传不传，
+    // 下层只在真的收到了才拒。传不传的判据在 adapters/approval.ts，与这里同一个函数。
+    const result = buildPermissionArgs(
+      { mode: 'accept-edits' },
+      { platform: 'linux', windowsSandbox: 'bypass' },
+    );
+    assert.equal(result.degradation, null);
+    assert.ok(!result.unsupported.some((s) => s.includes('approvalTool')));
   });
 });
 

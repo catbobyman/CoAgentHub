@@ -225,7 +225,12 @@ export function renderTaskEventLine(event: KernelEvent): string | null {
         `${payload.summary ? ` —— ${clip(str(payload.summary), 200)}` : ''}`
       );
     case TASK_EVENT_TYPES.message:
-      return `${head} 线程消息：${clip(str(payload.text))}`;
+      // 人插话与 Agent 的进度播报必须一眼分辨（15 号票）：混成同一句"线程消息"的话，
+      // 人回看时分不清哪句是自己说的，而"是不是人下过指令"恰恰是排查跑偏时的第一个问题。
+      // 打断更要标出来——被打断的那一回合是半途停下的，读日志的人得知道那个断点在哪。
+      return payload.kind === 'human'
+        ? `${head} 你插话${payload.interrupt === true ? '（已打断当前回合）' : ''}：${clip(str(payload.text))}`
+        : `${head} 线程消息：${clip(str(payload.text))}`;
     case TASK_EVENT_TYPES.reviewRequested:
       return payload.delivered === false
         ? `${head} 验收请求投递失败（${str(payload.reason)}）——当前没人在验收这个任务`

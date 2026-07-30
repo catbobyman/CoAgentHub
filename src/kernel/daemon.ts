@@ -515,6 +515,18 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         vendors: registry.vendors(),
         total: (await supervisor.list()).length,
       }),
+      /**
+       * 逐操作审批的当下状态（15 号票）。
+       *
+       * `pending` 必须报出来：每一条挂着的审批都**卡着一个 Agent 的一步操作**，
+       * 而那个 Agent 在任何视图里看起来只是"没动静"——与进程崩溃、与回合卡死
+       * 长得一模一样。`coagent status` 上有这个数字，人才知道该去看收件箱。
+       */
+      approvals: () => ({
+        mode: config.agents.approvalMode,
+        pending: approvalService.pendingCount(),
+        timeoutMs: config.agents.approvalTimeoutMs,
+      }),
       postgres: async () => ({
         container: pgContainer,
         url: externalPostgresUrl ? '(外部 PostgreSQL)' : postgres.displayUrl,
