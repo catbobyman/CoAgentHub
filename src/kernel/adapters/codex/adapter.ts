@@ -130,6 +130,13 @@ const WINDOWS_SANDBOX_UNAVAILABLE =
  * `default` 走 Codex 自己的默认沙箱、于是每条命令失败。"Windows 上的 Codex 只有
  * 无沙箱一种跑得起来的形态"是平台级事实，闸门就按平台级事实设，少一个会漂移的条件。
  *
+ * ## 两个执法点必须共用这一个函数
+ *
+ * {@link CliAdapter.probe}（建记录之前）与 {@link buildPermissionArgs}（唤醒时的兜底）
+ * 都只调它，**谁都不许就地另写一份条件**。写两份的下场是可预见的：一处按平台判、
+ * 一处顺带把 `permission.mode` 掺进去，于是同一套配置在两个执法点给出不同答案。
+ * 这种分叉不会报错，只会让某一条路径悄悄放行。
+ *
  * ## 07 号票落地后
  *
  * worktree 弱隔离到位时把默认值改回 `bypass`（票 07 里留了回写标记）。
@@ -226,13 +233,44 @@ interface PermissionArgs {
  * 默认档（`refuse-create`）下这里**抛错**而不是返回参数。这是第二道闸门：
  * 建 Agent 那一步由 {@link CliAdapter.probe} 拦（拦得早，不留记录），但
  * `autoStart: false` 建的 Agent 不走 probe，被消息唤醒时直奔 start。少了这一道，
- * 它会静默落到最后那个 return 上，退化成 as-requested 的行为——每条命令以 UAC
- * helper 报错失败，而没有任何地方说过一句话。又是一次"设了没生效且不报错"。
+ * 它会静默落到下面某个 return 上，而没有任何地方说过一句话——又是一次
+ * "设了没生效且不报错"。
+ *
+ * ## 闸门必须排在所有 return 之前，包括 `bypass` 与 `default` 那两个
+ *
+ * 判据与 `probe()` 完全同一个：{@link windowsSandboxRefusal}，**只看平台与本项配置，
+ * 不看 `permission.mode`**。这一点不是细节：闸门若排在 `mode === 'bypass'` /
+ * `mode === 'default'` 的提前 return 之后，`probe()` 会一律拒、这里却只拒
+ * accept-edits 与 plan——**同一条策略在两个执法点给出不同答案**，正是本次改动要消灭
+ * 的那个模式，只是换了个位置。而且那个"例外"没有任何正面价值：`probe()` 已经拦住了
+ * 带 autoStart 的创建，例外唯一能生效的地方恰恰是绕过 probe 的那条路，
+ * 也就是说它是个洞而不是一项特性。
+ *
+ * 有人会觉得 `permissionMode: 'bypass'` 的人"已经全局放权了，不该再被拦"。不成立：
+ * 那一档说的是"我不要审批"，而 `windowsSandbox` 说的是"我认不认可在 Windows 上跑一个
+ * 没有 OS 沙箱的 Codex"——后者更具体，且它的默认值是"不认可"。想在 Windows 上用
+ * Codex 就设 `windowsSandbox: "bypass"`：**一个开关，一处语义**。
  */
 export function buildPermissionArgs(
   permission: PermissionPolicy,
   options: { platform: NodeJS.Platform; windowsSandbox: WindowsSandboxPolicy },
 ): PermissionArgs {
+  // 排在最前面，先于 unsupported 的收集与任何 return：这套配置压根不该拉起 Codex，
+  // 剩下的都无从谈起。判据与 probe() 共用一个函数，不许在这里另写一份条件。
+  const refusal = windowsSandboxRefusal(options);
+  if (refusal !== null) {
+    throw new CoagentError('precondition_failed', refusal, {
+      details: {
+        vendor: 'codex',
+        platform: options.platform,
+        windowsSandbox: options.windowsSandbox,
+        // 报请求的**档位**而不是推导出的 sandbox_mode：四档都会走到这里，
+        // 而 bypass / default 两档根本没有 sandbox_mode 可言。
+        permissionMode: permission.mode,
+      },
+    });
+  }
+
   const unsupported: string[] = [];
   // SPEC §2 约束 5：不支持就明说，绝不假装生效（15 号票接入逐操作审批时看这里）
   if (permission.approvalTool) unsupported.push(`approvalTool=${permission.approvalTool}`);
@@ -252,30 +290,17 @@ export function buildPermissionArgs(
 
   const sandboxMode = permission.mode === 'plan' ? 'read-only' : 'workspace-write';
 
-  if (options.platform === 'win32') {
-    const refusal = windowsSandboxRefusal(options);
-    if (refusal !== null) {
-      throw new CoagentError('precondition_failed', refusal, {
-        details: {
-          vendor: 'codex',
-          platform: options.platform,
-          windowsSandbox: options.windowsSandbox,
-          requestedSandboxMode: sandboxMode,
-        },
-      });
-    }
-    if (options.windowsSandbox === 'bypass') {
-      return {
-        args: ['--dangerously-bypass-approvals-and-sandbox'],
-        degradation:
-          `${WINDOWS_SANDBOX_UNAVAILABLE}，请求的 sandbox_mode=${sandboxMode} 已降级为 ` +
-          `--dangerously-bypass-approvals-and-sandbox。` +
-          `隔离退回平台自管（SPEC §2 约束 1：v1 用 git worktree 弱隔离）；` +
-          `要改回"跑不成也不放权"，把 agents.vendors.codex.windowsSandbox 设为 "as-requested"；` +
-          `要连建都不让建，设为 "refuse-create"（那是默认值）。`,
-        unsupported,
-      };
-    }
+  if (options.platform === 'win32' && options.windowsSandbox === 'bypass') {
+    return {
+      args: ['--dangerously-bypass-approvals-and-sandbox'],
+      degradation:
+        `${WINDOWS_SANDBOX_UNAVAILABLE}，请求的 sandbox_mode=${sandboxMode} 已降级为 ` +
+        `--dangerously-bypass-approvals-and-sandbox。` +
+        `隔离退回平台自管（SPEC §2 约束 1：v1 用 git worktree 弱隔离）；` +
+        `要改回"跑不成也不放权"，把 agents.vendors.codex.windowsSandbox 设为 "as-requested"；` +
+        `要连建都不让建，设为 "refuse-create"（那是默认值）。`,
+      unsupported,
+    };
   }
 
   return {

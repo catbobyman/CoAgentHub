@@ -318,22 +318,50 @@ describe('Windows 上默认拒绝创建 Codex Agent（21 号票顺带修·甲）
     );
   });
 
-  it('buildPermissionArgs 在默认档下抛错，绝不返回一份跑不起来的沙箱参数', () => {
-    for (const mode of ['accept-edits', 'plan'] as const) {
+  /**
+   * 两个执法点必须给出**同一个**答案。
+   *
+   * 这条是回归：闸门一度排在 `mode === 'bypass'` / `mode === 'default'` 的提前 return
+   * 之后，于是 probe 一律拒、buildPermissionArgs 只拒 accept-edits 与 plan——同一条策略
+   * 在两个执法点各说一套，而那个"例外"唯一能生效的地方恰恰是绕过 probe 的
+   * `autoStart: false` 唤醒路径，也就是说它是个洞而不是一项特性。
+   *
+   * 四档全覆盖，不是为了凑数：漏掉任何一档，那一档就会重新变成绕过口。
+   */
+  it('buildPermissionArgs 在默认档下对**四档 mode 一视同仁**地抛错', () => {
+    for (const mode of ['default', 'accept-edits', 'plan', 'bypass'] as const) {
       assert.throws(
         () => buildPermissionArgs({ mode }, { platform: 'win32', windowsSandbox: 'refuse-create' }),
-        (error: any) => error.code === 'precondition_failed',
-        `${mode} 下没有拦住`,
+        (error: any) => {
+          assert.equal(error.code, 'precondition_failed', `${mode} 报了别的错误码`);
+          // details 报请求的档位而不是推导出的 sandbox_mode：bypass / default 两档
+          // 根本没有 sandbox_mode 可言，硬报一个就是在诊断信息里编事实
+          assert.equal(error.details?.permissionMode, mode);
+          return true;
+        },
+        `${mode} 下没有拦住——它会成为下一个绕过口`,
       );
     }
   });
 
-  it('全局已经放权（permissionMode=bypass）时不多此一举地拦 start 的参数拼装', () => {
-    // 这一档压根没请求沙箱，拼出来的就是官方的 bypass 旗标，没有"设了没生效"可言。
-    // 建 Agent 那一步仍然由 probe 统一把关（见上面那条），两处的分工不重叠。
-    const result = buildPermissionArgs({ mode: 'bypass' }, { platform: 'win32', windowsSandbox: 'refuse-create' });
-    assert.deepEqual(result.args, ['--dangerously-bypass-approvals-and-sandbox']);
-    assert.equal(result.degradation, null);
+  it('两个执法点判据一致：probe 拒的那套配置，参数拼装也一定拒', () => {
+    // 判据只有一个函数，这条锁住"没人就地另写一份条件"
+    for (const windowsSandbox of ['refuse-create', 'bypass', 'as-requested'] as const) {
+      for (const mode of ['default', 'accept-edits', 'plan', 'bypass'] as const) {
+        const probeRefuses = windowsSandboxRefusal({ platform: 'win32', windowsSandbox }) !== null;
+        let argsRefuse = false;
+        try {
+          buildPermissionArgs({ mode }, { platform: 'win32', windowsSandbox });
+        } catch {
+          argsRefuse = true;
+        }
+        assert.equal(
+          argsRefuse,
+          probeRefuses,
+          `windowsSandbox=${windowsSandbox} / mode=${mode}：probe 与参数拼装给出了不同答案`,
+        );
+      }
+    }
   });
 
   it('显式写了 bypass 的路径照旧可用，且降级说明不因为加了闸门就被吞掉', async () => {

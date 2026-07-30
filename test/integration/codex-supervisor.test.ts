@@ -177,6 +177,41 @@ describe('Codex 落进内核：事件与 Claude 同构，退化路径对上层�
     },
   );
 
+  /**
+   * `autoStart: false` 是**唯一绕过 probe 的路径**——`create()` 只在 autoStart 不为 false
+   * 时探测。所以这条 Agent 记录建得起来，闸门要等第一条消息把它唤醒时才生效。
+   *
+   * 锁的是"那一刻它必须报错，而不是静默退化"。少了 buildPermissionArgs 里那道兜底，
+   * 这条路会一路跑到"沙箱参数照传"上：Codex 起得来、每条命令以 UAC helper 报错失败，
+   * 而没有任何地方说过一句话——本项目明令禁止的"设了没生效且不报错"。
+   */
+  it(
+    'autoStart=false 绕过了 probe，但被消息唤醒时闸门照样拦住，不静默退化',
+    { skip: process.platform !== 'win32' && '闸门只在 Windows 上生效' },
+    async () => {
+      supervisor = buildSupervisor({}, { windowsSandbox: 'refuse-create' });
+
+      // probe 被跳过，所以这一步是成功的——记录确实建得起来
+      const agent = await supervisor.create({
+        name: 'cx-nostart',
+        vendor: 'codex',
+        cwd: workDir,
+        autoStart: false,
+      });
+      assert.equal(agent.state, 'sleeping', '没自动起就该是休眠态（消息可唤醒）');
+
+      await assert.rejects(
+        () => supervisor.send(agent.id, { text: '干活' }),
+        (error: any) => {
+          assert.equal(error.code, 'precondition_failed');
+          assert.match(String(error.message), /windowsSandbox/);
+          return true;
+        },
+      );
+      assert.deepEqual(readRecords(), [], '拦住了就不该起过任何 Codex 进程');
+    },
+  );
+
   it('Windows 上的沙箱降级真的进了事件日志（SPEC §2 约束 1：降级不许静默）', { skip: process.platform !== 'win32' }, async () => {
     supervisor = buildSupervisor();
     const agent = await supervisor.create({ name: 'cx-sandbox', vendor: 'codex', cwd: workDir });

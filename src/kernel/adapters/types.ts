@@ -422,7 +422,22 @@ export type VendorId = 'claude-code' | 'codex' | 'kimi';
 export interface AdapterProbe {
   available: boolean;
   version: string | null;
-  /** 不可用时给人看的中文原因（未安装、未登录、版本过低…） */
+  /**
+   * 不可用时给人看的中文原因。
+   *
+   * 两类都在这里，别以为只有环境问题：
+   *   - **环境**：未安装、未登录、版本过低…
+   *   - **策略**：这台机器上的这份配置不允许建这家的 Agent。现有一例是 Codex 在
+   *     Windows 上拿不到 OS 沙箱时默认拒绝创建（见 adapters/codex/adapter.ts 的
+   *     `windowsSandboxRefusal`）。
+   *
+   * 之所以两类合流：监督者 `create()` 调 probe 的目的就是"把'这家用不了'的判断全部
+   * 挡在建记录之前"，而策略拒绝与环境不可用对调用方是同一件事——都得不到可用的 Agent。
+   * 拆成两个钩子只会让其中一个被将来的新调用方忘掉。
+   *
+   * 因此文案要**自带出路**：拿到它的人只看得见这一句话（监督者原样转成
+   * `precondition_failed` 的 message），说不清怎么改就等于说不清。
+   */
   reason: string | null;
 }
 
