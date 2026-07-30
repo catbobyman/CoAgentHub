@@ -798,7 +798,7 @@ describe('kind: escalate（沿派单边解析，21 号票）', () => {
     assert.equal(undelivered[0]!.payload.reason, 'escalated_to_human');
   });
 
-  it('发起者本身就是派单方时也转人——06 号票 Leader 层落地前没有更上一级可去', async () => {
+  it('发起者本身就是这条线程的派单方 → 转人（06 号票之后语义不变，沿的是线程的派单边）', async () => {
     addPeer('agt_mgr', 'manager');
     const task = await delegate({ delegatedBy: 'agent:agt_mgr' });
     const { delivery } = await service.postTaskMessage({
@@ -812,6 +812,10 @@ describe('kind: escalate（沿派单边解析，21 号票）', () => {
     if (!delivery.attempted) throw new Error('expected attempted');
     if (delivery.delivered) throw new Error('expected not delivered');
     assert.equal(delivery.reason, 'escalated_to_human');
+    // 转人时要告诉发起者正确的动作是什么。Leader 在自己派出去的子任务上
+    // escalate 正是这一档，而它真正该做的是去 Manager 派给它的那条线程上 escalate。
+    assert.match(delivery.detail, /没有更上一级/);
+    assert.match(delivery.detail, /Leader/);
   });
 });
 

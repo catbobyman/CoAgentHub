@@ -395,3 +395,52 @@ describe('coagent team spawn：人这一侧的按模板实例化', () => {
     assert.match(second.stderr, /plan\.md/);
   });
 });
+
+/**
+ * 团队频道（SPEC §7：会话组织是"人机频道 / **每团队频道** / 任务线程"）。
+ *
+ * 内核侧本来就齐了——事件带 team_id、`GET /api/events?teamId=`、WS 过滤器都在。
+ * 缺的是人的入口，而缺着的症状是"平台说有团队频道，人却没有任何办法看它"。
+ */
+describe('coagent watch team:<名字>：团队频道 = 同一条事件流按 team_id 的投影', () => {
+  it('旁听得到团队里发生的事，且用的是同一套渲染', async () => {
+    const spawned = await runCli([
+      'team',
+      'spawn',
+      'coding',
+      'dev',
+      '--cwd',
+      dataRoot,
+      '--no-start',
+      '--json',
+    ]);
+    assert.equal(spawned.code, 0, spawned.stderr);
+
+    const watched = await runCli([
+      'watch',
+      'team:coding',
+      '--since',
+      '0',
+      '--max-events',
+      '1',
+      '--timeout',
+      '20',
+      '--jsonl',
+    ]);
+    assert.equal(watched.code, 0, watched.stderr);
+    const first = JSON.parse(watched.stdout.split(/\r?\n/)[0]!) as {
+      teamId: string;
+      type: string;
+    };
+    assert.equal(first.teamId, 'coding', '团队频道里的每一条都带着 team_id');
+    // 「正在监听 team:coding（…）」这句进度提示走 stderr，说明目标解析成功
+    assert.match(watched.stderr, /team:coding/);
+  });
+
+  it('团队不存在时立刻报 not_found（退出码 3），不订一条永远没事件的流', async () => {
+    const missing = await runCli(['watch', 'team:no-such-team', '--max-events', '1', '--timeout', '10']);
+    assert.equal(missing.code, ERROR_EXIT_CODE.not_found, missing.stderr);
+    assert.equal(missing.stdout, '');
+    assert.match(missing.stderr, /no-such-team/);
+  });
+});

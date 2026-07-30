@@ -827,10 +827,16 @@ export class TaskService {
   ): Promise<MessageDeliveryOutcome> {
     const targetAgentId = this.resolveEscalationTargetAgentId(task, input.senderAgentId);
     if (targetAgentId === null) {
+      // 「发起者就是派单方」这一档在 06 号票（Leader 层）之后**语义不变**：
+      // 沿的是**这条线程**的派单边，而一条任务线程只有两端。Leader 在自己派出去的
+      // 子任务上 escalate 时，那条线程的上一级就是它自己，没有更上一级可去——
+      // 它要向上反映得去 Manager 派给它的那条线程。做成"自动跨线程找上级"是错的：
+      // 那会把一条 Manager 从没听说过的子任务的上下文，投进它手上另一个任务的会话里。
       const why =
         agentIdOfActor(task.delegatedBy) === null
           ? '这个任务的派单方是人，escalate 直接转人。'
-          : '发起者本身就是这个任务的派单方——06 号票的 Leader 层落地前没有更上一级可去，直接转人。';
+          : '发起者本身就是这条任务线程的派单方，这条线程上没有更上一级可去，直接转人。' +
+            '（你若是 Leader：要向上反映请到派给你的那条任务线程上 escalate，那条线程的上一级才是 Manager。）';
       await this.recordUndelivered(task, { reason: 'escalated_to_human', detail: why });
       await this.notify(task, NOTIFICATION_TASK_EVENT_TYPES.messageEscalated, {
         severity: 'warn',
