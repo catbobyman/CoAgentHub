@@ -345,7 +345,16 @@ describe('Windows 上默认拒绝创建 Codex Agent（21 号票顺带修·甲）
   });
 
   it('两个执法点判据一致：probe 拒的那套配置，参数拼装也一定拒', () => {
-    // 判据只有一个函数，这条锁住"没人就地另写一份条件"
+    // 判据只有一个函数，这条锁住"没人就地另写一份条件"。
+    //
+    // **先枚举完 12 组再断言，不要改回在循环里逐组 assert。** 逐组断言会撞上第一个
+    // 不合就抛，于是失败信息只点名一组，读者会以为分叉只有一处。实测过这个差别：
+    // 把闸门挪回提前 return 之后，真实分叉是 refuse-create×{default,bypass} 两组，
+    // 而逐组断言的输出里只出现 default——少报了一半。
+    //
+    // 这与本仓库"禁止用带 limit 的列表做遍历或计数"是同一种病（见提交 b432014）：
+    // 信息被静默截断，而截断后的结果看上去像是完整的。
+    const divergences: string[] = [];
     for (const windowsSandbox of ['refuse-create', 'bypass', 'as-requested'] as const) {
       for (const mode of ['default', 'accept-edits', 'plan', 'bypass'] as const) {
         const probeRefuses = windowsSandboxRefusal({ platform: 'win32', windowsSandbox }) !== null;
@@ -355,13 +364,18 @@ describe('Windows 上默认拒绝创建 Codex Agent（21 号票顺带修·甲）
         } catch {
           argsRefuse = true;
         }
-        assert.equal(
-          argsRefuse,
-          probeRefuses,
-          `windowsSandbox=${windowsSandbox} / mode=${mode}：probe 与参数拼装给出了不同答案`,
-        );
+        if (argsRefuse !== probeRefuses) {
+          divergences.push(
+            `windowsSandbox=${windowsSandbox} / mode=${mode}：probe拒=${probeRefuses} 参数拼装拒=${argsRefuse}`,
+          );
+        }
       }
     }
+    assert.deepEqual(
+      divergences,
+      [],
+      `probe 与参数拼装给出了不同答案，共 ${divergences.length} 组分叉：\n${divergences.join('\n')}`,
+    );
   });
 
   it('显式写了 bypass 的路径照旧可用，且降级说明不因为加了闸门就被吞掉', async () => {
