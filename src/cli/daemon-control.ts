@@ -10,6 +10,7 @@ import {
   readDaemonState,
   type DaemonState,
 } from '../kernel/daemon-state.js';
+import { readKernelTokenOrNull } from '../shared/kernel-token.js';
 import { stopPostgres } from '../kernel/docker/postgres.js';
 
 export interface DaemonProbe {
@@ -319,6 +320,14 @@ export interface StopDaemonResult {
   pgContainer: string | null;
   /** 本次是否把 PG 容器也停了 */
   databaseStopped: boolean;
+  /**
+   * 本次停机里内核/CLI 替用户做了决定的事，逐条中文说明（形如 daemon.json 的 notices）。
+   *
+   * 目前只有一类来源：优雅停机走不成而改用强杀（读不到本地凭据，或超时）。
+   * 这类降级绝不能静默——用户下次看到"PG 容器还在、状态文件却没了"时，
+   * 需要知道上一次停机是被强杀的。
+   */
+  notices: string[];
 }
 
 export interface StopDaemonOptions {
@@ -362,33 +371,51 @@ export async function stopDaemon(
 
   if (!probe.running) {
     if (probe.state) clearDaemonState(config.paths);
-    return finish({ wasRunning: false, pgContainer });
+    return finish({ wasRunning: false, pgContainer, notices: [] });
   }
 
   const state = probe.state!;
-  try {
-    await fetchWithTimeout(`${daemonBaseUrl(state)}/api/daemon/stop`, { method: 'POST' });
-  } catch {
-    /* 连接在停机过程中被切断是正常的 */
-  }
-
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isProcessAlive(state.pid)) {
-      clearDaemonState(config.paths);
-      return finish({ wasRunning: true, pid: state.pid, pgContainer });
+  const notices: string[] = [];
+  // 优雅停机是要凭据的（23 号票）：`POST /api/daemon/stop` 恰恰是最不该对 Agent
+  // 开放的动作之一——一个 Worker "顺手"把内核停掉，全队当场停摆。
+  // 读不到令牌不阻塞停机：跳过 HTTP 这一路，直接落到强杀兜底，但**必须说出来**——
+  // 静默强杀会让人以为优雅停机路径坏了，而真实原因是令牌文件不见了。
+  const token = readKernelTokenOrNull(config.paths);
+  if (token === null) {
+    notices.push(
+      `读不到内核本地凭据（${config.paths.kernelTokenFile}），无法请求优雅停机，` +
+        `本次直接强制结束进程（pid ${state.pid}）。` +
+        `下次启动内核会重新生成令牌文件。`,
+    );
+  } else {
+    try {
+      await fetchWithTimeout(`${daemonBaseUrl(state)}/api/daemon/stop`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+      });
+    } catch {
+      /* 连接在停机过程中被切断是正常的 */
     }
-    await new Promise((r) => setTimeout(r, 200));
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isProcessAlive(state.pid)) {
+        clearDaemonState(config.paths);
+        return finish({ wasRunning: true, pid: state.pid, pgContainer, notices });
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    notices.push(`优雅停机在 ${Math.round(timeoutMs / 1000)} 秒内未完成，已强制结束进程。`);
   }
 
-  // 优雅停机没在时限内完成，强杀兜底
+  // 优雅停机没走成，强杀兜底
   try {
     process.kill(state.pid, 'SIGKILL');
   } catch {
     /* 可能刚好自己退了 */
   }
   clearDaemonState(config.paths);
-  return finish({ wasRunning: true, pid: state.pid, pgContainer });
+  return finish({ wasRunning: true, pid: state.pid, pgContainer, notices });
 }
 
 /** 确保守护进程在运行；未运行时按需自动拉起（SPEC §13：守护未运行自动拉起）。 */

@@ -19,6 +19,7 @@ import {
   TASK_EVENT_TYPES,
 } from '../../src/kernel/tasks/events.js';
 import type { TaskRecord } from '../../src/kernel/tasks/types.js';
+import { TEST_AUTH, authFetch } from '../helpers/api-auth.js';
 
 /**
  * 派单方工具面与验收链（SPEC §5、§10）。
@@ -44,6 +45,7 @@ beforeEach(async () => {
   api = createApiServer({
     eventLog: env.eventLog,
     version: 'test',
+    auth: TEST_AUTH,
     taskService: env.taskService,
     projectService: env.projectService,
     spaceService: env.spaceService,
@@ -450,7 +452,7 @@ describe('cancel_task 与 unblock_task', () => {
     const client = await connect(manager.token);
     const task = await delegateViaTool(client);
 
-    const response = await fetch(`${baseUrl}/api/tasks/${task.id}/cancel`, {
+    const response = await authFetch(`${baseUrl}/api/tasks/${task.id}/cancel`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ reason: '这活我不要了。' }),
@@ -459,7 +461,7 @@ describe('cancel_task 与 unblock_task', () => {
     assert.equal(((await response.json()) as { status: string }).status, 'cancelled');
 
     // 理由必填：事后只有这句话能解释这活为什么没了
-    const noReason = await fetch(`${baseUrl}/api/tasks/${task.id}/cancel`, {
+    const noReason = await authFetch(`${baseUrl}/api/tasks/${task.id}/cancel`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({}),

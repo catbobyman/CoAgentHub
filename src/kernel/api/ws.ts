@@ -1,8 +1,10 @@
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { Server } from 'node:http';
+import http, { type IncomingMessage, type Server } from 'node:http';
+import type { Duplex } from 'node:stream';
 import type { EventLog } from '../events/event-log.js';
 import type { KernelEvent } from '../events/types.js';
-import { toErrorPayload } from '../../shared/errors.js';
+import { CoagentError, toErrorPayload } from '../../shared/errors.js';
+import { judgeKernelAuth, normalizeApiPath, type KernelCredential } from './auth.js';
 import { parseOrThrow, wsClientMessageSchema } from './schemas.js';
 
 interface SubscriptionFilter {
@@ -46,8 +48,41 @@ export function matchesFilter(event: KernelEvent, filter: SubscriptionFilter): b
 export interface WsHubOptions {
   server: Server;
   eventLog: EventLog;
+  /**
+   * 内核本地凭据（23 号票）。
+   *
+   * 与 REST 面**同一份**，且判定走**同一个函数**（{@link judgeKernelAuth}）。
+   * WS 与 REST 同源同端口，只堵前门等于没堵：`/ws` 上的一条订阅能看到全库事件流，
+   * 而事件流里有任务内容、人机对话、Agent 的全部产出。
+   */
+  auth: KernelCredential;
   path?: string;
   onError?: (error: unknown) => void;
+}
+
+/**
+ * 在升级握手阶段拒掉一次连接，回一个**结构化**的 HTTP 响应。
+ *
+ * 必须自己拼报文：这一步早于 WebSocket 建立，express 的错误中间件在这条路上够不到，
+ * 而 ws 默认的 `abortHandshake` 只给一句纯文本。回同一套 `{error:{code,message,details}}`
+ * 载荷之后，CLI 那一侧才能把码还原成退出码（见 cli/watch.ts 的 unexpected-response 处理）——
+ * 否则用户在 REST 上得到一段能自诊断的中文，在 watch 上只得到
+ * "Unexpected server response: 401"。
+ */
+function rejectUpgrade(socket: Duplex, error: CoagentError): void {
+  const body = Buffer.from(JSON.stringify(toErrorPayload(error)), 'utf8');
+  const lines = [
+    `HTTP/1.1 ${error.httpStatus} ${http.STATUS_CODES[error.httpStatus] ?? 'Error'}`,
+    'Content-Type: application/json; charset=utf-8',
+    `Content-Length: ${body.length}`,
+    ...(error.code === 'unauthorized' ? ['WWW-Authenticate: Bearer realm="coagenthub"'] : []),
+    'Connection: close',
+    '',
+    '',
+  ];
+  socket.write(lines.join('\r\n'));
+  socket.write(body);
+  socket.destroy();
 }
 
 /**
@@ -70,16 +105,64 @@ export class WsHub {
   private readonly wss: WebSocketServer;
   private readonly subscriptions = new Map<WebSocket, Map<string, Subscription>>();
   private readonly unsubscribeFromLog: () => void;
+  private readonly path: string;
+  private readonly onUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
+  private closed = false;
 
   constructor(private readonly options: WsHubOptions) {
-    this.wss = new WebSocketServer({ server: options.server, path: options.path ?? '/ws' });
+    this.path = normalizeApiPath(options.path ?? '/ws');
+    // noServer 而不是 `{ server }`：鉴权必须发生在**握手阶段**，连接建立之后再赶人
+    // 等于已经让对方进门了（而且那时只能发一条 WS error 帧，客户端未必读）。
+    // 代价是 upgrade 事件要自己接、路径要自己判——ws 的 `path` 选项也在这一步。
+    this.wss = new WebSocketServer({ noServer: true });
     this.wss.on('connection', (socket) => this.handleConnection(socket));
-    // ws 会把宿主 http server 的 'error' 原样转发到 WebSocketServer 上。这里必须接住：
-    // EventEmitter 的 'error' 无人监听就是进程级未捕获异常——监听端口失败（EADDRINUSE）
-    // 会在 listen 的 Promise 还没来得及 reject 时就把守护进程直接打死，
-    // 用户看到的是 Node 崩溃堆栈而不是"端口被占用"。
+    // wss 自身的错误（协议层解析失败等）不能没人听：EventEmitter 的 'error' 无人监听
+    // 就是进程级未捕获异常。注意监听端口失败（EADDRINUSE）不再经过这里——
+    // 那是 `{ server }` 模式下 ws 把宿主 http server 的 'error' 转发过来的，
+    // noServer 之后没有这条转发链，EADDRINUSE 由 createApiServer 的 listen 自己接
+    // 并翻译成中文前置依赖错误（见 translateListenError）。
     this.wss.on('error', (error) => this.options.onError?.(error));
+    this.onUpgrade = (req, socket, head) => this.handleUpgrade(req, socket, head);
+    options.server.on('upgrade', this.onUpgrade);
     this.unsubscribeFromLog = options.eventLog.subscribe((event) => this.fanout(event));
+  }
+
+  /**
+   * 升级握手：先认路径，再认凭据，两关都过才让 ws 接手。
+   *
+   * 判据只有 {@link judgeKernelAuth} 一个，与 REST 中间件共用——REST 那边加豁免、
+   * 改文案、改比较方式，这一边自动跟着变，不存在"两个面对同一组输入给出不同判决"
+   * 的可能（测试用笛卡尔积把这条钉死）。
+   */
+  private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (this.closed) {
+      socket.destroy();
+      return;
+    }
+    const requestPath = normalizeApiPath(req.url ?? '');
+    if (requestPath !== this.path) {
+      // `{ server }` 模式下 ws 对不匹配的路径回 400 纯文本；这里给结构化 404，
+      // 与 REST 的未知接口保持同一个码。
+      rejectUpgrade(socket, new CoagentError('not_found', `未知 WebSocket 端点 ${requestPath}`));
+      return;
+    }
+
+    const verdict = judgeKernelAuth(
+      {
+        method: req.method ?? 'GET',
+        path: req.url ?? '',
+        authorization: req.headers.authorization,
+      },
+      this.options.auth,
+    );
+    if (!verdict.allowed) {
+      rejectUpgrade(socket, verdict.error!);
+      return;
+    }
+
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      this.wss.emit('connection', ws, req);
+    });
   }
 
   private handleConnection(socket: WebSocket): void {
@@ -188,6 +271,10 @@ export class WsHub {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    // noServer 模式下这个监听器是我们自己挂的，必须自己摘：留着它，停机后到达的
+    // 一次 upgrade 会打到一个已经关掉的 wss 上。
+    this.options.server.removeListener('upgrade', this.onUpgrade);
     this.unsubscribeFromLog();
     for (const socket of this.subscriptions.keys()) socket.terminate();
     this.subscriptions.clear();

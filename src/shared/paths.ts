@@ -39,6 +39,17 @@ export interface DataPaths {
   logs: string;
   /** 主配置文件 */
   configFile: string;
+  /**
+   * 内核 REST/WS 面的本地凭据（23 号票）。
+   *
+   * 刻意**不放进 config.json**：那个文件是给人读、给人改的（`coagent daemon status`
+   * 会转述它的内容、避让端口会写回它），权限也只是普通的 0644。令牌要单独一个文件
+   * 才能收敛到 0600（Windows 上收敛 ACL），且"泄漏面"只有这一个文件。
+   *
+   * 同理**不放进 daemon.json**：那份状态文件是 CLI 的连接发现入口，形态上就是
+   * "可以随便看"的东西。
+   */
+  kernelTokenFile: string;
   /** 守护进程运行时状态（pid / port / 启动时刻） */
   daemonStateFile: string;
   /** 守护进程启动失败原因的结构化交接文件（见 daemon-entry.ts） */
@@ -76,6 +87,7 @@ export function resolveDataPaths(options: ResolveDataPathsOptions = {}): DataPat
     agentScratch: path.join(root, 'agent-scratch'),
     logs: path.join(root, 'logs'),
     configFile: path.join(root, 'config.json'),
+    kernelTokenFile: path.join(root, 'kernel-token'),
     daemonStateFile: path.join(root, 'daemon.json'),
     daemonStartErrorFile: path.join(root, 'daemon-start-error.json'),
     daemonLogFile: path.join(root, 'logs', 'daemon.log'),

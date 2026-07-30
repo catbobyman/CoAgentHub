@@ -5,6 +5,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
 import { SPACE_MCP_TOOLS, toolsForRole } from '../../src/kernel/mcp/tools.js';
+import { TEST_AUTH } from '../helpers/api-auth.js';
 
 /**
  * Agent 的编排入口（24 号票）：MCP 工具面上的协作空间组。
@@ -28,6 +29,7 @@ beforeEach(async () => {
   api = createApiServer({
     eventLog: env.eventLog,
     version: 'test',
+    auth: TEST_AUTH,
     taskService: env.taskService,
     projectService: env.projectService,
     spaceService: env.spaceService,

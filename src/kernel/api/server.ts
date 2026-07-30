@@ -5,6 +5,7 @@ import type { EventLog } from '../events/event-log.js';
 import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/errors.js';
 import { installChineseZodMessages } from '../../shared/zod-i18n.js';
 import { appendEventSchema, eventQuerySchema, parseOrThrow } from './schemas.js';
+import { kernelAuthMiddleware, type KernelCredential } from './auth.js';
 import { registerAgentRoutes } from './agent-routes.js';
 import { registerProjectRoutes } from './project-routes.js';
 import { registerSpaceRoutes } from './space-routes.js';
@@ -22,6 +23,16 @@ import { WsHub } from './ws.js';
 export interface ApiServerOptions {
   eventLog: EventLog;
   version: string;
+  /**
+   * 本地凭据（23 号票）。**必填**，且必填是刻意的。
+   *
+   * 做成可选（"不给就不鉴权"）等价于给自己留一个"某次装配忘了传 → 整个 REST 面
+   * 静默敞开"的失败形态，而"设了/没设都不报错"正是本项目明令禁止的那一类。
+   * 现在忘了传是一个编译错误。
+   *
+   * REST 与 WS 共用这一份，判定共用 {@link judgeKernelAuth}。
+   */
+  auth: KernelCredential;
   /** Agent 监督者；给了就挂上 /api/agents 那一组端点（02 号票） */
   supervisor?: AgentSupervisor;
   /**
@@ -108,8 +119,15 @@ const wrap =
  *
  * 后续票的挂载点：
  * - 新路由挂在 /api/<资源> 下，沿用本文件的错误中间件与 zod 校验约定；
+ *   **新端点默认要凭据**（23 号票），不需要为此写任何代码；要豁免得去
+ *   api/auth.ts 的 AUTH_EXEMPTIONS 显式加一条并写清理由。
  * - MCP server（03 票）另起 transport，但共用同一个 EventLog 实例；
  * - 静态 GUI（16 票）用 express.static 挂在根路径，注意别盖住 /api 与 /ws。
+ *   **且要先解决凭据怎么到浏览器手里**：浏览器发不出自定义头去取 HTML，
+ *   也没法给 `new WebSocket()` 加 Authorization 头。可选形态（16 票裁决）：
+ *   HTML 由内核渲染时把令牌注进页面 + 之后的 XHR 带头（WS 另需 subprotocol 或
+ *   一次性 ticket），或给 GUI 单独一条 httpOnly cookie。别顺手把 `/` 加进豁免
+ *   名单——那等于把 GUI 能干的事重新对 Agent 敞开。
  */
 export function createApiServer(options: ApiServerOptions): ApiServer {
   const { eventLog, version } = options;
@@ -123,6 +141,10 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
   const app = express();
 
   app.disable('x-powered-by');
+  // 鉴权在**最前面**，连 body 解析之前（23 号票；理由见 kernelAuthMiddleware）。
+  // 后续票加路由不必操心这一层：新端点默认就是要凭据的，要豁免必须去
+  // api/auth.ts 的 AUTH_EXEMPTIONS 里显式加一条并写清理由。
+  app.use(kernelAuthMiddleware(options.auth));
   app.use(express.json({ limit: '8mb' }));
 
   app.get(
@@ -246,7 +268,12 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
   });
 
   const httpServer = http.createServer(app);
-  const hub = new WsHub({ server: httpServer, eventLog, onError: options.onError ?? (() => undefined) });
+  const hub = new WsHub({
+    server: httpServer,
+    eventLog,
+    auth: options.auth,
+    onError: options.onError ?? (() => undefined),
+  });
 
   return {
     app,

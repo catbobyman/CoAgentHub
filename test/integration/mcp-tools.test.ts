@@ -9,6 +9,7 @@ import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
 import { WORKER_MCP_TOOLS } from '../../src/kernel/mcp/tools.js';
 import { TASK_EVENT_TYPES } from '../../src/kernel/tasks/events.js';
 import type { TaskRecord } from '../../src/kernel/tasks/types.js';
+import { TEST_AUTH } from '../helpers/api-auth.js';
 
 /**
  * 内核 MCP 工具面（SPEC §10）——Agent 操作平台状态的唯一通道。
@@ -29,6 +30,7 @@ beforeEach(async () => {
   api = createApiServer({
     eventLog: env.eventLog,
     version: 'test',
+    auth: TEST_AUTH,
     taskService: env.taskService,
     projectService: env.projectService,
     spaceService: env.spaceService,

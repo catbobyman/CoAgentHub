@@ -19,6 +19,7 @@
 import { Command, CommanderError } from 'commander';
 import { CoagentError, EXIT_OK, EXIT_USAGE } from '../shared/errors.js';
 import { loadConfig, type KernelConfig } from '../shared/config.js';
+import { readKernelTokenOrThrow } from '../shared/kernel-token.js';
 import { VERSION } from '../shared/version.js';
 import { printProgress, printResult, runCommand, type OutputOptions } from './output.js';
 import { addScriptOptions, resolveAutoStart, scriptOptions } from './options.js';
@@ -90,7 +91,10 @@ async function connectToKernel(
     autoStart,
     onProgress: (message) => printProgress(message, out),
   });
-  return { client: createApiClient(state), state };
+  // 令牌在 ensureDaemon **之后**读：文件由守护进程在启动时生成，首次启动时
+  // 这一行之前它还不存在。读不到就抛可自诊断的错（见 readKernelTokenOrThrow）。
+  const token = readKernelTokenOrThrow(config.paths);
+  return { client: createApiClient(state, { token }), state };
 }
 
 function notRunningError(): CoagentError {
@@ -151,8 +155,12 @@ function registerDaemonCommands(program: Command): void {
         };
 
         const withNote = (head: string): string => {
+          // 停机过程里的降级（读不到令牌/优雅停机超时 → 强杀）与数据库去向同等重要，
+          // 一并附在后面，别让它只留在返回值里
+          const lines = [head, ...result.notices.map((n) => `注意：${n}`)];
           const note = databaseNote();
-          return note ? `${head}\n${note}` : head;
+          if (note) lines.push(note);
+          return lines.join('\n');
         };
 
         if (!result.wasRunning) {
@@ -176,6 +184,8 @@ function registerDaemonCommands(program: Command): void {
             pid: result.pid,
             pgContainer: result.pgContainer,
             databaseStopped: result.databaseStopped,
+            // 脚本也要拿得到降级原因（与 daemon start 的 notices 同款理由）
+            notices: result.notices,
           },
           () => withNote(`守护进程已停止（pid ${result.pid}）。`),
           out,

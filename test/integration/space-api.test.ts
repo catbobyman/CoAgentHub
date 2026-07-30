@@ -2,6 +2,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
+import { TEST_AUTH, authFetch } from '../helpers/api-auth.js';
 
 /**
  * 协作空间的 REST 面（24 号票；SPEC §13：CLI 与 GUI 共享同一套 Kernel API）。
@@ -22,6 +23,7 @@ beforeEach(async () => {
   api = createApiServer({
     eventLog: env.eventLog,
     version: 'test',
+    auth: TEST_AUTH,
     taskService: env.taskService,
     projectService: env.projectService,
     spaceService: env.spaceService,
@@ -42,7 +44,7 @@ async function call(
   path: string,
   body?: unknown,
 ): Promise<{ status: number; body: any }> {
-  const response = await fetch(`${baseUrl}${path}`, {
+  const response = await authFetch(`${baseUrl}${path}`, {
     method,
     ...(body === undefined
       ? {}

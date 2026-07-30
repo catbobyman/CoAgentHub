@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
 import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
+import { TEST_AUTH, authFetch } from '../helpers/api-auth.js';
 
 /**
  * 任务 / 会话 / 收件箱的 REST 面。
@@ -25,6 +26,7 @@ beforeEach(async () => {
   api = createApiServer({
     eventLog: env.eventLog,
     version: 'test',
+    auth: TEST_AUTH,
     taskService: env.taskService,
     projectService: env.projectService,
     spaceService: env.spaceService,
@@ -46,7 +48,7 @@ async function call(
   path: string,
   body?: unknown,
 ): Promise<{ status: number; body: any }> {
-  const response = await fetch(`${baseUrl}${path}`, {
+  const response = await authFetch(`${baseUrl}${path}`, {
     method,
     ...(body === undefined
       ? {}
@@ -226,6 +228,7 @@ describe('状态只能经受控入口迁移 (SPEC §8.1)', () => {
   });
 
   it('MCP 端点认不出凭据时报 401，绝不默认成某个 Agent', async () => {
+    // 裸 fetch：/mcp/<token> 是显式豁免项，它有自己那套 per-Agent 鉴权（23 号票）
     const response = await fetch(`${baseUrl}/mcp/不认识的凭据`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },

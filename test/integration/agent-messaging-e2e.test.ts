@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { startFakePgServer, type FakePgServer } from '../helpers/pg-server.js';
 import { cliEnv } from '../helpers/cli-env.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
+import { daemonFetch } from '../helpers/api-auth.js';
 
 /**
  * Agent 间消息投递的真实端到端验证（21 号票收尾要求的"运行时观察"）。
@@ -114,7 +115,7 @@ async function api<T>(pathname: string): Promise<T> {
     host: string;
     port: number;
   };
-  const response = await fetch(`http://${state.host}:${state.port}${pathname}`);
+  const response = await daemonFetch(dataRoot, `http://${state.host}:${state.port}${pathname}`);
   if (!response.ok) throw new Error(`GET ${pathname} 失败：HTTP ${response.status}`);
   return (await response.json()) as T;
 }

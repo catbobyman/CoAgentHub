@@ -22,6 +22,11 @@ export interface WatchFilter {
 
 export interface WatchOptions {
   state: DaemonState;
+  /**
+   * 内核本地凭据（23 号票）。WS 面与 REST 同源同端口、共用同一个判据，
+   * 所以订阅也要带它。从 ApiClient.kernelToken 取，别在这里再读一遍文件。
+   */
+  token: string;
   filter: WatchFilter;
   /**
    * 从哪个游标开始补投。
@@ -45,7 +50,10 @@ export function watchEvents(options: WatchOptions): Promise<void> {
   const url = `ws://${state.host}:${state.port}/ws`;
 
   return new Promise<void>((resolve, reject) => {
-    const socket = new WebSocket(url);
+    // 令牌走 Authorization 头而不是查询串：查询串会进各种访问日志与 shell 历史，
+    // 而这是一份长期有效的凭据。`ws` 库支持自定义头（浏览器的 WebSocket API 不支持，
+    // 那是 16 号 GUI 票要单独解决的问题，见 api/server.ts 顶部的说明）。
+    const socket = new WebSocket(url, { headers: { authorization: `Bearer ${options.token}` } });
     let received = 0;
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
@@ -112,6 +120,36 @@ export function watchEvents(options: WatchOptions): Promise<void> {
       onEvent(message.event as KernelEvent);
       received += 1;
       if (options.maxEvents !== undefined && received >= options.maxEvents) finish();
+    });
+
+    /**
+     * 握手就被拒（最常见的是 401）。
+     *
+     * 这一步早于 WebSocket 建立，所以没有 'message'，只有一个 HTTP 响应。不接它的话
+     * 用户看到的是 ws 那句 "Unexpected server response: 401" —— 内核精心写的
+     * 可自诊断文案（令牌文件在哪、是没带还是不对）全丢在响应体里没人读。
+     * 这里读出来还原成同一个 CoagentError：REST 与 WS 两条路给出同样的码与文案。
+     */
+    socket.on('unexpected-response', (_request, response) => {
+      const chunks: Buffer[] = [];
+      response.on('data', (chunk: Buffer) => chunks.push(chunk));
+      response.on('end', () => {
+        let payload: any;
+        try {
+          payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        } catch {
+          /* 非 JSON 响应体走下面的兜底文案 */
+        }
+        finish(
+          new CoagentError(
+            toErrorCode(payload?.error?.code),
+            payload?.error?.message ??
+              `内核拒绝了事件流订阅（HTTP ${response.statusCode ?? '未知'}）。`,
+            payload?.error?.details !== undefined ? { details: payload.error.details } : {},
+          ),
+        );
+      });
+      response.on('error', () => finish(new CoagentError('internal', '读取内核拒绝原因失败')));
     });
 
     socket.on('error', (error: Error) => {

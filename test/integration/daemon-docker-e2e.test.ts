@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDockerAvailable, runDocker } from '../../src/kernel/docker/docker-cli.js';
 import { cliEnv } from '../helpers/cli-env.js';
+import { daemonFetch } from '../helpers/api-auth.js';
 
 /**
  * 01 票的完整端到端验收：真 Docker 上跑一遍用户的首次使用路径。
@@ -145,7 +146,7 @@ describe('端到端：真 Docker 上的首次启动与重启 (01 票)', () => {
 
     const before = readState();
     const posted: any = await (
-      await fetch(`http://127.0.0.1:${before.port}/api/events`, {
+      await daemonFetch(dataRoot, `http://127.0.0.1:${before.port}/api/events`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -170,7 +171,7 @@ describe('端到端：真 Docker 上的首次启动与重启 (01 票)', () => {
     assert.notEqual(after.pid, before.pid, '应是一个新进程');
 
     const body: any = await (
-      await fetch(`http://127.0.0.1:${after.port}/api/events?taskId=tsk_e2e`)
+      await daemonFetch(dataRoot, `http://127.0.0.1:${after.port}/api/events?taskId=tsk_e2e`)
     ).json();
     assert.equal(body.events.length, 1, '重启后事件必须还在（真相在 PG）');
     assert.equal(body.events[0].id, posted.id);
@@ -231,7 +232,7 @@ describe('端到端：真 Docker 上的首次启动与重启 (01 票)', () => {
 
     const state = readState();
     const body: any = await (
-      await fetch(`http://127.0.0.1:${state.port}/api/events?taskId=tsk_e2e`)
+      await daemonFetch(dataRoot, `http://127.0.0.1:${state.port}/api/events?taskId=tsk_e2e`)
     ).json();
     assert.equal(body.events.length, 1, '停容器不该丢数据');
   });

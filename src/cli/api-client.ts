@@ -13,6 +13,15 @@ import type { DaemonState } from '../kernel/daemon-state.js';
  */
 export interface ApiClient {
   baseUrl: string;
+  /**
+   * 内核本地凭据（23 号票）。
+   *
+   * 放在客户端对象上而不是藏进 request 闭包里，只有一个理由：**WS 面同源同校验**，
+   * `coagent watch` 走的是 ws:// 而不是这个 fetch，它也得带同一份令牌
+   * （见 cli/watch.ts）。让调用方从这里取，好过让它自己再读一遍文件——
+   * 读两遍就有两个"读不到怎么办"的分支。
+   */
+  kernelToken: string;
   request<T>(method: string, path: string, body?: unknown): Promise<T>;
   get<T>(path: string): Promise<T>;
   post<T>(path: string, body?: unknown): Promise<T>;
@@ -22,8 +31,15 @@ interface ErrorBody {
   error?: { code?: string; message?: string; details?: Record<string, unknown> };
 }
 
-export function createApiClient(state: DaemonState, timeoutMs = 30_000): ApiClient {
+export interface ApiClientOptions {
+  /** 内核本地凭据；由调用方从令牌文件读出（cli/index.ts 的 connectToKernel）。 */
+  token: string;
+  timeoutMs?: number;
+}
+
+export function createApiClient(state: DaemonState, options: ApiClientOptions): ApiClient {
   const baseUrl = `http://${state.host}:${state.port}`;
+  const timeoutMs = options.timeoutMs ?? 30_000;
 
   const request = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
     const controller = new AbortController();
@@ -33,9 +49,13 @@ export function createApiClient(state: DaemonState, timeoutMs = 30_000): ApiClie
       response = await fetch(`${baseUrl}${path}`, {
         method,
         signal: controller.signal,
-        ...(body === undefined
-          ? {}
-          : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+        headers: {
+          // 每个请求都带：REST 面默认要凭据，豁免只有存活探测与 /mcp（见 api/auth.ts）。
+          // 用户不需要配置任何东西——零配置是 SPEC §1.2 的产品定位。
+          authorization: `Bearer ${options.token}`,
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
     } catch (error) {
       // 连不上：守护进程刚好停了，或端口被别人占了。给可操作的中文提示而非 fetch 的
@@ -67,6 +87,7 @@ export function createApiClient(state: DaemonState, timeoutMs = 30_000): ApiClie
 
   return {
     baseUrl,
+    kernelToken: options.token,
     request,
     get: <T>(path: string) => request<T>('GET', path),
     post: <T>(path: string, body?: unknown) => request<T>('POST', path, body),

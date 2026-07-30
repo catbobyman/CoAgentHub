@@ -477,6 +477,8 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
         try {
           await watchEvents({
             state,
+            // WS 面与 REST 同源同鉴权（23 号票）：令牌从客户端对象取，不再读一遍文件
+            token: client.kernelToken,
             filter,
             since,
             maxEvents,

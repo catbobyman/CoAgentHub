@@ -1,6 +1,7 @@
 import pg from 'pg';
 import { ensureConfigFile, persistPgHostPort, type KernelConfig, type PostgresConfig } from '../shared/config.js';
 import { ensureDataDirs } from '../shared/paths.js';
+import { ensureKernelToken } from '../shared/kernel-token.js';
 import { createLogger, type Logger } from '../shared/logger.js';
 import type { Queryable, Transactional } from './db/queryable.js';
 import { runMigrations } from './db/migrate.js';
@@ -145,6 +146,26 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
   let pgStorage: { mode: 'bind' | 'volume'; source: string } | null = null;
   /** 本次启动里内核替用户做的决定，会写进 daemon.json 并由 CLI 转述 */
   const startupNotices: string[] = [];
+
+  // 本地凭据（23 号票）。在最早期就位：REST 面没有它压根起不来（createApiServer
+  // 的 auth 是必填），而它的生成不依赖数据库、Docker 或任何网络。
+  const kernelToken = ensureKernelToken(config.paths);
+  logger.info(
+    kernelToken.created
+      ? `已生成内核本地凭据：${kernelToken.file}（CLI 会自动读取；Agent 拿不到它）`
+      : `已加载内核本地凭据：${kernelToken.file}`,
+  );
+  // 权限收敛的结果必须**如实**说出来。收不住不算致命（内核照常起），但"以为收住了"
+  // 是有害的：用户会据此以为同用户的其他进程读不到这个文件。
+  if (kernelToken.permission.hardened) {
+    logger.info(`令牌文件权限：${kernelToken.permission.detail}`);
+  } else {
+    logger.warn(`令牌文件权限未能收敛：${kernelToken.permission.detail}`);
+    startupNotices.push(
+      `内核本地凭据 ${kernelToken.file} 的文件权限未能收敛到"仅当前用户可读"：` +
+        `${kernelToken.permission.detail}`,
+    );
+  }
   // 空串必须等同于"没给"：环境变量在 shell / CI / docker-compose 里经常是空值而非未定义，
   // 而 `?? ` 只挡 null/undefined。此前这里用 ?? 取连接串、却用真值判断选分支，
   // 结果是"走 Docker 托管容器，却拿空连接串去连"——pg 退化成连 Unix socket，
@@ -382,6 +403,9 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     const api = createApiServer({
       eventLog,
       version,
+      // 人这一侧的凭据。**只到这里**：它不进 buildMcpConfig、不进 Agent 的环境变量、
+      // 不进 daemon.json（见 shared/kernel-token.ts 的说明）。
+      auth: { token: kernelToken.token, tokenFile: kernelToken.file },
       supervisor,
       taskService,
       projectService,

@@ -5,6 +5,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
 import { DELEGATOR_MCP_TOOLS, WORKER_MCP_TOOLS } from '../../src/kernel/mcp/tools.js';
+import { TEST_AUTH } from '../helpers/api-auth.js';
 
 /**
  * `create_project` / `close_project`（SPEC §10：派单方那一层）。
@@ -28,6 +29,7 @@ beforeEach(async () => {
   api = createApiServer({
     eventLog: env.eventLog,
     version: 'test',
+    auth: TEST_AUTH,
     taskService: env.taskService,
     projectService: env.projectService,
     spaceService: env.spaceService,

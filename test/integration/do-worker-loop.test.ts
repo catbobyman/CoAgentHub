@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { startFakePgServer, type FakePgServer } from '../helpers/pg-server.js';
 import { cliEnv } from '../helpers/cli-env.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
+import { daemonFetch } from '../helpers/api-auth.js';
 
 /**
  * `coagent do` → Worker 干活 → `coagent inbox approve` 的完整闭环（SPEC §14）。
@@ -132,7 +133,7 @@ async function readTask(taskId: string): Promise<TaskView> {
     host: string;
     port: number;
   };
-  const response = await fetch(`http://${state.host}:${state.port}/api/tasks/${taskId}`);
+  const response = await daemonFetch(dataRoot, `http://${state.host}:${state.port}/api/tasks/${taskId}`);
   if (!response.ok) throw new Error(`读任务失败：HTTP ${response.status}`);
   return (await response.json()) as TaskView;
 }

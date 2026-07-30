@@ -4,6 +4,7 @@ import WebSocket from 'ws';
 import { createTestDb, type TestDb } from '../helpers/db.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
+import { AUTH_WS_OPTIONS, TEST_AUTH, authFetch } from '../helpers/api-auth.js';
 
 let harness: TestDb;
 let log: EventLog;
@@ -18,6 +19,7 @@ before(async () => {
   server = createApiServer({
     eventLog: log,
     version: '0.1.0-test',
+    auth: TEST_AUTH,
     onStopRequest: async () => {
       stopRequested += 1;
     },
@@ -37,7 +39,7 @@ beforeEach(async () => {
 });
 
 const postEvent = (body: unknown) =>
-  fetch(`${base}/api/events`, {
+  authFetch(`${base}/api/events`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
@@ -51,7 +53,7 @@ async function connectAndSubscribe(
   filter: Record<string, unknown> = {},
   since?: number,
 ): Promise<{ socket: WebSocket; messages: any[]; waitFor: (n: number) => Promise<any[]> }> {
-  const socket = new WebSocket(wsUrl);
+  const socket = new WebSocket(wsUrl, AUTH_WS_OPTIONS);
   const messages: any[] = [];
   const waiters: { n: number; resolve: () => void }[] = [];
 
@@ -92,6 +94,8 @@ async function connectAndSubscribe(
 
 describe('REST：健康与状态', () => {
   it('GET /api/health 返回 ok 与版本', async () => {
+    // 刻意用**不带凭据**的裸 fetch：存活探测是显式豁免项（api/auth.ts 的
+    // AUTH_EXEMPTIONS），CLI 的 probeDaemon 在还没有令牌时就要靠它
     const res = await fetch(`${base}/api/health`);
     assert.equal(res.status, 200);
     const body: any = await res.json();
@@ -102,14 +106,14 @@ describe('REST：健康与状态', () => {
 
   it('GET /api/status 返回工作台摘要（coagent status 的数据源）', async () => {
     await log.append({ type: 'a' });
-    const body = await json(fetch(`${base}/api/status`));
+    const body = await json(authFetch(`${base}/api/status`));
     assert.equal(body.daemon.status, 'running');
     assert.equal(body.events.latestSeq, 1);
     assert.equal(typeof body.daemon.pid, 'number');
   });
 
   it('未知路由返回结构化 404，不是 HTML 报错页', async () => {
-    const res = await fetch(`${base}/api/nope`);
+    const res = await authFetch(`${base}/api/nope`);
     assert.equal(res.status, 404);
     const body: any = await res.json();
     assert.equal(body.error.code, 'not_found');
@@ -140,18 +144,18 @@ describe('REST：事件追加与查询', () => {
     await postEvent({ type: 'm', teamId: 'tem_a' });
     await postEvent({ type: 'm', teamId: 'tem_b', projectId: 'prj_1' });
 
-    const byTeam = await json(fetch(`${base}/api/events?teamId=tem_a`));
+    const byTeam = await json(authFetch(`${base}/api/events?teamId=tem_a`));
     assert.equal(byTeam.events.length, 2);
-    const byProject = await json(fetch(`${base}/api/events?projectId=prj_1`));
+    const byProject = await json(authFetch(`${base}/api/events?projectId=prj_1`));
     assert.equal(byProject.events.length, 2);
     assert.equal(byProject.latestSeq, 3);
   });
 
   it('GET /api/events 支持 since 游标与 limit/order', async () => {
     for (let i = 0; i < 4; i++) await postEvent({ type: `e${i}` });
-    const since = await json(fetch(`${base}/api/events?since=2`));
+    const since = await json(authFetch(`${base}/api/events?since=2`));
     assert.deepEqual(since.events.map((e: any) => e.type), ['e2', 'e3']);
-    const desc = await json(fetch(`${base}/api/events?order=desc&limit=1`));
+    const desc = await json(authFetch(`${base}/api/events?order=desc&limit=1`));
     assert.deepEqual(desc.events.map((e: any) => e.type), ['e3']);
   });
 
@@ -164,7 +168,7 @@ describe('REST：事件追加与查询', () => {
   });
 
   it('非法 since 参数返回 400 而非静默当成 0', async () => {
-    const res = await fetch(`${base}/api/events?since=abc`);
+    const res = await authFetch(`${base}/api/events?since=abc`);
     assert.equal(res.status, 400);
     assert.equal(((await res.json()) as any).error.code, 'invalid_request');
   });
@@ -173,7 +177,7 @@ describe('REST：事件追加与查询', () => {
     await postEvent({ type: 'x', idempotencyKey: 'k-old' });
     const res = await postEvent({ type: 'x', idempotencyKey: 'k-new' });
     assert.equal(res.status, 201);
-    const all = await json(fetch(`${base}/api/events`));
+    const all = await json(authFetch(`${base}/api/events`));
     assert.equal(all.events.length, 2);
   });
 
@@ -188,7 +192,7 @@ describe('REST：事件追加与查询', () => {
     const second: any = await res2.json();
     assert.equal(second.id, first.id);
     assert.equal(res2.status, 200, '幂等命中应是 200 而非 201');
-    const all = await json(fetch(`${base}/api/events`));
+    const all = await json(authFetch(`${base}/api/events`));
     assert.equal(all.events.length, 1);
   });
 });
@@ -294,7 +298,7 @@ describe('WebSocket：实时订阅', () => {
 describe('REST：守护进程控制', () => {
   it('POST /api/daemon/stop 触发优雅停机回调', async () => {
     const before = stopRequested;
-    const res = await fetch(`${base}/api/daemon/stop`, { method: 'POST' });
+    const res = await authFetch(`${base}/api/daemon/stop`, { method: 'POST' });
     assert.equal(res.status, 202);
     assert.equal(((await res.json()) as any).status, 'stopping');
     await new Promise((r) => setTimeout(r, 50));

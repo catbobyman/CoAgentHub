@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startFakePgServer, type FakePgServer } from '../helpers/pg-server.js';
 import { cliEnv } from '../helpers/cli-env.js';
+import { daemonFetch } from '../helpers/api-auth.js';
 
 const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 const CLI = path.join(ROOT, 'src', 'cli', 'index.ts');
@@ -184,7 +185,7 @@ describe('事件持久性：守护进程重启后事件不丢（真相在 PG）'
       const before = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
 
       const posted: any = await (
-        await fetch(`http://127.0.0.1:${before.port}/api/events`, {
+        await daemonFetch(dataRoot, `http://127.0.0.1:${before.port}/api/events`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -206,7 +207,7 @@ describe('事件持久性：守护进程重启后事件不丢（真相在 PG）'
       assert.notEqual(after.pid, before.pid, '应是一个新进程');
 
       const body: any = await (
-        await fetch(`http://127.0.0.1:${after.port}/api/events?taskId=tsk_042`)
+        await daemonFetch(dataRoot, `http://127.0.0.1:${after.port}/api/events?taskId=tsk_042`)
       ).json();
       assert.equal(body.events.length, 1, '重启后事件必须还在');
       assert.equal(body.events[0].id, posted.id);

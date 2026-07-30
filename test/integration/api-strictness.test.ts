@@ -4,6 +4,7 @@ import WebSocket from 'ws';
 import { createTestDb, type TestDb } from '../helpers/db.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
+import { AUTH_WS_OPTIONS, TEST_AUTH, authFetch } from '../helpers/api-auth.js';
 
 /**
  * 未知字段与未知查询参数必须**报错**，不能静默忽略。
@@ -26,7 +27,7 @@ let wsUrl: string;
 before(async () => {
   harness = await createTestDb();
   log = new EventLog(harness.db);
-  server = createApiServer({ eventLog: log, version: '0.1.0-test' });
+  server = createApiServer({ eventLog: log, version: '0.1.0-test', auth: TEST_AUTH });
   const { port } = await server.listen({ host: '127.0.0.1', port: 0 });
   base = `http://127.0.0.1:${port}`;
   wsUrl = `ws://127.0.0.1:${port}/ws`;
@@ -42,7 +43,7 @@ beforeEach(async () => {
 });
 
 const postEvent = (body: unknown) =>
-  fetch(`${base}/api/events`, {
+  authFetch(`${base}/api/events`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
@@ -104,7 +105,7 @@ describe('读取端：未知查询参数必须被拒绝（否则投影退化成�
   });
 
   it('?project_id= 被拒，而不是把全部事件当成"无过滤"返回', async () => {
-    const res = await fetch(`${base}/api/events?project_id=prj_nonexistent`);
+    const res = await authFetch(`${base}/api/events?project_id=prj_nonexistent`);
     assert.equal(
       res.status,
       400,
@@ -116,17 +117,17 @@ describe('读取端：未知查询参数必须被拒绝（否则投影退化成�
   });
 
   it('任意未知查询参数同样被拒', async () => {
-    const res = await fetch(`${base}/api/events?bogus=1`);
+    const res = await authFetch(`${base}/api/events?bogus=1`);
     assert.equal(res.status, 400);
     assert.match((await json(res)).error.message, /bogus/);
   });
 
   it('正确的小驼峰过滤照常投影（回归）', async () => {
-    const hit = await json(fetch(`${base}/api/events?projectId=prj_1`));
+    const hit = await json(authFetch(`${base}/api/events?projectId=prj_1`));
     assert.equal(hit.events.length, 1);
     assert.equal(hit.events[0].projectId, 'prj_1');
 
-    const miss = await json(fetch(`${base}/api/events?projectId=prj_nonexistent`));
+    const miss = await json(authFetch(`${base}/api/events?projectId=prj_nonexistent`));
     assert.equal(miss.events.length, 0, '过滤不中就该是 0 条，不是全部');
   });
 });
@@ -137,7 +138,7 @@ describe('WebSocket 订阅过滤器：同一类缺陷的实时侧', () => {
    * 变成"收全库"，而客户端毫不知情。16/17 号 GUI 票的三栏订阅全靠它。
    */
   it('订阅过滤器里的下划线键被拒，且连接不断开', async () => {
-    const socket = new WebSocket(wsUrl);
+    const socket = new WebSocket(wsUrl, AUTH_WS_OPTIONS);
     const messages: any[] = [];
     await new Promise((resolve) => socket.on('open', resolve));
     socket.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
@@ -159,7 +160,7 @@ describe('WebSocket 订阅过滤器：同一类缺陷的实时侧', () => {
   });
 
   it('正确的小驼峰过滤器照常订阅（回归）', async () => {
-    const socket = new WebSocket(wsUrl);
+    const socket = new WebSocket(wsUrl, AUTH_WS_OPTIONS);
     const messages: any[] = [];
     await new Promise((resolve) => socket.on('open', resolve));
     socket.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
