@@ -21,7 +21,7 @@ import { CollaborationSpaceService } from './spaces/service.js';
 import { TeamAssetService } from './teams/service.js';
 import { ensureBuiltinTeams } from './teams/builtin.js';
 import { buildDynamicContext, type DynamicFactSources } from './prompts/collect.js';
-import { buildMcpConfig } from './mcp/config.js';
+import { buildMcpConfig, type ExtraMcpServer } from './mcp/config.js';
 import { writeDaemonState, clearDaemonState } from './daemon-state.js';
 
 export interface StartKernelOptions {
@@ -276,7 +276,26 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
           logger.warn(`内核工具面尚未就绪，Agent ${agent.name} 本次未注入 MCP 工具面`);
           return undefined;
         }
-        return buildMcpConfig(mcpBaseUrl, await agentStore.mcpTokenOf(agent.id));
+        // 模板作者为这个成员声明的额外 MCP 工具（SPEC §9.3：差异全在模板层——
+        // 身份提示词 + **可选 MCP 工具** + 工作区类型）。现读文件：人改了
+        // team.yaml 的 mcpServers，下一次拉起它就生效。
+        //
+        // 取不到就当没有额外工具，但**要说一声**：一个"我明明在模板里配了工具、
+        // Worker 却没有"的静默失效，正是本项目的头号红线。
+        let extraServers: ExtraMcpServer[] = [];
+        try {
+          const member = await teamService.memberOfAgent(agent);
+          extraServers = (member?.mcpServers ?? []).map((server) => ({
+            name: server.name,
+            url: server.url,
+          }));
+        } catch (error) {
+          logger.warn(
+            `读取 Agent ${agent.name} 的团队模板失败，本次未注入模板声明的额外 MCP 工具：` +
+              `${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        return buildMcpConfig(mcpBaseUrl, await agentStore.mcpTokenOf(agent.id), extraServers);
       },
       // 动态层（SPEC §9.2 第三层）：团队拓扑、频道、成员名单、手上的任务。
       // 每次拉进程都重新问一次——它回答的是"我此刻身处什么局面"，而那个答案

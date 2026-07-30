@@ -73,10 +73,18 @@ export function loadTeamAsset(teamsRoot: string, name: string): TeamAsset {
   const teamName = assertTeamName(name);
   const dir = path.join(teamsRoot, teamName);
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    // 可用的团队要**列在错误里**，不能只说"用 `coagent team list` 看看"：
+    // 这条错误的主要读者之一是 Manager（它 spawn_worker 时写错了团队名），
+    // 而 Manager 跑不了 CLI 命令、也没有"列团队"的工具。只给它一句它执行不了的
+    // 建议，等于让它卡在这儿或者开始瞎猜名字。
+    const available = listTeamNames(teamsRoot);
     throw new CoagentError(
       'not_found',
-      `找不到团队 "${teamName}"（期望目录 ${dir}）。用 \`coagent team list\` 看有哪些团队。`,
-      { details: { team: teamName, dir } },
+      `找不到团队 "${teamName}"（期望目录 ${dir}）。` +
+        (available.length > 0
+          ? `当前可用的团队：${available.join('、')}。`
+          : '当前一个团队都没有——人可以用 `coagent team create <名字>` 建一个。'),
+      { details: { team: teamName, dir, available } },
     );
   }
 

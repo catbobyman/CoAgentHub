@@ -111,7 +111,17 @@ export function registerTeamCommands(program: Command, ctx: TeamCommandContext):
     .argument('<名字>', '团队名，同时是目录名（字母数字下划线连字符与点）')
     .option('--title <标题>', '给人看的名字，默认与团队名相同')
     .option('--desc <说明>', '这支队伍是干什么的')
-    .option('--member <成员...>', '成员名，可给多个；默认角色 worker')
+    // **不要写成 `<成员...>`**：commander 判定变长参数用的是 /\w\.\.\.[>\]]$/，
+    // 而 `\w` 只认 ASCII——中文占位符后面跟 `...` 会**静默地**退化成单值选项，
+    // `--member a --member b` 只留下 b，且不报任何错。本仓库的占位符全是中文，
+    // 所以这里一律用显式收集器，而不是依赖那条正则。
+    // （test/unit/cli-variadic-options.test.ts 把这条陷阱钉死在整棵命令树上。）
+    .option(
+      '--member <成员>',
+      '成员名，可重复给多个（--member dev --member review）；默认角色 worker',
+      (value: string, previous: string[] = []) => [...previous, value],
+      [] as string[],
+    )
     .option('--leader <成员>', 'Leader 成员名（一个团队最多一个）')
     .option('--vendor <厂商>', `这些成员默认用哪家 CLI：${VENDORS.join(' / ')}`)
     .action(async (name: string, _options, command: Command) => {

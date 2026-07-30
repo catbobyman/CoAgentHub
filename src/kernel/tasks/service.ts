@@ -1119,11 +1119,18 @@ export class TaskService {
     const projectRef = input.projectId ?? assignee.projectId ?? null;
     const effectiveProjectId =
       projectRef === null ? null : (await this.requireProjectOpenForWork(projectRef)).id;
-    // 团队同理：校验**生效的**那个引用（显式参数优先，其次是执行者自己的归属）。
-    // 执行者的 teamId 是实例化时写进去的，本来就已校验过；显式参数才是可能写错的那个。
-    const teamRef = input.teamId ?? assignee.teamId ?? null;
+    // 团队与项目在这里刻意**不同款**：只校验**显式给的**那个引用，不校验执行者
+    // 自己带的团队归属。
+    //
+    // 理由是团队是**文件资产**，一个目录随时可能被人删掉或改名，而那不该让这个
+    // Worker 从此再也接不到活——它照样能干、照样能提交，只是任务归到了一个
+    // 目录已经不在的团队名下（事件仍带 team_id，历史依旧可追）。
+    // 动态层那边对同一件事也是降级处理（见 prompts/collect.ts），两处口径一致。
+    // 显式参数才是"人/Manager 刚刚敲进来、可能敲错"的那个，它必须当场炸。
     const effectiveTeamId =
-      teamRef === null ? null : await this.options.teams.requireTeamName(teamRef);
+      input.teamId !== null && input.teamId !== undefined
+        ? await this.options.teams.requireTeamName(input.teamId)
+        : (assignee.teamId ?? null);
 
     const taskId = newId('task');
     const dir = path.join(this.options.tasksRoot, taskId);

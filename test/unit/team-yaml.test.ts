@@ -183,6 +183,37 @@ describe('YAML 子集：必须报错的写法（"写错了要知道"）', () => 
     expectFailure('a: [1, [2]]', /不支持|嵌套/);
   });
 
+  /**
+   * 收尾评审（标准轴）抓到的四条。前两条是**静默错值**——本文件存在的全部理由
+   * 就是防这一类，所以它们各配一条锁。
+   */
+  it('引号没包住整个值 —— 报错，绝不读成一个悄悄变了形的字符串', () => {
+    // 只看首尾引号的话，这行会被读成 `重要" 的说明 "补充`：接受了、值是错的、不报错
+    const error = expectFailure('desc: "重要" 的说明 "补充"', /中间就闭合/, /整个包在引号里/);
+    assert.match(error.message, /的说明/);
+    expectFailure("desc: '半个", /没有闭合/);
+    // 正常写法不受影响
+    assert.deepEqual(parse('a: "x y"\nb: \'it\'\'s\''), { a: 'x y', b: "it's" });
+  });
+
+  it('行内序列里有杂散引号 —— 报错，不把逗号吞进字符串', () => {
+    // `[a", b]` 里那个引号会把逗号吃掉，两项静默变成一项
+    expectFailure('v: [a", b]', /没闭合的引号/, /吞掉/);
+    assert.deepEqual(parse('v: [a, "b, c", d]'), { v: ['a', 'b, c', 'd'] });
+  });
+
+  it('序列与父键同缩进、后面还跟着兄弟键 —— 这是最常见的写法，必须读得进来', () => {
+    assert.deepEqual(parse(['members:', '- a', '- b', 'name: x'].join('\n')), {
+      members: ['a', 'b'],
+      name: 'x',
+    });
+    // 映射项形态同样成立
+    assert.deepEqual(
+      parse(['members:', '- name: dev', '  role: worker', 'title: 队'].join('\n')),
+      { members: [{ name: 'dev', role: 'worker' }], title: '队' },
+    );
+  });
+
   it('行号从 1 起算，且错误信息里带文件名', () => {
     const error = expectFailure('a: 1\nb: 2\n\ta: 3');
     assert.match(error.message, /team\.yaml/);
@@ -221,6 +252,23 @@ describe('序列化：写回的东西要能被自己读回来', () => {
   it('多行字符串走块标量，读回来一模一样', () => {
     const value = { prompt: '第一行\n第二行\n' };
     assert.deepEqual(parseYaml(stringifyYaml(value), { file: 'q.yaml' }), value);
+  });
+
+  /**
+   * 往返不变式的反例，收尾评审（标准轴）抓到的：
+   * 带前导空格的多行字符串写成块标量之后，比第一行浅的行会掉出块外，
+   * 于是**写出去的文件自己读不回来**——而症状是下一条命令才失败，离原因很远。
+   */
+  it('带前导空格的多行字符串照样往返一致（不许写出自己读不回的文件）', () => {
+    for (const value of [
+      { desc: '    第一行缩进了\n第二行没有\n' },
+      { desc: '\t制表开头\n普通行' },
+      { list: ['第一行\n第二行'] },
+      { desc: '正常\n多行\n' },
+    ]) {
+      const text = stringifyYaml(value);
+      assert.deepEqual(parseYaml(text, { file: 'q.yaml' }), value, `往返丢了：${text}`);
+    }
   });
 
   it('空映射与空序列有明确写法', () => {

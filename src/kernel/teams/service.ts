@@ -182,6 +182,25 @@ export class TeamAssetService implements TeamAssetLookup {
     };
   }
 
+  /**
+   * 这个 Agent 是按哪个模板成员起出来的（没有就是 null）。
+   *
+   * 拉进程时要用它取模板声明的额外 MCP 工具（SPEC §9.3：可选 MCP 工具）。
+   * **每次都现读文件**，与别处同理：人改了 team.yaml 的 mcpServers，
+   * 下一次拉起这个 Agent 就该生效。
+   */
+  async memberOfAgent(agent: {
+    id: string;
+    teamId: string | null;
+  }): Promise<TeamMemberAsset | null> {
+    if (agent.teamId === null || agent.teamId.trim() === '') return null;
+    const roster = await this.roster(agent.teamId);
+    const entry = roster.members.find((item) =>
+      item.instances.some((instance) => instance.id === agent.id),
+    );
+    return entry?.member ?? null;
+  }
+
   async summary(): Promise<{ total: number; broken: number; members: number }> {
     const { teams, broken } = await this.list();
     return {
@@ -332,19 +351,27 @@ export class TeamAssetService implements TeamAssetLookup {
       );
     }
 
+    // 已经按这个成员实例化出来的 Agent **不动**：它可能手上正有活，而"从名单里
+    // 去掉一个模板成员"与"停掉一个在跑的进程"是两件事。如实返回让调用方说出来，
+    // 否则人会以为移除成员顺带把 Agent 也收了。
+    //
+    // 认定"哪些实例属于这个成员位"必须复用 {@link TeamAssetService.roster} 那一套
+    // 前缀匹配。早先这里是 `name === <团队>-<成员>` 精确匹配，于是同一成员位起的
+    // 第二个实例（`<团队>-<成员>-2`）不会被算进来——警告整条消失，而人以为
+    // 移除成员时平台已经替他检查过了。两处规则分叉正是这类静默的来源。
+    //
+    // **必须在改名单之前问**：改完之后这个成员位已经不在 team.yaml 里了，
+    // roster 自然也就找不到它，实例会全部落进 unmatched，警告照样消失。
+    const instances =
+      (await this.roster(asset.name)).members.find((entry) => entry.member.name === memberName)
+        ?.instances ?? [];
+
     writeTeamYaml(asset.dir, {
       name: asset.name,
       title: asset.title,
       description: asset.description,
       members: asset.members.filter((m) => m.name !== memberName).map(toYamlMember),
     });
-
-    // 已经按这个成员实例化出来的 Agent **不动**：它可能手上正有活，而"从名单里
-    // 去掉一个模板成员"与"停掉一个在跑的进程"是两件事。如实返回让调用方说出来，
-    // 否则人会以为移除成员顺带把 Agent 也收了。
-    const instances = (await this.instances(asset.name)).filter(
-      (agent) => agent.name === defaultAgentName(asset.name, memberName),
-    );
 
     const updated = await this.require(asset.name);
     await this.options.eventLog.append({

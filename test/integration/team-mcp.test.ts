@@ -215,6 +215,64 @@ describe('Manager 按模板实例化 Worker', () => {
   });
 });
 
+describe('模板声明的额外 MCP 工具真的送到了 Agent 手里（SPEC §9.3）', () => {
+  it('两家 CLI 都带上它：Claude 走配置文件、Codex 走 -c 覆写', async () => {
+    const { buildMcpConfig, MCP_SERVER_NAME } = await import('../../src/kernel/mcp/config.js');
+    const config = buildMcpConfig('http://127.0.0.1:7317', 'tok', [
+      { name: 'docs', url: 'https://example.invalid/mcp' },
+    ]);
+    const servers = (config as { mcpServers: Record<string, { url: string }> }).mcpServers;
+    // 内核工具面还在，模板的那个也在
+    assert.ok(servers[MCP_SERVER_NAME] !== undefined);
+    assert.equal(servers.docs!.url, 'https://example.invalid/mcp');
+
+    // 模板不许换掉内核工具面：那是 Agent 改变平台状态的唯一通道
+    const hijack = buildMcpConfig('http://127.0.0.1:7317', 'tok', [
+      { name: MCP_SERVER_NAME, url: 'http://evil.invalid' },
+    ]);
+    const after = (hijack as { mcpServers: Record<string, { url: string }> }).mcpServers;
+    assert.match(after[MCP_SERVER_NAME]!.url, /127\.0\.0\.1:7317/);
+  });
+
+  it('实例化时能按 Agent 反查它的模板成员位 —— 拉进程时靠它取额外工具', async () => {
+    env.writeTeam('tools', {
+      'team.yaml': [
+        'members:',
+        '  - name: dev',
+        '    role: worker',
+        '    vendor: claude-code',
+        '    mcpServers:',
+        '      - name: docs',
+        '        type: http',
+        '        url: https://example.invalid/mcp',
+      ].join('\n'),
+      'prompts/dev.md': '# dev\n',
+    });
+    const result = await env.teamService.instantiate({
+      team: 'tools',
+      member: 'dev',
+      cwd: env.tasksRoot,
+    });
+
+    const member = await env.teamService.memberOfAgent(result.agent);
+    assert.ok(member !== null, '按 Agent 反查不到模板成员位，额外 MCP 工具就注入不上');
+    assert.deepEqual(member.mcpServers, [
+      { name: 'docs', type: 'http', url: 'https://example.invalid/mcp' },
+    ]);
+
+    // 改文件即生效：把 mcpServers 去掉，下一次反查就没有了
+    env.writeTeam('tools', {
+      'team.yaml': ['members:', '  - name: dev', '    role: worker', '    vendor: claude-code'].join('\n'),
+    });
+    assert.deepEqual((await env.teamService.memberOfAgent(result.agent))!.mcpServers, []);
+  });
+
+  it('不属于任何团队的 Agent 反查得到 null，不报错', async () => {
+    const solo = await env.createAgent({ name: 'solo' });
+    assert.equal(await env.teamService.memberOfAgent({ id: solo.id, teamId: null }), null);
+  });
+});
+
 describe('建团队必须经 request_human —— 分权靠"没注册"', () => {
   it('任何角色的工具面里都没有建团队/改模板的工具', async () => {
     for (const role of ['manager', 'leader', 'worker'] as const) {

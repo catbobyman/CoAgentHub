@@ -16,6 +16,7 @@
  *     这样 `coagent --json status` 与 `coagent status --json` 两种写法都成立；
  *   - 访问内核一律经 api-client.ts，不要裸写 fetch。
  */
+import { pathToFileURL } from 'node:url';
 import { Command, CommanderError } from 'commander';
 import { CoagentError, EXIT_OK, EXIT_USAGE } from '../shared/errors.js';
 import { loadConfig, type KernelConfig } from '../shared/config.js';
@@ -503,13 +504,29 @@ export async function main(argv: string[]): Promise<number> {
   return Number(process.exitCode ?? EXIT_OK);
 }
 
-main(process.argv.slice(2)).then(
-  (code) => {
-    process.exitCode = code;
-  },
-  (error) => {
-    // 兜底：任何漏网异常也只出中文一行，绝不打堆栈
-    process.stderr.write(`错误：${(error as Error)?.message ?? String(error)}\n`);
-    process.exitCode = 1;
-  },
-);
+/**
+ * 只有**被当作入口执行**时才跑，被 import 时不跑。
+ *
+ * 没有这道判断的话，任何 `import('src/cli/index.ts')` 都会就地执行一次 CLI——
+ * 而裸 `coagent` 的默认动作是"打印工作台摘要"，它会**自动拉起用户真实的守护进程**
+ * 与真实的 PostgreSQL 容器。测试里 import 它来检查命令树（见
+ * test/unit/cli-variadic-options.test.ts）就会碰用户的真实环境，
+ * 而 test/helpers/cli-env.ts 的隔离契约完全拦不住这条路——它拦的是子进程的环境变量。
+ *
+ * 这不是假想：本票收尾时就这么误启过一次本机的真实守护进程。
+ */
+const invokedAsEntry =
+  process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url;
+
+if (invokedAsEntry) {
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      // 兜底：任何漏网异常也只出中文一行，绝不打堆栈
+      process.stderr.write(`错误：${(error as Error)?.message ?? String(error)}\n`);
+      process.exitCode = 1;
+    },
+  );
+}

@@ -320,9 +320,12 @@ export class CollaborationSpaceService {
     }
     for (const member of members) {
       if (member.type !== 'team') continue;
-      // 团队目录可能已经被人删了，而成员行还在。那不该让整条投递失败——
-      // 空间里其他成员照样该收到消息。查不到就当这个团队此刻没人。
-      const agents = await this.options.agents.list({ teamId: member.id }).catch(() => []);
+      // **不吞异常**：这里查的是 agents 表（团队归属是列上的值），不读团队目录，
+      // 所以"团队目录被人删了"根本走不到这条路——它只会返回零行。
+      // 真会抛的是数据库故障，而把它吞成"这个团队此刻没人"的后果是：
+      // 消息一条都投不出去、没有任何报错、`syncProjections` 紧接着还会把这些
+      // Agent 的会话存档指针一起剪掉。宁可吵闹地失败。
+      const agents = await this.options.agents.list({ teamId: member.id });
       for (const agent of agents) ids.add(agent.id);
     }
     return [...ids];

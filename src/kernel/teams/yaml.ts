@@ -296,8 +296,12 @@ function parseMapping(reader: YamlReader, indent: number): Record<string, unknow
 function parseValueBelow(reader: YamlReader, keyLine: Line, indent: number): unknown {
   const nested = reader.peek();
   if (nested === null) return null;
-  // 序列允许与父键同缩进（YAML 惯例），这一档必须单独认，否则常见写法会被判成 null
-  if (nested.indent === indent && isSequenceLine(nested.text)) return parseSequence(reader, indent);
+  // 序列允许与父键同缩进（YAML 惯例），这一档必须单独认，否则常见写法会被判成 null。
+  // 还要告诉 parseSequence「同层的非序列行是父映射的下一个键」——否则
+  // `members:` / `- a` / `name: x` 这种最常见的写法会在 name 那一行报错。
+  if (nested.indent === indent && isSequenceLine(nested.text)) {
+    return parseSequence(reader, indent, { endsOnSiblingKey: true });
+  }
   if (nested.indent <= indent) return null;
   void keyLine;
   return parseBlock(reader, nested.indent);
@@ -313,7 +317,11 @@ function parseKey(reader: YamlReader, line: Line, raw: string): string {
   return text;
 }
 
-function parseSequence(reader: YamlReader, indent: number): unknown[] {
+function parseSequence(
+  reader: YamlReader,
+  indent: number,
+  options: { endsOnSiblingKey?: boolean } = {},
+): unknown[] {
   const result: unknown[] = [];
   for (;;) {
     const line = reader.peek();
@@ -322,6 +330,8 @@ function parseSequence(reader: YamlReader, indent: number): unknown[] {
       reader.fail(line, `缩进比同层的序列项多了 ${line.indent - indent} 个空格，对不齐。`);
     }
     if (!isSequenceLine(line.text)) {
+      // 序列与父键同缩进时，同层的 `键: 值` 是**父映射的下一个键**，不是混写
+      if (options.endsOnSiblingKey === true) return result;
       reader.fail(line, '这一层已经是序列（`- …`），不能再混一条 `键: 值`。');
     }
 
@@ -404,15 +414,28 @@ function parseFlowSequence(reader: YamlReader, line: Line, rest: string): unknow
   if (/[[\]{}]/.test(inner)) {
     reader.fail(line, '不支持嵌套的行内序列/映射。行内序列里只能放标量；要嵌套请改成 `- 项` 的块写法。');
   }
-  return splitFlowItems(inner).map((item) => {
+  const items = splitFlowItems(inner);
+  if (items === null) {
+    reader.fail(
+      line,
+      `行内序列 "${rest}" 里有没闭合的引号。一个杂散的引号会把后面的逗号一起吞掉，` +
+        '于是三项变成一项——所以这里报错而不是猜。',
+    );
+  }
+  return items.map((item) => {
     const trimmed = item.trim();
     if (trimmed === '') reader.fail(line, `行内序列 "${rest}" 里有一个空项（多打了一个逗号？）。`);
     return parseScalar(reader, line, trimmed);
   });
 }
 
-/** 按逗号切行内序列，引号里的逗号不算分隔符。 */
-function splitFlowItems(inner: string): string[] {
+/**
+ * 按逗号切行内序列，引号里的逗号不算分隔符。
+ *
+ * 引号没闭合时返回 **null**（调用方报错），绝不"尽力切一切"：
+ * `[a", b]` 里那个杂散引号会把逗号吞进字符串，把两项静默地变成一项。
+ */
+function splitFlowItems(inner: string): string[] | null {
   const items: string[] = [];
   let current = '';
   let quote: '"' | "'" | null = null;
@@ -438,31 +461,53 @@ function splitFlowItems(inner: string): string[] {
     }
     current += ch;
   }
+  if (quote !== null) return null;
   items.push(current);
   return items;
 }
 
+/**
+ * 解析一个带引号的标量，**并要求引号包住整个值**。
+ *
+ * ## 为什么不能只看 `endsWith(quote)`
+ *
+ * 因为 `"重要" 的说明 "补充"` 也以引号结尾。只看首尾的话它会被读成
+ * `重要" 的说明 "补充`——**接受了，但值是错的，而且不报错**。真 YAML 在这里报错，
+ * 我们也必须报错：本文件存在的全部理由就是"宁可拒绝，不要猜"。
+ *
+ * 所以这里逐字扫到**真正的收尾引号**，再要求它恰好是最后一个字符。
+ */
 function parseQuoted(reader: YamlReader, line: Line, text: string): string {
   const quote = text[0]!;
-  if (!text.endsWith(quote) || text.length < 2) {
-    reader.fail(line, `${quote === '"' ? '双' : '单'}引号没有闭合：${text}`);
-  }
-  const body = text.slice(1, -1);
-  if (quote === "'") {
-    // 单引号里唯一的转义是 '' → '
-    if (/(^|[^'])'($|[^'])/.test(body)) {
-      reader.fail(line, `单引号字符串里的单引号要写成两个（''）：${text}`);
-    }
-    return body.replace(/''/g, "'");
-  }
+  const kind = quote === '"' ? '双' : '单';
   let out = '';
-  for (let i = 0; i < body.length; i += 1) {
-    const ch = body[i]!;
+  let end = -1;
+
+  for (let i = 1; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote === "'") {
+      if (ch !== "'") {
+        out += ch;
+        continue;
+      }
+      // 单引号里唯一的转义是 '' → '
+      if (text[i + 1] === "'") {
+        out += "'";
+        i += 1;
+        continue;
+      }
+      end = i;
+      break;
+    }
+    if (ch === '"') {
+      end = i;
+      break;
+    }
     if (ch !== '\\') {
       out += ch;
       continue;
     }
-    const esc = body[i + 1];
+    const esc = text[i + 1];
     i += 1;
     switch (esc) {
       case 'n':
@@ -484,7 +529,7 @@ function parseQuoted(reader: YamlReader, line: Line, text: string): string {
         out += '/';
         break;
       case 'u': {
-        const hex = body.slice(i + 1, i + 5);
+        const hex = text.slice(i + 1, i + 5);
         if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
           reader.fail(line, `\\u 后面要跟 4 位十六进制：${text}`);
         }
@@ -495,6 +540,20 @@ function parseQuoted(reader: YamlReader, line: Line, text: string): string {
       default:
         reader.fail(line, `不认识的转义 \\${esc ?? ''}。双引号里支持 \\n \\t \\r \\" \\\\ \\/ \\uXXXX。`);
     }
+  }
+
+  if (end < 0) {
+    reader.fail(line, `${kind}引号没有闭合：${text}`);
+  }
+  if (end !== text.length - 1) {
+    reader.fail(
+      line,
+      `${kind}引号在中间就闭合了，后面还有 "${text.slice(end + 1)}"：${text}\n` +
+        '一个值要么整个包在引号里，要么整个不包。' +
+        (quote === '"'
+          ? '值里面要用引号请写成 \\"，或改用单引号包整个值。'
+          : "值里面要用单引号请写成两个（''），或改用双引号包整个值。"),
+    );
   }
   return out;
 }
@@ -586,7 +645,7 @@ function emit(value: unknown, indent: number, out: string[]): void {
     }
     for (const key of keys) {
       const child = (value as Record<string, unknown>)[key];
-      if (typeof child === 'string' && child.includes('\n')) {
+      if (typeof child === 'string' && child.includes('\n') && canUseBlockScalar(child)) {
         out.push(`${pad}${key}: ${child.endsWith('\n') ? '|' : '|-'}`);
         for (const bodyLine of child.replace(/\n$/, '').split('\n')) {
           out.push(bodyLine === '' ? '' : `${pad}  ${bodyLine}`);
@@ -610,6 +669,18 @@ function emit(value: unknown, indent: number, out: string[]): void {
   out.push(`${pad}${scalarText(value)}`);
 }
 
+/**
+ * 这段多行文本能不能安全地写成块标量。
+ *
+ * 不能的情形：**任何一行以空白开头**。块标量的内容缩进取自第一条非空行，
+ * 后面比它浅的行会掉出块外——写出来的文件于是自己都读不回来（往返不变式破了），
+ * 而症状是**下一条命令**才失败（"缩进比同层的键多了 2 个空格"），离原因很远。
+ * 这类值改走双引号加转义换行，读回来一模一样。
+ */
+function canUseBlockScalar(text: string): boolean {
+  return !text.split('\n').some((line) => /^[ \t]/.test(line));
+}
+
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -631,6 +702,8 @@ function scalarText(value: unknown): string {
 /** 会被读成别的类型、或读不回来的字符串一律加引号。宁可多加。 */
 function needsQuoting(text: string): boolean {
   if (text === '') return true;
+  // 换行必须转义：裸写会变成两行，第二行解析成别的东西
+  if (/[\r\n]/.test(text)) return true;
   if (text !== text.trim()) return true;
   if (text === 'null' || text === '~' || text === 'true' || text === 'false') return true;
   if (AMBIGUOUS_BOOLEANS.has(text)) return true;

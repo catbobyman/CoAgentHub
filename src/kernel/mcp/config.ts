@@ -33,13 +33,29 @@ export function mcpEndpointUrl(baseUrl: string, token: string): string {
  * "自由文本一律走文件"的说明），并附带 `--strict-mcp-config`，
  * 保证用户机器上的 .mcp.json 不会悄悄混进 Worker 的工具面。
  */
-export function buildMcpConfig(baseUrl: string, token: string): Record<string, unknown> {
-  return {
-    mcpServers: {
-      [MCP_SERVER_NAME]: {
-        type: 'http',
-        url: mcpEndpointUrl(baseUrl, token),
-      },
+/** 模板作者为某个成员声明的额外 MCP server（SPEC §9.3：可选 MCP 工具）。 */
+export interface ExtraMcpServer {
+  name: string;
+  url: string;
+}
+
+export function buildMcpConfig(
+  baseUrl: string,
+  token: string,
+  extraServers: readonly ExtraMcpServer[] = [],
+): Record<string, unknown> {
+  const servers: Record<string, unknown> = {
+    [MCP_SERVER_NAME]: {
+      type: 'http',
+      url: mcpEndpointUrl(baseUrl, token),
     },
   };
+  // 内核工具面**先写**、模板的后写，但同名不许覆盖它——teams/schema.ts 已经在
+  // 校验层挡掉了叫 coagenthub 的 server，这里再兜一道：它是 Agent 改变平台状态的
+  // 唯一通道，被模板换掉的话，症状是"这个 Worker 的提交全部落到别处去了"。
+  for (const server of extraServers) {
+    if (server.name === MCP_SERVER_NAME) continue;
+    servers[server.name] = { type: 'http', url: server.url };
+  }
+  return { mcpServers: servers };
 }
