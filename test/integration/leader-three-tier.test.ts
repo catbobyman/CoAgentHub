@@ -314,6 +314,51 @@ describe('三层验收链：一个需求 → Leader 拆两个子任务 → 逐�
   });
 });
 
+describe('一个需求进来时，Manager 手上的名单必须与"不越级"这条规矩一致', () => {
+  it('`coagent do` 的澄清消息把 Leader 单独列出来，并说清队里的 Worker 要经它', async () => {
+    const started = await env.taskService.startWork({ request: '给订单服务加限流' });
+    assert.equal(started.routing.mode, 'manager');
+    assert.equal(started.task, null, '澄清阶段不该有任务');
+
+    const clarify = deliveriesTo(manager.id).find((d) => d.text.startsWith('【人机频道】'));
+    assert.ok(clarify, 'Manager 该收到澄清消息');
+
+    // 1. Leader 单独成段，并带着"整块活派给它"的说明
+    assert.match(clarify.text, /当前可派的 Team Leader/);
+    assert.match(clarify.text, new RegExp(leader.name));
+    assert.match(clarify.text, /整块活派给 Leader/);
+
+    // 2. 队里的两个 Worker 落在"请经它们的 Leader"那一段，不是"可直接派"那一段
+    const managedLine = clarify.text
+      .split('\n')
+      .find((line) => line.includes('请经它们的 Leader'));
+    assert.ok(managedLine, `名单里缺"请经 Leader"那一段：\n${clarify.text}`);
+    for (const worker of [dev1, dev2]) {
+      assert.ok(managedLine.includes(worker.name), `${worker.name} 该被标成"要经 Leader"`);
+    }
+    assert.doesNotMatch(clarify.text, /当前可直接派的 Worker/);
+
+    // 3. 团队归属要写出来：光看名字，Manager 分不出"独立 Worker"与"某队的队员"
+    assert.match(clarify.text, new RegExp(`团队 ${TEAM}`));
+  });
+
+  it('没有 Leader 的团队 / 独立 Worker 仍然是"可直接派"，不被这条规矩误伤', async () => {
+    const solo = await env.createAgent({ name: 'solo-worker', role: 'worker' });
+    // 把队里那个 Leader 停用，这个团队就退回两层结构
+    const record = await env.agentStore.require(leader.id);
+    await env.agentStore.transitionState(record.id, [record.state], 'disabled');
+
+    await env.taskService.startWork({ request: '随手一件小事' });
+    const clarify = deliveriesTo(manager.id).find((d) => d.text.startsWith('【人机频道】'));
+    assert.ok(clarify);
+    assert.doesNotMatch(clarify.text, /Team Leader/, '停用的 Leader 不该出现在可派名单里');
+    assert.match(clarify.text, /当前可直接派的 Worker/);
+    for (const name of [solo.name, dev1.name, dev2.name]) {
+      assert.ok(clarify.text.includes(name), `${name} 该可以被直接派`);
+    }
+  });
+});
+
 describe('团队频道：同一份消息按视图过滤投影（SPEC §7）', () => {
   it('三层的事件全带 team_id；按 team / task 两个维度投影出来的是同一批行的子集', async () => {
     const managerClient = await connect(manager.token);
@@ -344,6 +389,15 @@ describe('团队频道：同一份消息按视图过滤投影（SPEC §7）', ()
     const subThread = await env.eventLog.query({ taskId: subOne, limit: 200 });
 
     assert.ok(teamChannel.length > 0, '团队频道不该是空的');
+    // 下面几条断言拿的都是"一页"。先证明这一页没被截断，否则"某条事件不在里面"
+    // 完全可能只是它落在了第 201 条上，而断言照样绿（本项目栽过四次）。
+    for (const [label, page] of [
+      ['团队频道', teamChannel],
+      ['父任务线程', parentThread],
+      ['子任务线程', subThread],
+    ] as const) {
+      assert.ok(page.length < 200, `${label}超过一页，下面的断言不可信（${page.length} 条）`);
+    }
     for (const event of teamChannel) assert.equal(event.teamId, TEAM);
 
     // 投影是"同一条流的过滤"，不是另一份日志：两条任务线程上**任务域与会话域**的

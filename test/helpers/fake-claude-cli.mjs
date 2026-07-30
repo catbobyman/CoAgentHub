@@ -291,7 +291,33 @@ function writeLeaderState() {
   fs.writeFileSync(behavior.leaderStateFile, JSON.stringify(leaderState), 'utf8');
 }
 
+/**
+ * 把一次注入切成一条条以【…】开头的段。
+ *
+ * 一个回合里到达的多条消息会被内核合成"历史区 + 当前消息"一个包（见
+ * prompts/injection.ts），而 Leader 天然会撞上这一档：两个 Worker 几乎同时提交，
+ * 两条【待你验收】就并进同一个包里。只认包里的最后一条的话，另一个子任务会
+ * 永远停在 submitted——那正是这条链上最难查的失败形态。
+ */
+function messageSegments(text) {
+  const segments = [];
+  let current = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^【[^】]+】/.test(line)) {
+      current = [line];
+      segments.push(current);
+    } else if (current !== null) {
+      current.push(line);
+    }
+  }
+  return segments.map((lines) => lines.join('\n'));
+}
+
 async function runLeaderFlow(text) {
+  for (const segment of messageSegments(text)) await runLeaderSegment(segment);
+}
+
+async function runLeaderSegment(text) {
   const config = behavior.leader ?? {};
   const { client, call } = await connectKernelTools('fake-claude-leader');
   try {
