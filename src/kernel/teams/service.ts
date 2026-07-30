@@ -414,28 +414,29 @@ export class TeamAssetService implements TeamAssetLookup {
   /**
    * 按模板实例化一个成员。
    *
-   * ## 为什么 leader 档在这里被显式拒绝
+   * ## leader 档在 06 号票解锁
    *
-   * 平台协议层（SPEC §9.2 第一层）按角色出厂，而 `leader` 那一份属于 06 号票，
-   * 现在还不存在。放行的后果不是"功能弱一点"，而是**起出一个没有平台协议的
-   * 派单方**：它拿得到 delegate_task / accept_result（工具面按角色注册，leader
-   * 那一档已经在了），却没被告知任务目录归谁、什么结果不许 accept、不越级是什么
-   * 意思。症状会是"Leader 把 Worker 自评 BLOCKED 的活验收通过了"，而人只会觉得
-   * 模型不行。能力必须可声明为"没有"——所以这里报错并指向 06 号票。
+   * 05 号票在这里显式拒绝过 `leader`，理由是平台协议层（SPEC §9.2 第一层）按角色
+   * 出厂而那一份还不存在——放行等于起出一个拿着派单/验收工具、却没被告知
+   * "任务目录归谁、哪些结果不许 accept、不越级是什么意思"的派单方。
+   * 06 号票补上了 `LEADER_PROTOCOL_PROMPT`，那个前提消失了，所以这里放行。
+   *
+   * **但只放行"按模板"这一条路**：Leader 的身份提示词必须来自团队资产
+   * （`prompts/<成员>.md`）。手写身份起 Leader 的路依然不存在——Manager 的
+   * `spawn_worker` 手写分支写死了 `role: 'worker'`，人那一侧要起就得先把它写进
+   * 某个团队的 team.yaml。这不是多余的仪式：Leader 是一个团队的组织结构，
+   * 它该跟团队一起被人看见、被 git 管起来。
+   *
+   * ## 一个团队只能有一个活着的 Leader
+   *
+   * 模板那一侧 {@link TeamAssetService.addMember} 已经挡住"第二个 leader 成员位"，
+   * 但**实例那一侧还有一条路**：给同一个 leader 成员位起第二个实例（换个 name）。
+   * 两个 Leader 会各维护一份 plan.md、各自派单、各自验收，而团队频道上看起来只是
+   * "有人在重复干活"。所以这里也挡一道，并且明确告诉调用方怎么换人。
    */
   async instantiate(request: InstantiateRequest): Promise<InstantiateResult> {
     const { team, member } = await this.requireMember(request.team, request.member);
-    if (member.role === 'leader') {
-      throw new CoagentError(
-        'precondition_failed',
-        `成员 "${member.name}" 在团队「${team.name}」里的角色是 leader，而 Leader 的平台协议层还没出厂（06 号票）。` +
-          '现在把它起出来，会得到一个拿着派单/验收工具、却没被告知平台纪律的派单方——' +
-          '它不知道任务目录归谁、哪些结果不许 accept、不越级是什么意思。' +
-          `请先实例化 worker 成员（${team.members.filter((m) => m.role === 'worker').map((m) => m.name).join('、') || '这个团队暂时没有 worker 成员'}），` +
-          '团队内的拆解与验收暂由你自己承担。',
-        { details: { team: team.name, member: member.name, role: member.role, blockedBy: 'ticket-06' } },
-      );
-    }
+    if (member.role === 'leader') await this.assertNoLiveLeader(team);
 
     const agentName = (request.name ?? defaultAgentName(team.name, member.name)).trim();
     const agent = await this.options.agents.create({
@@ -474,6 +475,34 @@ export class TeamAssetService implements TeamAssetLookup {
       `已按模板实例化：团队 ${team.name} 的 ${member.name} → Agent ${agent.name}（${agent.id}）`,
     );
     return { agent, team, member };
+  }
+
+  /**
+   * 这个团队此刻有没有活着的 Leader 实例（SPEC §5：一个团队一个 Leader）。
+   *
+   * **`disabled` 不算活着**：人显式停用一个 Leader 正是"换人"的第一步，
+   * 若停用之后仍然起不了新的，这道闸门就从"防重复"变成了"锁死"。
+   * `error` 算活着——那是个还在册、待人排障的 Leader，多起一个只会让两份
+   * plan.md 同时存在，而根因一点没解决。
+   */
+  private async assertNoLiveLeader(team: TeamAsset): Promise<void> {
+    const live = (await this.instances(team.name)).filter(
+      (agent) => agent.role === 'leader' && agent.state !== 'disabled',
+    );
+    if (live.length === 0) return;
+    throw new CoagentError(
+      'conflict',
+      `团队「${team.name}」已经有一个 Leader 在册了：${live.map((a) => `${a.name}（${a.state}）`).join('、')}。` +
+        '一个团队只能有一个 Leader（SPEC §5）——两个 Leader 会各维护一份 plan.md、各自派单各自验收，' +
+        '而在团队频道上只表现为"有人在重复干活"。' +
+        `要换人请先停用现有的那个：\`coagent agent disable ${live[0]!.name}\`，再实例化新的。`,
+      {
+        details: {
+          team: team.name,
+          liveLeaders: live.map((a) => ({ id: a.id, name: a.name, state: a.state })),
+        },
+      },
+    );
   }
 }
 

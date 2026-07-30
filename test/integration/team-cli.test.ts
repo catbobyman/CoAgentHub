@@ -365,8 +365,8 @@ describe('coagent team spawn：人这一侧的按模板实例化', () => {
     assert.equal(agents.agents.find((a) => a.name === 'research-digger')!.teamId, 'research');
   });
 
-  it('内置模板的 leader 成员被拒，理由说到点子上', async () => {
-    const refused = await runCli([
+  it('内置模板的 leader 成员起得出来（06 号票解锁），第二个被挡住', async () => {
+    const spawned = await runCli([
       'team',
       'spawn',
       'coding',
@@ -374,9 +374,24 @@ describe('coagent team spawn：人这一侧的按模板实例化', () => {
       '--cwd',
       dataRoot,
       '--no-start',
+      '--json',
     ]);
-    assert.notEqual(refused.code, 0);
-    assert.match(refused.stderr, /平台协议层/);
-    assert.match(refused.stderr, /dev|review/);
+    assert.equal(spawned.code, 0, spawned.stderr);
+    assert.equal(json<{ agent: { name: string } }>(spawned).agent.name, 'coding-leader');
+
+    // 一个团队只能有一个 Leader（SPEC §5）：换个名字也不行
+    const second = await runCli([
+      'team',
+      'spawn',
+      'coding',
+      'leader',
+      '--name',
+      'coding-leader-2',
+      '--cwd',
+      dataRoot,
+      '--no-start',
+    ]);
+    assert.notEqual(second.code, 0);
+    assert.match(second.stderr, /plan\.md/);
   });
 });

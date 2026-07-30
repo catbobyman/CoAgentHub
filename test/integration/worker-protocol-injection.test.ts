@@ -188,6 +188,98 @@ describe('Manager 的平台协议层 (SPEC §5、§9.2)', () => {
   });
 });
 
+describe('Leader 的平台协议层 (SPEC §5、§8.5、§9.2；06 号票)', () => {
+  it('按角色注入 Leader 那一份：双重身份、plan.md 所有权、不越级、交付回上一层', async () => {
+    await supervisor.create({ name: 'lead', vendor: 'claude-code', cwd: workDir, role: 'leader' });
+    const prompt = (await waitForInvocations(1))[0]!.appendSystemPrompt ?? '';
+
+    assert.match(prompt, /CoAgenthub 平台协议（Team Leader）/);
+
+    // 1. 双重身份：对上承接方、对下派单方。这是 Leader 与另外两个角色的根本差别，
+    //    没说透的话最可能的形态是"团队干完了却不知道还要交上去"。
+    assert.match(prompt, /承接方/);
+    assert.match(prompt, /派单方/);
+    for (const tool of [
+      'ack_task',
+      'submit_task',
+      'delegate_task',
+      'accept_result',
+      'request_revision',
+    ]) {
+      assert.match(prompt, new RegExp(tool), `Leader 协议层缺少工具 ${tool} 的说明`);
+    }
+
+    // 2. plan.md 所有权（SPEC §8.5）：归 Leader、可整体重写、派单工具不查它
+    assert.match(prompt, /plan\.md 归你全权所有/);
+    assert.match(prompt, /整体重写/);
+    assert.match(prompt, /派单工具不查/);
+    // 最小可解析语法要教，否则 09 号票的观察者一个节点都解析不出来
+    assert.match(prompt, /depends_on/);
+    assert.match(prompt, /assigned_to/);
+    assert.match(prompt, /\[~\]/);
+
+    // 3. 不越级（SPEC §5）：往上经 Manager，且 escalate 要发在正确的线程上
+    assert.match(prompt, /不越级/);
+    assert.match(prompt, /request_human/);
+    assert.match(prompt, /发在你派出去的子任务上没有用/);
+
+    // 4. 验收纪律与 Manager 那份同源：非成功结果不许放行
+    assert.match(prompt, /REVISION_NEEDED/);
+    assert.match(prompt, /内核不允许你 accept/);
+
+    // 5. 刻意没有的能力必须被明说成"没有"，否则模型会去模拟它
+    assert.match(prompt, /spawn_worker/);
+  });
+
+  it('三份协议层互不串味：Leader 不谈人机频道，Manager 不谈接单', async () => {
+    await supervisor.create({ name: 'w1', vendor: 'claude-code', cwd: workDir, role: 'worker' });
+    await supervisor.create({ name: 'lead', vendor: 'claude-code', cwd: workDir, role: 'leader' });
+    await supervisor.create({
+      name: 'manager',
+      vendor: 'claude-code',
+      cwd: workDir,
+      role: 'manager',
+    });
+    const prompts = (await waitForInvocations(3)).map((i) => i.appendSystemPrompt ?? '');
+
+    const worker = prompts.find((p) => /协议（Worker）/.test(p));
+    const leader = prompts.find((p) => /协议（Team Leader）/.test(p));
+    const manager = prompts.find((p) => /协议（Manager）/.test(p));
+    assert.ok(worker && leader && manager, `三份协议层都该被注入，实得 ${prompts.length} 份`);
+
+    // Worker 那份不该长出派单能力
+    assert.ok(!/delegate_task/.test(worker!), 'Worker 的协议层不该教它派单');
+    // Manager 那份不该教它接单：它头顶只有人，人机频道走的是会话不是任务
+    assert.ok(!/ack_task/.test(manager!), 'Manager 的协议层不该教它接单');
+    // Leader 那份不该教它怎么跟人聊天——人机频道那一整节是 Manager 专有的。
+    // Leader 提到 conversationId 只有一处，而且是"不要传下去"，不是"回话用它"。
+    assert.ok(
+      !/随便聊两句不等于要开工/.test(leader!),
+      'Leader 不该拿到 Manager 的人机频道纪律',
+    );
+    assert.match(leader!, /人机频道是 Manager 与人的/);
+    assert.ok(
+      !/回话就用 `?send_message`? 并带上这个 conversationId/.test(leader!),
+      'Leader 没有人机频道那条会话，不该被教怎么往里回话',
+    );
+    // 但 Leader 那份必须同时有两侧的动作
+    assert.ok(/ack_task/.test(leader!) && /delegate_task/.test(leader!));
+  });
+
+  it('Manager 那份写清了"团队有 Leader 时派 Leader、验团队总产出"', async () => {
+    await supervisor.create({
+      name: 'manager',
+      vendor: 'claude-code',
+      cwd: workDir,
+      role: 'manager',
+    });
+    const prompt = (await waitForInvocations(1))[0]!.appendSystemPrompt ?? '';
+    assert.match(prompt, /人 → Manager → Team Leader → Worker/);
+    assert.match(prompt, /不要替它拆子任务/);
+    assert.match(prompt, /验团队总产出/);
+  });
+});
+
 describe('内核工具面的注入 (SPEC §10)', () => {
   it('每个 Agent 拿到指向自己那条 URL 的 MCP 配置，并附 --strict-mcp-config', async () => {
     const agent = await supervisor.create({
