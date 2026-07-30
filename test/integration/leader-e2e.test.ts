@@ -282,6 +282,7 @@ describe('三层端到端 (SPEC §5、§14；06 号票第 5 条)', () => {
 
     // ---- 6. 不越级：Manager 从没给任何一个 Team Worker 发过消息 ----
     const managerActor = `agent:${idOf('manager')}`;
+    const leaderActor = `agent:${idOf(LEADER)}`;
     for (const worker of [DEV1, DEV2]) {
       const { events, count } = await api<{ events: KernelEvent[]; count: number }>(
         `/api/events?agentId=${idOf(worker)}&types=agent.message.user&limit=200`,
@@ -289,6 +290,15 @@ describe('三层端到端 (SPEC §5、§14；06 号票第 5 条)', () => {
       // 拿一页去断言"一条都没有"必须先证明这一页没被截断：截断之后
       // 越级的那条完全可能就落在第 201 条上，而断言照样是绿的（本项目栽过四次）
       assert.ok(count < 200, `这个 Worker 的消息超过一页，断言不可信（count=${count}）`);
+      // **先证明这条查询不是空的**。"没有来自 Manager 的消息"与"这条查询压根没查到
+      // 任何东西"（写错了过滤条件、事件没挂 agentId…）在断言结果上长得一模一样，
+      // 都是绿的。观察脚本上就栽过一次：查询写错了，三个 Agent 全报 0 条，
+      // 看起来像"完美的不越级"，其实是什么都没查到。
+      const fromLeader = events.filter((e) => e.actor === leaderActor);
+      assert.ok(
+        fromLeader.length > 0,
+        `${worker} 一条来自 Leader 的消息都没有——这条查询是空的，下面的断言不作数`,
+      );
       assert.deepEqual(
         events.filter((e) => e.actor === managerActor).map((e) => e.id),
         [],
