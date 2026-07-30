@@ -268,6 +268,52 @@ const ESCALATE_REASON_LABEL: Record<EscalateReason, string> = {
  * "同一条任务线程"（推演 §4.5 二次转向）。所以这里明确说这是**对方**在处理的任务，
  * 不是暗示收件人自己有这个任务；收件人要回话，一律显式带上这个 taskId。
  */
+/**
+ * 人往任务线程插的一句话（15 号票；SPEC §7 人类介入原语）。
+ *
+ * ## 为什么不复用 renderRequestMessage
+ *
+ * 那条是 Agent 之间的 request，措辞里有"对方在等你回应""不一定是你的任务"这类
+ * 只在 Agent 间成立的话。人插话的语义完全不同，有三点必须说清楚，而且**必须
+ * 在消息正文里说**——模型看不到我们的事件日志：
+ *
+ *   1. **说话的是人**，不是另一个 Agent。人是最高协调者（SPEC §5），他的话
+ *      优先于派单方此前的指示；把它渲染成一条普通 request，模型会按"同级协作者
+ *      的一个建议"来权衡，而那不是它应有的权重。
+ *   2. **打断与排队要如实告知**。被打断的那一回合是**半途停下**的，模型必须知道
+ *      自己刚才那步没做完——不说的话它会以为自己已经做完了，而 progress/ 里
+ *      什么都没有。这一条是打断语义能不能用的关键：一个不知道自己被打断过的
+ *      Agent，恢复出来的上下文是错的。
+ *   3. **不要停下等回复**。人插话通常是纠偏而不是提问；渲染成 request 会让
+ *      Worker 停在那里等一个永远不来的答复（人没打算再说什么）。
+ */
+export function renderHumanTaskMessage(
+  task: TaskRecord,
+  text: string,
+  options: { interrupt: boolean },
+): string {
+  return [
+    options.interrupt ? '【人插话·已打断你当前的回合】' : '【人插话】',
+    '',
+    `任务 id：${task.id}（${task.title}）`,
+    '',
+    '人说：',
+    '',
+    text.trim(),
+    '',
+    ...(options.interrupt
+      ? [
+          '**你刚才那一步是被中途打断的，没有做完。** 先按上面这句话重新判断该干什么，',
+          '再决定要不要把被打断的那步重做一遍；把这次打断与你的判断写进 progress/。',
+          '',
+        ]
+      : []),
+    '说话的是**人**（平台的最高协调者），不是另一个 Agent——他的指示优先于此前派单方的说法。',
+    '如果这句话与 spec.md 冲突，以人这句话为准，并用 send_message 把冲突点说出来。',
+    '不需要为此停下等回复：照着做，有进展再播报。',
+  ].join('\n');
+}
+
 export function renderRequestMessage(
   task: TaskRecord,
   input: { fromAgentName: string; requestType: RequestType; text: string },

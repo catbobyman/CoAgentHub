@@ -21,6 +21,8 @@ import type { ProjectService } from '../projects/service.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import type { TaskService } from '../tasks/service.js';
 import type { TeamAssetService } from '../teams/service.js';
+import type { ApprovalGate } from '../approvals/gate.js';
+import type { ApprovalService } from '../approvals/service.js';
 import { WsHub } from './ws.js';
 
 export interface ApiServerOptions {
@@ -74,6 +76,16 @@ export interface ApiServerOptions {
    * 派单方的工具面里含 create_project / close_project，缺了项目服务就没法注册。
    */
   agentStore?: AgentStore;
+  /**
+   * 逐操作审批（15 号票；SPEC §2 约束 5）。两件东西一起给才有意义：
+   * `approvalGate` 决定谁的工具面上挂审批桥（判据与监督者传不传旗标共用一个函数），
+   * `approvalService` 让收件箱的 approve/reject 认得审批条目。
+   *
+   * 都不给 = 平台没有逐操作审批这回事。这不会造成半截状态：产生审批条目的唯一
+   * 入口就是审批服务自己，没有它就不会有条目要批。
+   */
+  approvalGate?: ApprovalGate;
+  approvalService?: ApprovalService;
   /** 收到 POST /api/daemon/stop 时调用；由守护进程注入优雅停机逻辑 */
   onStopRequest?: () => void | Promise<void>;
   /** 供 /api/status 汇报的附加信息，后续票（调度器/Agent 池）往这里挂 */
@@ -236,7 +248,12 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
   }
 
   if (options.taskService !== undefined) {
-    registerTaskRoutes(app, { taskService: options.taskService, eventLog, wrap });
+    registerTaskRoutes(app, {
+      taskService: options.taskService,
+      eventLog,
+      ...(options.approvalService !== undefined ? { approvals: options.approvalService } : {}),
+      wrap,
+    });
     // MCP 端点要齐六样才挂：任务域、项目域、协作空间域、团队域、Agent 记录、Agent 生命周期。
     // 缺一样就不挂，而不是挂一个少几个工具的——后者的症状是某个角色的 Agent
     // 静静地少了几个能力，不报任何错（见 tool-kit.ts 关于必填字段的说明）。
@@ -256,6 +273,7 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
         teamService: options.teamService,
         lifecycle,
         agentStore: options.agentStore,
+        ...(options.approvalGate !== undefined ? { approvals: options.approvalGate } : {}),
         ...(options.onError !== undefined ? { onError: options.onError } : {}),
       });
     }

@@ -49,6 +49,16 @@ export const AGENT_EVENT_TYPES = {
   toolResult: 'agent.tool.result',
 
   turnEnded: 'agent.turn.ended',
+  /**
+   * 一个正在跑的回合被**打断**了（15 号票；SPEC §6：人可打断，Agent 间永不互相打断）。
+   *
+   * 只有打断真的执行了才发——排队的那条走 {@link messageQueued}。两者必须能在
+   * 时间流上一眼分辨：GUI 的 A 型时间流要在"人插进来"这一刻画一条线，
+   * 而"消息排到回合之后"在观感上是完全不同的一件事。
+   *
+   * payload.by 是打断者（`mayInterrupt` 只放行人与内核，所以只可能是这两者）。
+   */
+  turnInterrupted: 'agent.turn.interrupted',
 
   /**
    * 额度状态播报（SPEC §2 约束 2 的一等故障态，11 号票据此冻结厂商池）。

@@ -40,6 +40,24 @@ export const DEFAULT_PG_VOLUME = 'coagenthub-pgdata';
 export const FALLBACK_PG_PASSWORD = 'coagenthub-bootstrap';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+/**
+ * 平台级的逐操作审批策略（15 号票；SPEC §2 约束 5）。
+ *
+ * 类型定在 shared 而不是 adapters，只为了守住依赖方向：判据函数在
+ * `kernel/adapters/approval.ts`（那里才认识 AdapterCapabilities），而配置层
+ * 不该反向依赖内核。三档的完整语义与取舍写在那个文件里，改之前先读它。
+ *
+ * - `off`（默认）：谁都不接逐操作审批，一律走静态策略 {@link AgentsConfig.permissionMode}。
+ * - `required`：所有 Agent 都必须逐操作审批；不支持的厂商**拒绝拉起**。
+ * - `where-supported`：支持的厂商开审批，不支持的显式降级并留下事件。
+ *
+ * 形状刻意与 `agents.vendors.codex.windowsSandbox` 对齐——那也是一个"某家 CLI
+ * 没有这个能力时怎么办"的开关，两处同形状，用户学一次就够。
+ */
+export type ApprovalPolicy = 'off' | 'required' | 'where-supported';
+
+export const APPROVAL_POLICIES: readonly ApprovalPolicy[] = ['off', 'required', 'where-supported'];
 /** PG 数据卷策略：auto 按平台自动决定，bind 用宿主目录，volume 用 Docker 具名卷。 */
 export type PgStorageMode = 'auto' | 'bind' | 'volume';
 
@@ -172,6 +190,25 @@ export interface AgentsConfig {
    * 逐操作审批（仅 Claude Code 支持，SPEC §2 约束 5）由 15 号票接入。
    */
   permissionMode: 'default' | 'accept-edits' | 'plan' | 'bypass';
+  /**
+   * 逐操作审批策略（15 号票；SPEC §2 约束 5）。三档的语义、以及为什么默认关着，
+   * 见 kernel/adapters/approval.ts 的 {@link ApprovalPolicy}。
+   *
+   * 与 `permissionMode` 是**两个维度**，别把它们合成一个：前者说"文件编辑要不要
+   * 我点头"（静态策略，三家都有），后者说"危险操作要不要**人**点头"
+   * （运行中回调，只有 Claude Code 有）。合成一个的直接后果是 `bypass` 档会
+   * 顺手把人的审批也绕过去。
+   */
+  approvalMode: ApprovalPolicy;
+  /**
+   * 一条审批请求多久没人处理就按**拒绝**收口，默认 30 分钟。
+   *
+   * 必须有上限：没有超时的话，一次没人处理的审批会把那个 Agent 的这一步操作
+   * 永久挂住，而症状是"Worker 不动了"——与进程崩溃、与回合卡死长得一模一样。
+   * 到点按拒绝而不是放行：无人值守时把危险操作默认放行，正是逐操作审批要防的
+   * 那件事。0 = 不超时（不推荐，理由同上）。
+   */
+  approvalTimeoutMs: number;
   vendors: {
     claudeCode: VendorCliConfig;
     codex: CodexVendorConfig;
@@ -388,6 +425,19 @@ function loadAgentsConfig(
     'COAGENTHUB_CLAUDE_COMMAND_ARGS',
   );
 
+  const approvalMode = (env.COAGENTHUB_AGENT_APPROVAL_MODE ??
+    file.approvalMode ??
+    'off') as ApprovalPolicy;
+  if (!APPROVAL_POLICIES.includes(approvalMode)) {
+    throw new CoagentError(
+      'invalid_request',
+      `agents.approvalMode 只能是 ${APPROVAL_POLICIES.join(' / ')}，实得 "${approvalMode}"。` +
+        `（off = 不接逐操作审批；required = 所有 Agent 都要，不支持的厂商拒绝拉起；` +
+        `where-supported = 支持的开、不支持的显式降级。）`,
+      { details: { approvalMode } },
+    );
+  }
+
   const windowsSandbox = (env.COAGENTHUB_CODEX_WINDOWS_SANDBOX ??
     codex.windowsSandbox ??
     'refuse-create') as CodexVendorConfig['windowsSandbox'];
@@ -433,6 +483,12 @@ function loadAgentsConfig(
     maxNudges: parseCount(env.COAGENTHUB_TASK_MAX_NUDGES ?? file.maxNudges, 2, 'agents.maxNudges'),
     ...loadLoopGuardConfig(file, env),
     permissionMode,
+    approvalMode,
+    approvalTimeoutMs: parseCount(
+      env.COAGENTHUB_AGENT_APPROVAL_TIMEOUT_MS ?? file.approvalTimeoutMs,
+      30 * 60_000,
+      'agents.approvalTimeoutMs',
+    ),
     vendors: {
       claudeCode: {
         command: env.COAGENTHUB_CLAUDE_COMMAND ?? claude.command ?? 'claude',

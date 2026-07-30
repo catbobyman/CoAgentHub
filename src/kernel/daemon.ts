@@ -18,6 +18,9 @@ import { ensurePostgres, postgresStatus } from './docker/postgres.js';
 import { createApiServer, type ApiServer } from './api/server.js';
 import { createAdapterRegistry } from './adapters/registry.js';
 import { AgentSupervisor } from './agents/supervisor.js';
+import { ApprovalService } from './approvals/service.js';
+import { createApprovalGate } from './approvals/gate.js';
+import { MCP_SERVER_NAME } from './mcp/config.js';
 import { AgentMonitor } from './agents/monitor.js';
 import { NOTIFICATION_EVENT_TYPES } from './agents/events.js';
 import { AgentStore } from './agents/store.js';
@@ -294,6 +297,30 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     let dynamicSources: DynamicFactSources | null = null;
     const agentStore = new AgentStore(db);
 
+    // 逐操作审批（15 号票；SPEC §2 约束 5）。**必须排在监督者之前**：
+    // 监督者拉进程时要问网关「这次传不传 --permission-prompt-tool」，而 MCP 工具面
+    // 问的是同一个对象——两边各判各的就会出现「传了旗标、工具没注册」的分叉，
+    // 实测形态是 CLI 第一次要审批时那步操作直接失败，且原因看起来与审批毫无关系。
+    const approvalService = new ApprovalService({
+      eventLog,
+      timeoutMs: config.agents.approvalTimeoutMs,
+      onLog: (message) => logger.info(message),
+      onError: (error) => logger.error('逐操作审批出错', error),
+    });
+    const approvalGate = createApprovalGate({
+      policy: config.agents.approvalMode,
+      service: approvalService,
+      // 能力矩阵取自适配器自己的声明，不在这里另抄一份「哪家支持审批」
+      capabilitiesOf: (vendor) => registry.get(vendor).capabilities,
+      serverName: MCP_SERVER_NAME,
+    });
+    if (config.agents.approvalMode !== 'off') {
+      logger.info(
+        `逐操作审批已开启（agents.approvalMode = ${config.agents.approvalMode}，` +
+          `${Math.round(config.agents.approvalTimeoutMs / 60000)} 分钟无人处理按拒绝收口）。`,
+      );
+    }
+
     const supervisor = new AgentSupervisor({
       db,
       eventLog,
@@ -351,6 +378,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         }
         return buildDynamicContext(agent, dynamicSources);
       },
+      approvals: approvalGate,
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('Agent 监督者出错', error),
     });
@@ -511,6 +539,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       teamService,
       agentStore,
       managerService,
+      approvalGate,
+      approvalService,
       statusProviders,
       onError: (error) => logger.error('API 内部错误', error),
       onStopRequest: async () => {
@@ -578,6 +608,10 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         await monitor.stop().catch((e) => logger.error('停止内核监控失败', e));
         // Agent 子进程必须在关连接池之前停干净：留下的 CLI 进程会变成孤儿，
         // 而且监督者还在往库里写事件——顺序反了停机会挂住。
+        // 挂着的审批要在停 Agent 之前收口：它们各自卡着一个在飞的 MCP 请求，
+        // 不答复的话那些请求会挂到 HTTP 超时，而 Agent 侧只看到一个含糊的网络错误——
+        // 它无从知道「这一步没被放行」。按拒绝答复则是一句它读得懂的话。
+        await approvalService.shutdown().catch((e) => logger.error('收口逐操作审批失败', e));
         await supervisor.stopAll().catch((e) => logger.error('停止 Agent 进程失败', e));
         await pool.end().catch((e) => logger.error('关闭数据库连接池失败', e));
         clearDaemonState(config.paths);

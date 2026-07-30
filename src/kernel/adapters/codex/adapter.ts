@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { type ChildProcess } from 'node:child_process';
 import { CoagentError } from '../../../shared/errors.js';
 import { configFilePath } from '../../../shared/paths.js';
+import { approvalRefusalError, decideApprovalTool } from '../approval.js';
 import { createLineSplitter } from '../jsonl.js';
 import { execCli, killProcessTree, resolveExecutable, spawnCli } from '../spawn.js';
 import { MCP_SERVER_NAME } from '../../mcp/config.js';
@@ -276,9 +277,34 @@ export function buildPermissionArgs(
     });
   }
 
+  // 逐操作审批的**第二个执法点**（15 号票；SPEC §2 约束 5）。
+  //
+  // 主执法点在 `AgentSupervisor.startProcess`：它按平台策略与本家能力决定传不传
+  // approvalTool，`required` 档下压根不会走到这里。这一道兜的是**绕过监督者**
+  // 直接拿着 approvalTool 调适配器的路径（与 windowsSandboxRefusal 那两道同款结构）。
+  //
+  // 早先这里的处置是"记进 unsupported、发一条 error 事件然后照常跑"。那不够：
+  // 一个以为自己开了逐操作审批、实际跑在无审批状态下的 Codex Worker，是本项目
+  // 所有失败形态里代价最高的一种——用户按"有人把关"的预期把危险操作交给它，
+  // 而其实没有任何人在把关，且唯一的告知是一条无人值守时没人会看的事件。
+  // 所以改成**抛错**：判据与主执法点共用 decideApprovalTool，文案共用
+  // approvalRefusalError，两处说的是同一句话。
+  //
+  // 想让 Codex 在开着审批的平台上照样跑，正确做法是把 agents.approvalMode 设成
+  // "where-supported"——那一档监督者压根不会把 approvalTool 传下来，于是走不到这里。
+  if (permission.approvalTool) {
+    const decision = decideApprovalTool({
+      vendor: 'codex',
+      capabilities: codexCapabilities(options.platform),
+      // 能走到这里就说明调用方**要**逐操作审批，等价于 required 档
+      policy: 'required',
+      toolRef: permission.approvalTool,
+      mcpInjected: true,
+    });
+    if (decision.refusal !== null) throw approvalRefusalError('codex', decision.refusal);
+  }
+
   const unsupported: string[] = [];
-  // SPEC §2 约束 5：不支持就明说，绝不假装生效（15 号票接入逐操作审批时看这里）
-  if (permission.approvalTool) unsupported.push(`approvalTool=${permission.approvalTool}`);
   // Codex 没有 --allowedTools/--disallowedTools 的等价物（execpolicy .rules 是命令级白名单，
   // 语义对不上，不拿它硬凑）
   if (permission.allowedTools?.length) unsupported.push(`allowedTools=${permission.allowedTools.join(',')}`);
@@ -562,7 +588,10 @@ class CodexSession implements AgentSession {
         kind: 'error',
         message:
           `Codex 不支持以下审批策略字段，本次已忽略：${unsupported.join('、')}。` +
-          `（SPEC §2 约束 5：逐操作审批回调只有 Claude Code 有；Codex 只有静态策略。）`,
+          `（Codex 没有 --allowedTools/--disallowedTools 的等价物；execpolicy 的 .rules 是` +
+          `命令级白名单，语义对不上，不拿它硬凑。）` +
+          `注意逐操作审批 approvalTool **不在这条"忽略"名单里**——那一项会直接拒绝拉起，` +
+          `见 buildPermissionArgs 里的第二个执法点。`,
         detail: 'permission_policy_unsupported',
       });
     }

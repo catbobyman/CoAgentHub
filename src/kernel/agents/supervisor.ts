@@ -13,6 +13,8 @@ import type {
   PermissionPolicy,
   SessionExit,
 } from '../adapters/types.js';
+import { approvalRefusalError } from '../adapters/approval.js';
+import type { ApprovalGate } from '../approvals/gate.js';
 import { composeSystemPrompt } from '../prompts/protocol.js';
 import { renderDynamicLayer, type DynamicContext } from '../prompts/dynamic.js';
 import { renderMessagePacket, type InjectionReason, type PendingMessage } from '../prompts/injection.js';
@@ -38,7 +40,13 @@ export interface SupervisorSettings {
   maxResumeRetries: number;
   /** 重试退避基数（毫秒），第 n 次退避 n × 该值。 */
   resumeBackoffMs: number;
-  /** 默认审批策略。逐操作审批（approvalTool）由 15 号票接入。 */
+  /**
+   * 默认**静态**审批策略（SPEC §2 约束 5 的最小公约数）。
+   *
+   * 逐操作审批不在这里配：它按厂商能力分支，由 {@link AgentSupervisorOptions.approvals}
+   * 那个网关逐次决定，见 startProcess。混进这里的话，一份 `defaultPermission`
+   * 会同时表达"文件编辑要不要我点头"与"危险操作要不要**人**点头"两件不同的事。
+   */
   defaultPermission?: PermissionPolicy;
   /**
    * per-厂商的默认模型。Agent 自己没指定 model 时用它。
@@ -114,6 +122,14 @@ export interface AgentSupervisorOptions {
    * 起不来"是荒谬的权衡。失败时记一条错误事件并按无动态层继续（见 startProcess）。
    */
   dynamicContextFor?: (agent: AgentRecord) => Promise<DynamicContext | undefined>;
+  /**
+   * 逐操作审批网关（15 号票；SPEC §2 约束 5）。
+   *
+   * 不给 = 平台没有逐操作审批这回事（等价于 `approvalMode: 'off'`）。
+   * 给了之后，每次拉进程都问它一次——问的是**这一次**（这家 CLI、这次有没有
+   * 注入成 MCP），而不是一个启动时算好的全局布尔值。见 startProcess 的说明。
+   */
+  approvals?: ApprovalGate;
   onLog?: (message: string) => void;
   onError?: (error: unknown) => void;
 }
@@ -688,6 +704,29 @@ export class AgentSupervisor {
         reason,
       },
     });
+
+    // 打断**真的执行了**才发这条（15 号票：介入动作要是结构化事件，GUI 靠它渲染）。
+    //
+    // 单独一条而不是只靠上面那个 `interrupt: true` 字段：GUI 的 A 型时间流要在
+    // "人打断了它"这一刻画一条线，而按 payload 里的一个布尔值过滤事件，等于要求
+    // 每个消费者都知道 messageDelivered 的 payload 形状。事件类型是给消费者看的
+    // 索引，字段是细节——把一件独立的事藏在别人的字段里，最后一定有视图漏掉它。
+    if (current?.interrupt === true) {
+      await this.options.eventLog.append({
+        type: AGENT_EVENT_TYPES.turnInterrupted,
+        actor: ACTOR_KERNEL,
+        agentId,
+        teamId: agent.teamId,
+        projectId: agent.projectId,
+        payload: {
+          vendor: agent.vendor,
+          // 谁打断的：`mayInterrupt` 只放行人与内核，所以这里只可能是这两者之一
+          by: last.actor,
+          toSeq: last.seq,
+          note: '当前回合已被打断，这条消息立即注入而不是排在回合之后',
+        },
+      });
+    }
   }
 
   /**
@@ -824,13 +863,50 @@ export class AgentSupervisor {
       );
     }
 
+    // 逐操作审批（SPEC §2 约束 5；15 号票）。**每次拉进程现问一次**，不缓存：
+    // 判据里有 `mcpInjected` 这一项，而工具面就绪与否是逐次变化的（内核刚起来
+    // 那几秒 mcpBaseUrl 还是 null）。缓存成一个启动时算好的布尔值，就会出现
+    // "传了 --permission-prompt-tool、而这次根本没有工具面"的组合——CLI 会在
+    // 第一次要审批时让那步操作直接失败，且失败原因看起来与审批毫无关系。
+    const approval = this.options.approvals?.decide({
+      vendor: agent.vendor,
+      mcpInjected: mcpConfig !== undefined,
+    }) ?? { approvalTool: null, refusal: null, degradation: null };
+    if (approval.refusal !== null) {
+      // 与 codex 适配器那个执法点抛的是**同一个函数造的同一段话**（t23 的教训：
+      // 同一动作的两个执法点不该给出两种说法）。
+      throw approvalRefusalError(agent.vendor, approval.refusal);
+    }
+    if (approval.degradation !== null) {
+      // 降级是用户在 `where-supported` 档里主动选的，所以它可以发生——
+      // 但绝不能安静地发生。这条事件让 `coagent agent logs` 看得见
+      // "这个 Agent 的危险操作其实没有人在把关"。
+      await this.options.eventLog
+        .append({
+          type: AGENT_EVENT_TYPES.error,
+          actor: ACTOR_KERNEL,
+          agentId: agent.id,
+          teamId: agent.teamId,
+          projectId: agent.projectId,
+          payload: {
+            vendor: agent.vendor,
+            detail: 'per_operation_approval_degraded',
+            message: approval.degradation,
+          },
+        })
+        .catch((error) => this.options.onError?.(error));
+    }
+
     const spec: AgentSpawnSpec = {
       agentId: agent.id,
       cwd: agent.cwd,
       session: agent.sessionEstablished
         ? { mode: 'resume', sessionId }
         : { mode: 'new', sessionId },
-      permission: this.settings.defaultPermission ?? DEFAULT_PERMISSION,
+      permission: {
+        ...(this.settings.defaultPermission ?? DEFAULT_PERMISSION),
+        ...(approval.approvalTool !== null ? { approvalTool: approval.approvalTool } : {}),
+      },
       ...(wantedDirs.length > 0 ? { additionalDirectories: wantedDirs } : {}),
       ...(systemPrompt !== null ? { appendSystemPrompt: systemPrompt } : {}),
       ...(mcpConfig !== undefined ? { mcpConfig } : {}),
@@ -876,6 +952,9 @@ export class AgentSupervisor {
         // 是否真的续上了 CLI 侧的会话（崩在建会话之前时为 false）
         resumedSession: agent.sessionEstablished,
         attempt: agent.resumeAttempts,
+        // 这一次到底有没有逐操作审批（15 号票）。事后审计"那条危险命令当时有没有人
+        // 把关"只能靠它——光看配置不够，因为判据里还有厂商能力与工具面是否就绪。
+        approvalTool: approval.approvalTool,
       },
     });
 

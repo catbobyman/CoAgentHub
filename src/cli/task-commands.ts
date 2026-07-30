@@ -84,9 +84,41 @@ interface InboxListResponse {
   count: number;
 }
 
-interface InboxActionResponse {
+/**
+ * 收件箱 approve/reject 的两种响应形态（15 号票）。
+ *
+ * 收件箱里有两族条目，同一个动作对它们的含义不同：任务验收条目推的是状态机，
+ * 逐操作审批条目放行的是一个**正挂着的操作**。内核用 `kind: 'approval'` 区分，
+ * CLI 照着渲染——渲染成同一句话的话，人会以为自己刚验收了一个任务。
+ */
+interface InboxTaskActionResponse {
+  kind?: undefined;
   item: InboxItemView;
   task: TaskView;
+}
+
+interface InboxApprovalActionResponse {
+  kind: 'approval';
+  item: InboxItemView;
+  outcome: 'approved' | 'rejected';
+  note: string | null;
+  /** true = 已经没有在飞的操作在等这个答复（内核重启过，或它早已超时收口） */
+  stale: boolean;
+  message: string;
+}
+
+type InboxActionResponse = InboxTaskActionResponse | InboxApprovalActionResponse;
+
+/** 审批条目与任务条目的公共渲染分叉，approve 与 reject 共用，免得两处措辞分家。 */
+function renderInboxAction(result: InboxActionResponse, taskLines: () => string): string {
+  if (result.kind === 'approval') {
+    return (
+      `${result.outcome === 'approved' ? '已放行' : '已拒绝'}：${result.item.title}\n` +
+      `  ${result.message}` +
+      (result.stale ? '' : `\n  条目 ${result.item.id}`)
+    );
+  }
+  return taskLines();
 }
 
 
@@ -359,10 +391,14 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
         printResult(
           result,
           () =>
-            `已验收通过：${result.task.title}\n` +
-            `  任务 ${result.task.id} → ${taskStatusLabel(result.task.status)}\n` +
-            `  结果 ${result.task.resultStatus ? resultStatusLabel(result.task.resultStatus) : '（无）'}\n` +
-            `  产出在 ${result.task.dir}`,
+            renderInboxAction(
+              result,
+              () =>
+                `已验收通过：${(result as InboxTaskActionResponse).task.title}\n` +
+                `  任务 ${(result as InboxTaskActionResponse).task.id} → ${taskStatusLabel((result as InboxTaskActionResponse).task.status)}\n` +
+                `  结果 ${(result as InboxTaskActionResponse).task.resultStatus ? resultStatusLabel((result as InboxTaskActionResponse).task.resultStatus!) : '（无）'}\n` +
+                `  产出在 ${(result as InboxTaskActionResponse).task.dir}`,
+            ),
           out,
         );
         return EXIT_OK;
@@ -384,9 +420,13 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
         printResult(
           result,
           () =>
-            `已打回重做：${result.task.title}\n` +
-            `  任务 ${result.task.id} → ${taskStatusLabel(result.task.status)}（第 ${result.task.revisionCount} 次返工）\n` +
-            `  意见已投递给执行者，旁听：coagent watch task:${result.task.id}`,
+            renderInboxAction(
+              result,
+              () =>
+                `已打回重做：${(result as InboxTaskActionResponse).task.title}\n` +
+                `  任务 ${(result as InboxTaskActionResponse).task.id} → ${taskStatusLabel((result as InboxTaskActionResponse).task.status)}（第 ${(result as InboxTaskActionResponse).task.revisionCount} 次返工）\n` +
+                `  意见已投递给执行者，旁听：coagent watch task:${(result as InboxTaskActionResponse).task.id}`,
+            ),
           out,
         );
         return EXIT_OK;

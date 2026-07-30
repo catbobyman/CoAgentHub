@@ -1,4 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { APPROVAL_MCP_TOOLS, registerApprovalTool } from './approval-tools.js';
 import { DELEGATOR_MCP_TOOLS, registerDelegatorTools } from './delegator-tools.js';
 import { MANAGER_MCP_TOOLS, registerManagerTools } from './manager-tools.js';
 import { SPACE_MCP_TOOLS, registerSpaceTools } from './space-tools.js';
@@ -38,6 +39,7 @@ import type { ToolContext } from './tool-kit.js';
  * Leader 与 Manager 共享；本文件的角色划分不因此改变。
  */
 
+export { APPROVAL_MCP_TOOLS, registerApprovalTool } from './approval-tools.js';
 export { WORKER_MCP_TOOLS, registerWorkerTools } from './worker-tools.js';
 export { DELEGATOR_MCP_TOOLS, registerDelegatorTools } from './delegator-tools.js';
 export { MANAGER_MCP_TOOLS, registerManagerTools } from './manager-tools.js';
@@ -64,15 +66,35 @@ const MANAGER_ROLES: ReadonlySet<string> = new Set(['manager']);
  *
  * 未知角色一律按 Worker 处理：给最小权限比给最大权限安全，而且 agents 表的 role
  * 是 TEXT（后续票新增角色时不改表），出现没见过的取值并非不可能。
+ *
+ * ## 审批桥（15 号票）不按角色分，所以它是一个独立参数
+ *
+ * `approvalBridge` 打开时，工具面上会多出 {@link APPROVAL_MCP_TOOLS}。它**不属于
+ * 这张分权表**——那张表说的是"这个角色能对平台做什么"，而审批桥是 CLI 自己
+ * 在需要授权时回调的通道，是限制 Agent 的装置而不是它的职权（见 approval-tools.ts）。
+ * 它出不出现只取决于平台策略与这家 CLI 的能力，与 worker / leader / manager 无关，
+ * 所以刻意做成一个正交的开关而不是往三份名单里各塞一遍。
  */
-export function toolsForRole(role: string): readonly string[] {
-  if (!DELEGATOR_ROLES.has(role)) return WORKER_MCP_TOOLS;
-  const delegator = [...DELEGATOR_MCP_TOOLS, ...SPACE_MCP_TOOLS];
-  return MANAGER_ROLES.has(role) ? [...delegator, ...MANAGER_MCP_TOOLS] : delegator;
+export function toolsForRole(
+  role: string,
+  options: { approvalBridge?: boolean } = {},
+): readonly string[] {
+  const base = !DELEGATOR_ROLES.has(role)
+    ? ([...WORKER_MCP_TOOLS] as string[])
+    : MANAGER_ROLES.has(role)
+      ? [...DELEGATOR_MCP_TOOLS, ...SPACE_MCP_TOOLS, ...MANAGER_MCP_TOOLS]
+      : [...DELEGATOR_MCP_TOOLS, ...SPACE_MCP_TOOLS];
+  return options.approvalBridge === true ? [...base, ...APPROVAL_MCP_TOOLS] : base;
 }
 
-/** 按角色注册工具。与 {@link toolsForRole} 共用同一份角色划分。 */
+/**
+ * 按角色注册工具。与 {@link toolsForRole} 共用同一份角色划分。
+ *
+ * 审批桥的开关不在这里判——`ctx.approvals` 是不是 null 由 approvals/gate.ts 决定，
+ * 这里只照着它做（{@link registerApprovalTool} 收到 null 直接返回）。
+ */
 export function registerToolsForRole(server: McpServer, ctx: ToolContext): void {
+  registerApprovalTool(server, ctx);
   if (!DELEGATOR_ROLES.has(ctx.agent.role)) {
     registerWorkerTools(server, ctx);
     return;

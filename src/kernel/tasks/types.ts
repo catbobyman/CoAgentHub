@@ -92,6 +92,15 @@ export interface DispatchMessage {
   /** 关联字段：让派单/回炉消息出现在 `coagent watch task:<id>` 里（SPEC §7） */
   taskId?: string | null;
   conversationId?: string | null;
+  /**
+   * 立即打断当前回合（15 号票；SPEC §6：人可打断，**Agent 间永不互相打断**）。
+   *
+   * 加在这里不等于任何调用方都能用：真正的执法点只有一个，
+   * `AgentSupervisor.send` 里的 `mayInterrupt(actor)`，它只放行人与内核。
+   * 任务域把这个字段透传下去而不是自己判一遍——判两遍的下场是某天两处的
+   * "谁算人"不一致，而不一致的那一边会静静地放行。
+   */
+  interrupt?: boolean;
 }
 
 /**

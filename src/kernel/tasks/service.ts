@@ -29,6 +29,7 @@ import {
   renderDispatchMessage,
   renderEscalateMessage,
   renderHumanReplyMessage,
+  renderHumanTaskMessage,
   renderMessageEscalationHint,
   renderReportToHumanMessage,
   renderRequestMessage,
@@ -713,11 +714,15 @@ export class TaskService {
     });
 
     // 人发起消息重开因果链，但**不清无进展预算**（推演 §3.4、§4.6）：两者的重置
-    // 条件刻意不同，否则人偶尔插一句话就会连带把预算也免单。v1 尚未给人开放
-    // 直接往任务线程说话的 CLI/REST 入口（`coagent say` 只认 agent:/conversation:
-    // 两种目标），但这条内核能力必须先备好——不能等那个入口落地时才发现
-    // "设了却没有地方生效"。只有 `kind: inform` 才可能是人发起的（request/escalate
-    // 下面会因非 Agent actor 报错），所以放在这里、`inform` 提前返回之前执行。
+    // 条件刻意不同，否则人偶尔插一句话就会连带把预算也免单。
+    //
+    // 21 号票实现时这里还是一条"备好了但没有产品面入口"的能力（见设计文档 §6.2）；
+    // 15 号票把入口补上了——但走的是**另一个方法** {@link postHumanTaskMessage}
+    // （`POST /api/tasks/:id/messages` / `coagent say task:<id>`），不是这一个。
+    // 这条分支因此仍然保留：内核 API 直调本方法并传人 actor 是合法用法（测试就在用），
+    // 而两处都重置链深比"只在其中一处重置"更不容易出错。
+    // 只有 `kind: inform` 才可能是人发起的（request/escalate 下面会因非 Agent actor
+    // 报错），所以放在这里、`inform` 提前返回之前执行。
     if (isHumanActor(actor)) {
       await this.tasks.resetChainDepth(task.id).catch((error) => this.options.onError?.(error));
     }
@@ -2372,6 +2377,140 @@ export class TaskService {
       });
       return blocked;
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // 人往任务线程插话（15 号票）
+  //
+  // 刻意与上面 21 号票的 postTaskMessage 分开，而不是给它加一个 `interrupt` 参数：
+  // 那个方法的三档 kind 解的是「Agent 之间谁该收到谁的消息」——可达性、沿派单边
+  // 解析、防循环三段式。人不在那套语义里：人对每一个 Agent 都可达（SPEC §5：
+  // 人是最高协调者）、不需要沿任何边解析收件人、也不该被防循环熔断挡住
+  // （熔断挡的是 Agent 之间打转，而人恰恰是那时唯一能打断的角色）。
+  // 塞进同一个方法就意味着每一处都要写 `if (isHuman)` 分支，而漏写一处的症状是
+  // 人的话被当成 Agent 的话处理。
+  // -------------------------------------------------------------------------
+
+  /**
+   * 人往任务线程说一句话（SPEC §7 人类介入原语之首：**插话**）。
+   *
+   * ## 它同时是 21 号票记下的那个缺口的收口
+   *
+   * `.scratch/v1/design/21-delivery-semantics.md` §6.2 记了一条：
+   * "人发起消息重置因果链"这条内核能力已经接好，但 v1 **没有任何 CLI/REST 能让人
+   * 往任务线程发消息**，所以那个触发条件在产品面上没有落点。本方法就是那个落点
+   * （REST `POST /api/tasks/:id/messages`、CLI `coagent say task:<id>`）。
+   *
+   * ## 默认排队，`interrupt` 才打断（SPEC §6）
+   *
+   * 两者都要，而且要能分辨：默认排队是为了不打断一个正在干活的 Worker 的思路
+   * （AgentTeams 的防串台协议）；而人**有权**打断，因为有些话晚一个回合说就没意义了
+   * （"停，你在改错的文件"）。打断的执法点不在这里——统一走
+   * `AgentSupervisor.send` 的 `mayInterrupt(actor)`，见 DispatchMessage.interrupt。
+   *
+   * ## 收件人：这条线程上的**全部** Agent 成员
+   *
+   * 取自协作空间的权威成员表（24 号票），与 `postConversationMessage` 同一条路子，
+   * 而不是只投给 `assigneeAgentId`：任务线程的成员是"派单方 + 承接方"，人说
+   * "这个需求我改主意了"时，两边都得知道。只投给承接方的话，派单方会拿着旧的
+   * 验收标准去验收，而它完全不知道标准变过。
+   *
+   * ## 投递失败不吞
+   *
+   * 与 `postConversationMessage` 同一条纪律：谁没收到必须回给调用方并落一条
+   * `task.thread.message_undelivered`。"人说了话、对面根本没收到"与"对面收到了
+   * 还没回"在任何视图里长得一模一样，而前者只有内核知道。
+   */
+  async postHumanTaskMessage(input: {
+    taskId: string;
+    text: string;
+    /** 默认 `human`。传 Agent actor 会被拒绝——Agent 有自己的通道。 */
+    actor?: string;
+    /** 立即打断收件人当前的回合；默认 false（排队，回合结束后注入）。 */
+    interrupt?: boolean;
+    idempotencyKey?: string | null;
+  }): Promise<{
+    event: KernelEvent;
+    deliveredTo: string[];
+    undelivered: Array<{ agentId: string; reason: string }>;
+    interrupt: boolean;
+  }> {
+    const actor = input.actor ?? ACTOR_HUMAN;
+    if (!isHumanActor(actor)) {
+      throw new CoagentError(
+        'invalid_request',
+        `这条通道只给人用（当前 actor 是 "${actor}"）。Agent 往任务线程说话请用 ` +
+          '`send_message`（kind: inform / request / escalate），那条路要过可达性与防循环三段式。',
+        { details: { actor, taskId: input.taskId } },
+      );
+    }
+    const interrupt = input.interrupt === true;
+
+    return this.withTaskLock(input.taskId, () =>
+      this.idempotent(
+        'post_human_task_message',
+        TaskService.scopeOf({
+          taskId: input.taskId,
+          actor,
+          agentId: null,
+          idempotencyKey: input.idempotencyKey ?? null,
+        }),
+        async () => {
+          const task = await this.tasks.require(input.taskId);
+          // 冻结的任务线程不接受任何新消息（与 postTaskMessage 同一个位置执法）
+          const space = await this.options.spaces.requireForSubject('task', task.id);
+          await this.options.spaces.assertDeliverable(space);
+
+          // 事件先落库，再投递——顺序不能反，理由见 postTaskMessage 与 supervisor.send
+          const event = await this.options.eventLog.append({
+            type: TASK_EVENT_TYPES.message,
+            actor,
+            taskId: task.id,
+            teamId: task.teamId,
+            projectId: task.projectId,
+            payload: {
+              text: input.text,
+              // 刻意**不复用** MessageKind 的三档：那三档描述的是 Agent 之间的投递
+              // 语义，而这条一律投递、一律唤醒。给它一个自己的取值，GUI 与
+              // `coagent watch` 才能把"人插话"渲染成它本来的样子。
+              kind: 'human',
+              interrupt,
+            },
+          });
+
+          // 人发起的消息重开因果链（21 号票推演 §3.4）：**不清无进展预算**。
+          // 两者的重置条件刻意不同，否则人偶尔插一句话就会连带把预算也免单，
+          // 而那个预算防的正是"靠反复重开新链把任务拖着不动"。
+          await this.tasks
+            .resetChainDepth(task.id)
+            .catch((error) => this.options.onError?.(error));
+
+          const targets = await this.options.spaces.agentMembersOf(space.id);
+          const deliveredTo: string[] = [];
+          const undelivered: Array<{ agentId: string; reason: string }> = [];
+          for (const agentId of targets) {
+            try {
+              await this.options.agents.send(agentId, {
+                text: renderHumanTaskMessage(task, input.text, { interrupt }),
+                actor,
+                taskId: task.id,
+                ...(interrupt ? { interrupt: true } : {}),
+              });
+              deliveredTo.push(agentId);
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : String(error);
+              undelivered.push({ agentId, reason: detail });
+              await this.recordUndelivered(task, {
+                reason: 'recipient_undeliverable',
+                detail,
+                to: agentId,
+              });
+            }
+          }
+          return { event, deliveredTo, undelivered, interrupt };
+        },
+      ),
+    );
   }
 
   /**

@@ -3,6 +3,7 @@ import { CoagentError } from '../../shared/errors.js';
 import { ACTOR_HUMAN } from '../events/types.js';
 import type { EventLog } from '../events/event-log.js';
 import type { TaskService } from '../tasks/service.js';
+import type { ApprovalService } from '../approvals/service.js';
 import { readResultDocument } from '../tasks/directory.js';
 import {
   cancelTaskSchema,
@@ -17,6 +18,7 @@ import {
   parseOrThrow,
   startWorkSchema,
   taskEventsQuerySchema,
+  taskMessageSchema,
 } from './schemas.js';
 
 /**
@@ -30,6 +32,14 @@ import {
 export interface TaskRoutesOptions {
   taskService: TaskService;
   eventLog: EventLog;
+  /**
+   * 逐操作审批（15 号票）。给了之后收件箱的 approve/reject 才认得审批条目。
+   *
+   * 不给 = 平台没有逐操作审批这回事，此时也不可能存在审批条目——
+   * 产生条目的唯一入口是审批服务自己（见 approvals/service.ts），
+   * 所以"忘了注入 → 审批条目批不掉"这种半截状态在结构上不存在。
+   */
+  approvals?: Pick<ApprovalService, 'decideByInboxRef'>;
   wrap: (handler: (req: Request, res: Response) => Promise<void> | void) => any;
 }
 
@@ -116,6 +126,46 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
         reason: input.reason,
       });
       res.json(task);
+    }),
+  );
+
+  /**
+   * 人往任务线程插话（15 号票；SPEC §7 人类介入原语之首、§13 `coagent say`）。
+   *
+   * ## 这个端点收的是 21 号票记下的缺口
+   *
+   * `.scratch/v1/design/21-delivery-semantics.md` §6.2：「v1 没有任何 CLI/REST 能让人
+   * 往任务线程发消息」，于是"人发起消息重开因果链"那条内核能力在产品面上没有落点。
+   * 这里就是那个落点——它同时是 `coagent say task:<id>` 的落地端点。
+   *
+   * ## 与 `/api/agents/:ref/messages` 的分工
+   *
+   * 那条是"直接对某个 Agent 说话"，消息只属于那个 Agent 的流；这条是"对着这件事
+   * 说话"，消息进任务线程，线程上的**每一位**（派单方 + 承接方）都收得到。
+   * 只投给承接方的话，派单方会拿着旧的验收标准去验收，而它不知道标准变过。
+   */
+  app.post(
+    '/api/tasks/:id/messages',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(taskMessageSchema, req.body ?? {}, '消息');
+      const task = await taskService.get(String(req.params.id));
+      const posted = await taskService.postHumanTaskMessage({
+        taskId: task.id,
+        text: input.text,
+        ...(input.actor !== undefined ? { actor: input.actor } : {}),
+        ...(input.interrupt !== undefined ? { interrupt: input.interrupt } : {}),
+        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      });
+      // 202：消息已受理并已投递，但对方是不是照做了要看线程。
+      // deliveredTo / undelivered 都必须回给客户端——"没投出去"与"投出去了还没回"
+      // 在任何视图里长得一模一样，而只有内核知道是哪一种（SPEC §13：不静默）。
+      res.status(202).json({
+        taskId: task.id,
+        eventId: posted.event.id,
+        deliveredTo: posted.deliveredTo,
+        undelivered: posted.undelivered,
+        interrupt: posted.interrupt,
+      });
     }),
   );
 
@@ -237,12 +287,54 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
     }),
   );
 
+  /**
+   * 收件箱里有两族条目，approve/reject 对它们的含义不同（15 号票）：
+   *
+   *   - **任务验收条目** → 推任务状态机（submitted → completed / revision）；
+   *   - **逐操作审批条目** → 放行或拒绝一个**正挂着的操作**，Agent 那一步立刻继续。
+   *
+   * 人不该被逼着先分辨自己面对的是哪一族——他看到的都是"收件箱里的一条待办"，
+   * 动作也都是批或拒。所以这里先问审批服务一句；它返回 null 就走任务那条路。
+   * 判"什么算审批条目"只有审批服务一个说法（见 ApprovalService.decideByInboxRef），
+   * 在这里照着事件类型字符串再判一次的话，将来加第二种审批就会有一处漏改。
+   */
+  const decideApproval = async (
+    ref: string,
+    outcome: 'approved' | 'rejected',
+    note: string | null,
+  ): Promise<Record<string, unknown> | null> => {
+    const settled = await options.approvals?.decideByInboxRef(ref, { outcome, note });
+    if (settled === undefined || settled === null) return null;
+    return {
+      kind: 'approval',
+      item: settled.item,
+      outcome: settled.outcome,
+      note: settled.note,
+      // stale 必须如实回：内核重启过、或它早就超时收口了，此刻没有任何在飞的操作
+      // 在等这个答复。不说的话人会以为自己刚放行了一个操作，而那个操作几小时前
+      // 就被拒掉了。
+      stale: settled.stale,
+      message: settled.stale
+        ? `这条审批已经没有在等的操作了（内核重启过，或它早已超时按拒绝收口）。` +
+          `条目已从收件箱清掉，但 Agent 那一步**不会**因此继续。`
+        : outcome === 'approved'
+          ? '已放行，该 Agent 的这一步操作正在继续。'
+          : '已拒绝，该 Agent 会收到拒绝理由并可继续对话。',
+    };
+  };
+
   app.post(
     '/api/inbox/:id/approve',
     wrap(async (req: Request, res: Response) => {
       const input = parseOrThrow(inboxApproveSchema, req.body ?? {}, '放行');
+      const ref = String(req.params.id);
+      const approval = await decideApproval(ref, 'approved', input.note ?? null);
+      if (approval !== null) {
+        res.json(approval);
+        return;
+      }
       const result = await taskService.approveInboxItem({
-        itemRef: String(req.params.id),
+        itemRef: ref,
         note: input.note ?? null,
         ...(input.force !== undefined ? { force: input.force } : {}),
       });
@@ -254,8 +346,14 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
     '/api/inbox/:id/reject',
     wrap(async (req: Request, res: Response) => {
       const input = parseOrThrow(inboxRejectSchema, req.body ?? {}, '打回');
+      const ref = String(req.params.id);
+      const approval = await decideApproval(ref, 'rejected', input.reason);
+      if (approval !== null) {
+        res.json(approval);
+        return;
+      }
       const result = await taskService.rejectInboxItem({
-        itemRef: String(req.params.id),
+        itemRef: ref,
         reason: input.reason,
       });
       res.json(result);

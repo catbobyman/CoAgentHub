@@ -9,6 +9,7 @@ import type { TaskService } from '../tasks/service.js';
 import type { TeamAssetService } from '../teams/service.js';
 import type { MessageDeliveryOutcome, TaskRecord } from '../tasks/types.js';
 import type { AgentRecord } from '../agents/types.js';
+import type { ApprovalPort } from '../approvals/service.js';
 // 只取类型，`import type` 在编译后被完全擦除，因此与 manager-tools 之间不构成运行时循环。
 import type { AgentLifecyclePort } from './manager-tools.js';
 
@@ -21,8 +22,25 @@ import type { AgentLifecyclePort } from './manager-tools.js';
  */
 
 export interface ToolContext {
-  agent: Pick<AgentRecord, 'id' | 'name' | 'role'>;
+  /**
+   * 调用方 Agent。带上 teamId / projectId 是因为审批桥要把请求事件挂上关联字段
+   * （SPEC §7：消息只存一份，各视图按字段过滤投影）——不挂的话，一条审批请求
+   * 在项目活动流与团队频道里都看不见。
+   */
+  agent: Pick<AgentRecord, 'id' | 'name' | 'role' | 'teamId' | 'projectId'>;
   taskService: TaskService;
+  /**
+   * 逐操作审批通道（15 号票；SPEC §2 约束 5）。
+   *
+   * **必填但可为 null**，两者都是刻意的：
+   *   - 必填 → 忘了注入是一个编译错误，而不是"Worker 的危险操作从此无人把关"；
+   *   - 可为 null → "这个 Agent 这次没有逐操作审批"是一个**合法且常见**的状态
+   *     （策略关着、或这家 CLI 根本不支持）。本项目的第一原则是"能力必须可声明
+   *     为没有，上层照它分支"，所以这里让"没有"能被写出来，而不是靠 undefined 蒙混。
+   *
+   * 判它是不是 null 的唯一权威是 approvals/gate.ts，别在工具里另写条件。
+   */
+  approvals: ApprovalPort | null;
   /**
    * Agent 生命周期的窄接口（10 号票的 Manager 专属组）。
    *
