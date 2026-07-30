@@ -4,8 +4,9 @@ import { CoagentError } from '../../shared/errors.js';
 import { actorForAgent } from '../events/types.js';
 import { taskDirLayout } from '../tasks/directory.js';
 import { RESULT_STATUSES } from '../tasks/result-document.js';
-import type { TaskRecord } from '../tasks/types.js';
+import { ESCALATE_REASONS, MESSAGE_KINDS, REQUEST_TYPES, type TaskRecord } from '../tasks/types.js';
 import {
+  describeMessageDelivery,
   describeTaskForTool,
   guard,
   idempotencyArg,
@@ -119,25 +120,54 @@ export function registerWorkerTools(server: McpServer, ctx: WorkerToolContext): 
     {
       title: '发消息',
       description:
-        '往任务线程发一条消息。人和派单方就是靠这些消息实时旁听你的，' +
-        '有阶段性进展就说一句，不要闷头干完才开口。',
+        '往任务线程发一条消息。**kind 决定投不投、唤不唤醒对方，与消息内容无关**：\n' +
+        '- inform（默认）：纯进度播报，不投递、不唤醒任何人，只是让人在 GUI/CLI 上看得见。' +
+        '大多数"我读完需求了""正在检索"这类话都该用这一档，别烧对方一轮额度。\n' +
+        '- request：向 to 指定的收件人提问/请它决定/请它拍板/请它做一件事，会唤醒对方。' +
+        '**收件人不必是派单方**——共处一个协作空间（比如同一个活动项目）的任何 Agent 都可以。' +
+        '**approval 是"请对方为一个决定拍板"，不是"请对方验收我的成果"**——' +
+        '成果验收只能用 submit_task，绝不要用 request(approval) 冒充提交。\n' +
+        '- escalate：我够不着该找的人时用，内核会沿派单边把消息投给派单方（不必知道它是谁）；' +
+        '解析不到会转人。这不是验收请求。',
       inputSchema: {
         text: z.string().min(1).max(100_000).describe('消息正文'),
         taskId: taskIdArg,
+        kind: z
+          .enum(MESSAGE_KINDS)
+          .optional()
+          .describe('inform（默认，不投递）/ request（唤醒 to）/ escalate（唤醒沿派单边解析出的人）'),
+        to: z
+          .string()
+          .min(1)
+          .max(300)
+          .optional()
+          .describe('kind: request 必填，收件人（Agent id 或名称，也接受 agent:<id> 形态）'),
+        requestType: z
+          .enum(REQUEST_TYPES)
+          .optional()
+          .describe('kind: request 必填的子类型：question / decision / approval / action'),
+        reason: z
+          .enum(ESCALATE_REASONS)
+          .optional()
+          .describe('kind: escalate 必填的子类型：blocked / risk / conflict / timeout / loop'),
         idempotencyKey: idempotencyArg,
       },
     },
-    async ({ text, taskId, idempotencyKey }) =>
+    async ({ text, taskId, kind, to, requestType, reason, idempotencyKey }) =>
       guard(async () => {
         const task = await resolveTask(ctx, taskId);
-        await ctx.taskService.postTaskMessage({
+        const { delivery } = await ctx.taskService.postTaskMessage({
           taskId: task.id,
           text,
           actor: actorForAgent(ctx.agent.id),
           agentId: ctx.agent.id,
+          ...(kind !== undefined ? { kind } : {}),
+          ...(to !== undefined ? { to } : {}),
+          ...(requestType !== undefined ? { requestType } : {}),
+          ...(reason !== undefined ? { reason } : {}),
           idempotencyKey: idempotencyKey ?? null,
         });
-        return ok(`消息已发到任务 ${task.id} 的线程。`);
+        return ok(`消息已发到任务 ${task.id} 的线程。${describeMessageDelivery(delivery)}`);
       }),
   );
 
