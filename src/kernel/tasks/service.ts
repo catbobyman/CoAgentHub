@@ -47,6 +47,7 @@ import { ProjectStore } from '../projects/store.js';
 import { PROJECT_EVENT_TYPES } from '../projects/events.js';
 import { isProjectOpenForWork } from '../projects/state-machine.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
+import type { TeamAssetLookup } from '../teams/types.js';
 import { actorToMember, type SpaceMemberRef } from '../spaces/state-machine.js';
 import {
   CONVERSATION_EVENT_TYPES,
@@ -119,6 +120,14 @@ export interface TaskServiceOptions {
    * 依赖方向是单向的：任务域调空间域开空间、同步空间状态；空间域压根不认识任务域。
    */
   spaces: CollaborationSpaceService;
+  /**
+   * 团队资产的存在性校验（05 号票）。**必填**，与 spaces 同款理由：
+   * 团队标识是 `~/.coagenthub/teams/` 下的目录名，写错一个字母的后果是任务被归到
+   * 一个不存在的团队名下——它此后不出现在任何团队频道投影里（SPEC §7），
+   * 而任务本身看着一切正常。校验放在领域服务里，是为了让 MCP、REST、CLI 三条路
+   * 共用同一道闸门。
+   */
+  teams: TeamAssetLookup;
   /**
    * 防循环三段式的两个上限（21 号票）。不给则用 {@link DEFAULT_LOOP_GUARD_SETTINGS}
    * ——测试与暂不关心这两个值的调用方可以不传。真实内核由 shared/config.ts 接入
@@ -418,9 +427,13 @@ export class TaskService {
     const shouldDeliver = input.deliver ?? !isAgentSpeaking;
     if (!shouldDeliver) return { event, deliveredTo: [] };
 
-    const targets = conversation.participants
-      .map((p) => agentIdOfActor(p))
-      .filter((id): id is string => id !== null && id !== agentIdOfActor(actor));
+    // 收件人取自**权威成员表**（经空间域展开 team 成员），不是 participants 那份
+    // 派生投影：一个后来才被实例化进团队的 Agent 必须立刻收得到这条会话的消息，
+    // 而派生投影只在成员变动时才刷新。
+    const speaker = agentIdOfActor(actor);
+    const targets = (await this.options.spaces.agentMembersOf(space.id)).filter(
+      (id) => id !== speaker,
+    );
 
     const deliveredTo: string[] = [];
     for (const agentId of targets) {
@@ -1106,6 +1119,18 @@ export class TaskService {
     const projectRef = input.projectId ?? assignee.projectId ?? null;
     const effectiveProjectId =
       projectRef === null ? null : (await this.requireProjectOpenForWork(projectRef)).id;
+    // 团队与项目在这里刻意**不同款**：只校验**显式给的**那个引用，不校验执行者
+    // 自己带的团队归属。
+    //
+    // 理由是团队是**文件资产**，一个目录随时可能被人删掉或改名，而那不该让这个
+    // Worker 从此再也接不到活——它照样能干、照样能提交，只是任务归到了一个
+    // 目录已经不在的团队名下（事件仍带 team_id，历史依旧可追）。
+    // 动态层那边对同一件事也是降级处理（见 prompts/collect.ts），两处口径一致。
+    // 显式参数才是"人/Manager 刚刚敲进来、可能敲错"的那个，它必须当场炸。
+    const effectiveTeamId =
+      input.teamId !== null && input.teamId !== undefined
+        ? await this.options.teams.requireTeamName(input.teamId)
+        : (assignee.teamId ?? null);
 
     const taskId = newId('task');
     const dir = path.join(this.options.tasksRoot, taskId);
@@ -1120,7 +1145,7 @@ export class TaskService {
         dir,
         delegatedBy: input.delegatedBy,
         assigneeAgentId: assignee.id,
-        teamId: input.teamId ?? assignee.teamId ?? null,
+        teamId: effectiveTeamId,
         projectId: effectiveProjectId,
         requiresHumanAcceptance:
           input.requiresHumanAcceptance ?? defaultRequiresHumanAcceptance(input.delegatedBy),
@@ -1267,19 +1292,14 @@ export class TaskService {
     const manager = input.direct === true ? null : await this.findManager();
 
     if (manager !== null && !input.assignee) {
-      // 交给 Manager 的那条路上，`--team` 还没有任何东西消费得了它：delegate_task
-      // 没有对应参数（团队是 05 号票的能力）。静默丢掉是最坏的处理——人会以为
-      // 自己指定成功了（SPEC §13：不静默猜测）。
-      // `--project` 从 08 号票起可用：delegate_task 有了 projectId，内核把人的指定
-      // 原样带到派单那一刻（下面的 project hint）。
-      if (input.teamId) {
-        throw new CoagentError(
-          'invalid_request',
-          '--team 目前只在直派模式下生效（团队是 05 号票的能力，Manager 的 delegate_task ' +
-            '还没有对应参数）。要指定它请加 --direct 绕过 Manager。',
-          { details: { unsupported: ['--team'], managerId: manager.id } },
-        );
-      }
+      // 人的显式指定一律**当场校验、原样带到派单那一刻**（下面的 hint），
+      // 而不是静默丢掉——静默丢掉时人会以为自己指定成功了（SPEC §13：不静默猜测）。
+      // `--team` 从 05 号票起可用：delegate_task 有了 teamId，Manager 还能照这个
+      // 模板实例化 Worker。`--project` 从 08 号票起可用。
+      const team =
+        input.teamId === null || input.teamId === undefined
+          ? null
+          : await this.options.teams.requireTeamName(input.teamId);
       // 项目得先存在且能接活，否则人会以为自己归好类了，而 Manager 派单时才失败
       const project =
         input.projectId === null || input.projectId === undefined
@@ -1290,6 +1310,7 @@ export class TaskService {
         request: input.request,
         title,
         actor,
+        ...(team !== null ? { team } : {}),
         ...(project !== null ? { project } : {}),
         ...(input.requiresHumanAcceptance !== undefined
           ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
@@ -1375,6 +1396,8 @@ export class TaskService {
       request: string;
       title: string;
       actor: string;
+      /** 人指定的团队：转成硬要求，由 Manager 照这个模板起人并在 delegate_task 时带上 */
+      team?: string;
       /** 人指定的归属项目：同样转成硬要求，由 Manager 在 delegate_task 时带上 */
       project?: { id: string; name: string };
       /** 人指定的验收方式：转成给 Manager 的硬要求，由它在 delegate_task 时带上 */
@@ -1404,6 +1427,10 @@ export class TaskService {
         // 在 manager 模式下就是"接受了但没生效"的参数
         ...(() => {
           const hints = [
+            input.team
+              ? `人指定了这件事交给团队「${input.team}」：delegate_task 时请带 teamId: "${input.team}"；` +
+                `队里没有可用的人手时，用 spawn_worker 带 team: "${input.team}" 与 member: <成员名> 按模板起一个。`
+              : null,
             input.project
               ? `人指定了这件事归属项目「${input.project.name}」：delegate_task 时请带 projectId: "${input.project.id}"。`
               : null,

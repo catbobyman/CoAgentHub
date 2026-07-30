@@ -63,9 +63,11 @@ export type SpaceTrigger = (typeof SPACE_TRIGGERS)[number];
 /**
  * 成员单位（用户定案原文：「随时添加、移除 Agent 或 Team」）。
  *
- * `team` 档的实现属于 05 号票（团队资产），但**类型与外键结构现在就要能装**——
- * 票上明写"不许二次改表"。所以这里三档齐全，服务层对 team 档目前显式报
- * "尚未实现"，而不是让它变成一个查询时静默返回空的死档。
+ * `team` 档由 05 号票接活：团队标识就是 `~/.coagenthub/teams/` 下的目录名
+ * （SPEC §9.1：团队是可携带的文件资产，没有生成 id）。把整个团队拉进一个空间之后，
+ * **它的成员 Agent 就以团队身份在这个空间里**——可达性判定会把 `agent:<id>` 与
+ * `team:<所属团队>` 两种身份都算上（见 spaces/service.ts 的 identitiesOf）。
+ * 不这样做的话，"把整个团队拉进来"就成了一个加得进去、却对投递毫无作用的动作。
  */
 export const SPACE_MEMBER_TYPES = ['human', 'agent', 'team'] as const;
 export type SpaceMemberType = (typeof SPACE_MEMBER_TYPES)[number];

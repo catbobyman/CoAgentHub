@@ -1,3 +1,4 @@
+import path from 'node:path';
 import pg from 'pg';
 import { ensureConfigFile, persistPgHostPort, type KernelConfig, type PostgresConfig } from '../shared/config.js';
 import { ensureDataDirs } from '../shared/paths.js';
@@ -18,7 +19,10 @@ import { createManagerService, DEFAULT_MANAGER_NAME, type ManagerService } from 
 import { TaskService } from './tasks/service.js';
 import { ProjectService } from './projects/service.js';
 import { CollaborationSpaceService } from './spaces/service.js';
-import { buildMcpConfig } from './mcp/config.js';
+import { TeamAssetService } from './teams/service.js';
+import { ensureBuiltinTeams } from './teams/builtin.js';
+import { buildDynamicContext, type DynamicFactSources } from './prompts/collect.js';
+import { buildMcpConfig, type ExtraMcpServer } from './mcp/config.js';
 import { writeDaemonState, clearDaemonState } from './daemon-state.js';
 
 export interface StartKernelOptions {
@@ -72,6 +76,13 @@ export interface RunningKernel {
    * 项目、人机频道）写的都是它，再由它单向同步到底层 allowlist 与运行时会话。
    */
   spaceService: CollaborationSpaceService;
+  /**
+   * 团队资产领域服务（SPEC §9；05 号票）：团队 = `~/.coagenthub/teams/<name>/` 这个目录。
+   *
+   * **它没有数据库状态**——每次调用都现读文件（"手改文件即生效"）。挂在这里是为了
+   * 让 REST 面、Manager 的 `spawn_worker`、动态层提示词三处共用同一个入口。
+   */
+  teamService: TeamAssetService;
   /** Manager 单例（SPEC §5）：人机频道的对面，也是派单与总验收的那一层 */
   managerService: ManagerService;
   host: string;
@@ -250,6 +261,14 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     // 所以先留一个空壳，listen 成功后再填。填之前不会有任何 Agent 被拉起——
     // 拉 Agent 的唯一入口是 REST，而 REST 还没上线。
     let mcpBaseUrl: string | null = null;
+    /**
+     * 动态层提示词的事实来源（SPEC §9.2 第三层）。
+     *
+     * 与 mcpBaseUrl 同款的"先留空壳、就绪后再填"：这些事实分布在团队域、空间域、
+     * 任务域，而那三个服务的构造要排在 supervisor 之后（它们各自都要用到它）。
+     * 填之前不可能有 Agent 被拉起——拉 Agent 的唯一入口是 REST，而 REST 还没上线。
+     */
+    let dynamicSources: DynamicFactSources | null = null;
     const agentStore = new AgentStore(db);
 
     const supervisor = new AgentSupervisor({
@@ -278,11 +297,60 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
           logger.warn(`内核工具面尚未就绪，Agent ${agent.name} 本次未注入 MCP 工具面`);
           return undefined;
         }
-        return buildMcpConfig(mcpBaseUrl, await agentStore.mcpTokenOf(agent.id));
+        // 模板作者为这个成员声明的额外 MCP 工具（SPEC §9.3：差异全在模板层——
+        // 身份提示词 + **可选 MCP 工具** + 工作区类型）。现读文件：人改了
+        // team.yaml 的 mcpServers，下一次拉起它就生效。
+        //
+        // 取不到就当没有额外工具，但**要说一声**：一个"我明明在模板里配了工具、
+        // Worker 却没有"的静默失效，正是本项目的头号红线。
+        let extraServers: ExtraMcpServer[] = [];
+        try {
+          const member = await teamService.memberOfAgent(agent);
+          extraServers = (member?.mcpServers ?? []).map((server) => ({
+            name: server.name,
+            url: server.url,
+          }));
+        } catch (error) {
+          logger.warn(
+            `读取 Agent ${agent.name} 的团队模板失败，本次未注入模板声明的额外 MCP 工具：` +
+              `${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        return buildMcpConfig(mcpBaseUrl, await agentStore.mcpTokenOf(agent.id), extraServers);
+      },
+      // 动态层（SPEC §9.2 第三层）：团队拓扑、频道、成员名单、手上的任务。
+      // 每次拉进程都重新问一次——它回答的是"我此刻身处什么局面"，而那个答案
+      // 在每个回合都要成立（见 prompts/dynamic.ts 顶部）。
+      dynamicContextFor: async (agent) => {
+        if (dynamicSources === null) {
+          logger.warn(`领域服务尚未就绪，Agent ${agent.name} 本次未注入动态层提示词`);
+          return undefined;
+        }
+        return buildDynamicContext(agent, dynamicSources);
       },
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('Agent 监督者出错', error),
     });
+
+    // 团队资产领域服务（SPEC §9；05 号票）。构造在 supervisor 之后：按模板实例化要
+    // 经它建 Agent 记录。**没有数据库状态**，所以也没有对账——团队的当前态就是磁盘上
+    // 那几个文件。
+    const teamService = new TeamAssetService({
+      teamsRoot: config.paths.teams,
+      eventLog,
+      agents: supervisor,
+      onLog: (message) => logger.info(message),
+    });
+    // 内置模板随包分发（票上第 6 条）。只在目录不存在时写，此后一个字都不改——
+    // 文件是真相，用户改了内置模板，改动就是生效的那一份。写出来要说一声：
+    // 静默出现一个团队目录与静默不出现同样糟。
+    for (const name of ensureBuiltinTeams(config.paths.teams)) {
+      const notice =
+        `已写出内置团队模板「${name}」到 ${path.join(config.paths.teams, name)}——` +
+        '这是你的文件，直接改 team.yaml 与 prompts/ 即可，平台此后不会覆盖它。';
+      logger.info(notice);
+      startupNotices.push(notice);
+    }
 
     // 协作空间领域服务（SPEC §4；24 号票）。**构造在任务域与项目域之前**：
     // 那两个域都要在自己的创建链条里开空间、同步空间状态，而空间域压根不认识它们
@@ -291,6 +359,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       db,
       eventLog,
       agents: supervisor,
+      // team 成员档（05 号票）：只用来确认 `team:<name>` 这个团队目录真的存在
+      teams: teamService,
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('协作空间服务出错', error),
     });
@@ -301,6 +371,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       tasksRoot: config.paths.tasks,
       agents: supervisor,
       spaces: spaceService,
+      teams: teamService,
       // 防循环三段式的两个上限（21 号票），来自 shared/config.ts（可配置，
       // 且启动时已校验 maxNoProgressMessages > maxChainDepth）。
       loopGuard: {
@@ -324,6 +395,9 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('项目服务出错', error),
     });
+
+    // 三个域都就位了，动态层的事实来源可以填上（在此之前不可能有 Agent 被拉起）
+    dynamicSources = { teams: teamService, spaces: spaceService, tasks: taskService };
 
     // Manager 是 Workspace 单例（SPEC §5），默认 Claude Code——三家里唯一支持
     // 逐操作审批回调的（SPEC §2 约束 5）。**刻意不在启动时自动创建**：
@@ -370,6 +444,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       tasks: () => taskService.summary(),
       projects: () => projectService.summary(),
       spaces: () => spaceService.summary(),
+      teams: () => teamService.summary(),
       // 工作台摘要要说清楚"有没有 Manager"：没有的话 `coagent do` 会走直派，
       // 而人多半以为自己在跟 Manager 说话（SPEC §13：不静默）
       manager: async () => {
@@ -410,6 +485,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       taskService,
       projectService,
       spaceService,
+      teamService,
       agentStore,
       managerService,
       statusProviders,
@@ -459,6 +535,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       taskService,
       projectService,
       spaceService,
+      teamService,
       managerService,
       host: address.host,
       port: address.port,

@@ -10,6 +10,7 @@ import { registerAgentRoutes } from './agent-routes.js';
 import { registerProjectRoutes } from './project-routes.js';
 import { registerSpaceRoutes } from './space-routes.js';
 import { registerTaskRoutes } from './task-routes.js';
+import { registerTeamRoutes } from './team-routes.js';
 import { registerMcpRoutes } from '../mcp/server.js';
 import type { AgentSupervisor } from '../agents/supervisor.js';
 import type { AgentLifecyclePort } from '../mcp/manager-tools.js';
@@ -18,6 +19,7 @@ import type { ManagerService } from '../agents/manager.js';
 import type { ProjectService } from '../projects/service.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import type { TaskService } from '../tasks/service.js';
+import type { TeamAssetService } from '../teams/service.js';
 import { WsHub } from './ws.js';
 
 export interface ApiServerOptions {
@@ -57,6 +59,14 @@ export interface ApiServerOptions {
    * （见下面注册 MCP 时的说明）。
    */
   spaceService?: CollaborationSpaceService;
+  /**
+   * 团队资产领域服务；给了就挂上 /api/teams 那一组端点（05 号票）。
+   *
+   * 它同时是 MCP 端点的前提之一：Manager 的 `spawn_worker` 要按团队模板实例化
+   * Worker（SPEC §5），缺了它整组 MCP 端点不挂——而不是挂一个 spawn_worker
+   * 悄悄退化成"只能手写提示词"的版本（理由见下面注册 MCP 时的说明）。
+   */
+  teamService?: TeamAssetService;
   /**
    * Agent 记录读写。与 taskService、projectService 一起给才会挂上 MCP 端点——
    * MCP 调用必须能按凭据认出调用方是谁，缺了它工具面就没有身份可依；
@@ -220,9 +230,13 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
     registerSpaceRoutes(app, { spaceService: options.spaceService, eventLog, wrap });
   }
 
+  if (options.teamService !== undefined) {
+    registerTeamRoutes(app, { teamService: options.teamService, wrap });
+  }
+
   if (options.taskService !== undefined) {
     registerTaskRoutes(app, { taskService: options.taskService, eventLog, wrap });
-    // MCP 端点要齐五样才挂：任务域、项目域、协作空间域、Agent 记录、Agent 生命周期。
+    // MCP 端点要齐六样才挂：任务域、项目域、协作空间域、团队域、Agent 记录、Agent 生命周期。
     // 缺一样就不挂，而不是挂一个少几个工具的——后者的症状是某个角色的 Agent
     // 静静地少了几个能力，不报任何错（见 tool-kit.ts 关于必填字段的说明）。
     // AgentSupervisor 在结构上天然满足 AgentLifecyclePort，生产环境两者是同一个对象
@@ -231,12 +245,14 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
       options.agentStore !== undefined &&
       options.projectService !== undefined &&
       options.spaceService !== undefined &&
+      options.teamService !== undefined &&
       lifecycle !== undefined
     ) {
       registerMcpRoutes(app, {
         taskService: options.taskService,
         projectService: options.projectService,
         spaceService: options.spaceService,
+        teamService: options.teamService,
         lifecycle,
         agentStore: options.agentStore,
         ...(options.onError !== undefined ? { onError: options.onError } : {}),

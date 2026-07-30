@@ -498,9 +498,11 @@ class CodexSession implements AgentSession {
       args.push('--add-dir', dir);
     }
 
-    // 内核工具面（SPEC §10）。Codex 没有 --mcp-config，走配置覆写。
-    const url = mcpUrlOf(this.spec.mcpConfig);
-    if (url !== null) args.push('-c', `mcp_servers.${MCP_SERVER_NAME}.url="${url}"`);
+    // 内核工具面（SPEC §10）+ 团队模板声明的额外 MCP 工具（SPEC §9.3；05 号票）。
+    // Codex 没有 --mcp-config，每一个都走一条配置覆写。
+    for (const server of httpServersOf(this.spec.mcpConfig)) {
+      args.push('-c', `mcp_servers.${server.name}.url="${server.url}"`);
+    }
 
     if (resuming) {
       // `codex exec resume <id> [PROMPT]`：prompt 位是必需的，`-` 表示从 stdin 读
@@ -736,6 +738,25 @@ function mcpUrlOf(mcpConfig: Record<string, unknown> | undefined): string | null
   if (servers === undefined) return null;
   const entry = servers[MCP_SERVER_NAME] as { url?: unknown } | undefined;
   return typeof entry?.url === 'string' ? entry.url : null;
+}
+
+/**
+ * 配置里**全部** HTTP server（内核工具面 + 团队模板声明的额外工具，05 号票）。
+ *
+ * 只认它一家去读 `MCP_SERVER_NAME` 是不够的：模板作者在 team.yaml 里给某个成员
+ * 声明了额外 MCP 工具之后，Claude 那边走 `--mcp-config` 文件会自动带上，
+ * 而 Codex 这边如果只传内核那一条，那些工具就**静默消失**——同一份模板在两家 CLI
+ * 上行为不同，且不报错。这正是本项目明令禁止的形态。
+ */
+function httpServersOf(
+  mcpConfig: Record<string, unknown> | undefined,
+): Array<{ name: string; url: string }> {
+  if (mcpConfig === undefined) return [];
+  const servers = (mcpConfig as { mcpServers?: Record<string, unknown> }).mcpServers;
+  if (servers === undefined) return [];
+  return Object.entries(servers)
+    .map(([name, value]) => ({ name, url: (value as { url?: unknown })?.url }))
+    .filter((entry): entry is { name: string; url: string } => typeof entry.url === 'string');
 }
 
 export function createCodexAdapter(options: CodexAdapterOptions = {}): CliAdapter {

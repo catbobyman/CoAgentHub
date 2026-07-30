@@ -9,6 +9,7 @@ import { AgentStore } from '../../src/kernel/agents/store.js';
 import { TaskService } from '../../src/kernel/tasks/service.js';
 import { ProjectService } from '../../src/kernel/projects/service.js';
 import { CollaborationSpaceService } from '../../src/kernel/spaces/service.js';
+import { TeamAssetService, type TeamAgentPort } from '../../src/kernel/teams/service.js';
 import type { AgentDispatcher, DispatchMessage } from '../../src/kernel/tasks/types.js';
 import type { AgentLifecyclePort } from '../../src/kernel/mcp/manager-tools.js';
 import { NOTIFICATION_EVENT_TYPES } from '../../src/kernel/agents/events.js';
@@ -30,6 +31,16 @@ export interface TaskTestEnv {
   projectService: ProjectService;
   /** 协作空间领域服务（24 号票）：成员关系的唯一权威写入口。 */
   spaceService: CollaborationSpaceService;
+  /**
+   * 团队资产领域服务（05 号票）。**真实现**：它没有外部副作用（只读写团队目录里的
+   * 文件），而"模板到底读进去了没有、身份提示词有没有注入"正是本票要断言的东西，
+   * 假掉它就等于不验。团队目录根落在 {@link TaskTestEnv.teamsRoot}。
+   */
+  teamService: TeamAssetService;
+  /** 团队目录根（临时目录）。用 {@link TaskTestEnv.writeTeam} 往里造模板。 */
+  teamsRoot: string;
+  /** 往团队目录根里写一个模板：键是相对团队目录的路径（team.yaml / prompts/x.md / repos.yaml）。 */
+  writeTeam(name: string, files: Record<string, string>): string;
   /**
    * Agent 生命周期端口（10 号票的 Manager 专属组）。
    *
@@ -62,6 +73,7 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
   const eventLog = new EventLog(testDb.db);
   const agentStore = new AgentStore(testDb.db);
   const tasksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-tasks-'));
+  const teamsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-teams-'));
   const agentCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-agentcwd-'));
   const delivered: TaskTestEnv['delivered'] = [];
 
@@ -85,12 +97,29 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     },
   };
 
+  // 团队域的 Agent 端口：与 lifecycle 同样落在真 AgentStore 上（建记录不拉进程）。
+  // 按模板实例化要断言"厂商/模型/身份提示词有没有照模板落进 Agent 记录"，
+  // 那份记录必须是真的。
+  const teamAgents: TeamAgentPort = {
+    async create(input) {
+      return agentStore.create({ ...input, sessionId: `session-${input.name}` });
+    },
+    async list(filter) {
+      return agentStore.list(filter);
+    },
+  };
+
+  const teamService = new TeamAssetService({ teamsRoot, eventLog, agents: teamAgents });
+
   // 协作空间服务是**真实现**：它没有任何外部副作用（不拉进程、不写盘），
   // 而"成员关系到底写进去了没有"正是 24 号票要断言的东西，假掉它就等于不验。
   const spaceService = new CollaborationSpaceService({
     db: testDb.db,
     eventLog,
     agents: dispatcher,
+    // team 成员档（05 号票）落在真的团队资产上：`team:<name>` 要能被校验，
+    // 而校验的依据就是 teamsRoot 下有没有那个目录
+    teams: teamService,
   });
 
   const taskService = new TaskService({
@@ -99,6 +128,7 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     tasksRoot,
     agents: dispatcher,
     spaces: spaceService,
+    teams: teamService,
   });
 
   const projectService = new ProjectService({
@@ -151,6 +181,17 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     taskService,
     projectService,
     spaceService,
+    teamService,
+    teamsRoot,
+    writeTeam(name, files) {
+      const dir = path.join(teamsRoot, name);
+      for (const [relative, content] of Object.entries(files)) {
+        const target = path.join(dir, relative);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, content, 'utf8');
+      }
+      return dir;
+    },
     lifecycle,
     lifecycleCalls,
     tasksRoot,
@@ -177,6 +218,7 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     async close() {
       await testDb.close();
       removeTempDir(tasksRoot);
+      removeTempDir(teamsRoot);
       removeTempDir(agentCwd);
     },
   };

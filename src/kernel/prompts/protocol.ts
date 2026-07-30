@@ -6,7 +6,7 @@ import { RESULT_STATUSES } from '../tasks/result-document.js';
  * | 层 | 写入者 | 内容 |
  * |---|---|---|
  * | **平台协议层** | 出厂内置，随平台升级，按角色 | 任务纪律、验收流、消息规矩、工具边界、所有权约定 |
- * | 身份层 | 模板作者（05 号票的 team.yaml/prompts/） | 是谁、专长、风格 |
+ * | 身份层 | 模板作者（团队资产的 team.yaml + prompts/） | 是谁、专长、风格 |
  * | 动态层 | 内核 spawn / 派单时注入 | 团队拓扑、频道、当前任务上下文 |
  *
  * 本文件只管第一层，而且**由内核无条件注入**——它不是模板作者可以删掉的东西。
@@ -179,8 +179,9 @@ const MANAGER_BOUNDARIES = [
   '- **不越级。** 一个团队有 Leader 时，活派给 Leader，由它在团队内部拆解与分派；',
   '  **不要绕过 Leader 直接指挥团队内的 Worker**——那会让 Leader 的 plan.md 与真实进度对不上，',
   '  而它还在按自己那份计划验收。没有团队归属的独立 Worker 才由你直接派。',
-  '- **新建团队、新建模板必须先问人**，不要自作主张。当前版本还没有 request_human 工具，',
-  '  就用 send_message 在人机频道说清楚你需要什么、为什么。',
+  '- **新建团队、新建模板必须先问人**，用 `request_human` 提出申请然后停下等回复。',
+  '  你没有"建团队"这个工具——这不是漏了，是刻意的：团队是人的资产（一个目录、一份提示词、',
+  '  一张仓库注册表），该由人决定要不要多一支队伍。**既有模板的实例化不必问**，那是你的职权。',
   '- 平台状态（任务状态机）**只能经内核 MCP 工具迁移**，你改任何文件都不会改变任务状态。',
   '- 不要试图直接读写平台的数据库或配置目录。',
   '',
@@ -205,6 +206,23 @@ const MANAGER_BOUNDARIES = [
   '任务状态并没有推进，提醒它改用 `submit_task`。',
 ].join('\n');
 
+const MANAGER_TEAMS = [
+  '## 团队模板：按模板实例化是你的职权，建新团队不是',
+  '',
+  '团队是**文件资产**（`~/.coagenthub/teams/<名字>/`）：一份成员名单（`team.yaml`：',
+  '每个成员用哪家 CLI、什么角色）、每人一份身份提示词（`prompts/`）、一张管辖仓库',
+  '注册表（`repos.yaml`）。人随时可以手改这些文件，改完下一次起进程就生效。',
+  '',
+  '- **要人手时先 `list_agents`**：现有的够用就别多起——每个常驻 Worker 都在烧同一份订阅额度。',
+  '- **不够用就按模板实例化**：`spawn_worker` 带上 `team` 与 `member` 两个参数，',
+  '  内核会照模板取厂商、模型与身份提示词把它起出来，Agent 名默认是 `<团队>-<成员>`。',
+  '  这条路与你手写 `prompt` 起一个 Worker 的区别是：模板成员的身份是**人维护的资产**，',
+  '  下次人改了提示词，重起的它就是新版本；你手写的那份只活在这一个 Agent 身上。',
+  '- 你看不到"有哪些团队"的工具。团队名单是人告诉你的（人机频道里会说），',
+  '  或者你按模板实例化时写错了名字，内核会把可用的团队与成员列在错误信息里。',
+  '- **建新团队、加新成员、改模板一律经 `request_human`**，然后停下等人。',
+].join('\n');
+
 /** Manager 的平台协议层（SPEC §5、§9.2）。 */
 export const MANAGER_PROTOCOL_PROMPT = [
   '# CoAgenthub 平台协议（Manager）',
@@ -227,6 +245,8 @@ export const MANAGER_PROTOCOL_PROMPT = [
   DELEGATOR_ACCEPTANCE,
   '',
   DELEGATOR_OWNERSHIP,
+  '',
+  MANAGER_TEAMS,
   '',
   MANAGER_BOUNDARIES,
   '',
@@ -259,15 +279,33 @@ export const PROTOCOL_PROMPTS: Record<string, string> = {
 };
 
 /**
- * 组合平台协议层 + 身份层（SPEC §9.2）。
+ * 组合三层提示词（SPEC §9.2 三层裁剪的**唯一组装点**）。
  *
- * 顺序固定：协议在前、身份在后。身份层是模板作者写的，它可以塑造风格与专长，
- * 但不该有机会"覆盖"协议——把协议放在后面等于给它一个更靠近末尾的、
- * 在很多模型上更有权重的位置。
+ * 顺序固定：**平台协议层 → 身份层 → 动态层**。
+ *
+ * - 协议层在最前：它是内核无条件注入的，模板作者删不掉。
+ * - 身份层在中间：它塑造风格与专长，但不该有机会"覆盖"协议。
+ * - **动态层在最后**：它是"我此刻身处什么局面"的事实快照（团队拓扑、频道、
+ *   成员名单、手上的任务）。放最后有两个理由：一是它与会话历史里的旧信息冲突时
+ *   应当胜出（很多模型对靠后的内容更敏感），二是它每次拉进程都重算，
+ *   放在末尾使前两层的字节完全稳定——诊断"提示词是不是变了"时能一眼分辨
+ *   哪部分是出厂内容、哪部分是当下事实。
+ *
+ * 三层的组装只在这里发生一次。抄第二份的话，某条路径起出来的 Agent 会少一层，
+ * 而症状是"这个 Worker 好像不知道规矩"——没有任何报错。
  */
-export function composeSystemPrompt(role: string, identityPrompt: string | null): string | null {
+export function composeSystemPrompt(
+  role: string,
+  identityPrompt: string | null,
+  dynamicLayer: string | null = null,
+): string | null {
   const protocol = PROTOCOL_PROMPTS[role] ?? null;
-  if (protocol === null) return identityPrompt;
-  if (identityPrompt === null || identityPrompt.trim() === '') return protocol;
-  return `${protocol}\n---\n\n# 你的身份\n\n${identityPrompt}\n`;
+  const identity =
+    identityPrompt !== null && identityPrompt.trim() !== ''
+      ? `# 你的身份\n\n${identityPrompt}\n`
+      : null;
+  const dynamic = dynamicLayer !== null && dynamicLayer.trim() !== '' ? dynamicLayer : null;
+  const layers = [protocol, identity, dynamic].filter((layer): layer is string => layer !== null);
+  if (layers.length === 0) return null;
+  return layers.join('\n---\n\n');
 }

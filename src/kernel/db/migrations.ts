@@ -390,9 +390,9 @@ CREATE INDEX collaboration_spaces_kind_idx   ON collaboration_spaces (kind);
 CREATE TABLE collaboration_space_members (
   space_id     TEXT        NOT NULL REFERENCES collaboration_spaces (id) ON DELETE CASCADE,
 
-  -- human | agent | team。**team 档的实现属于 05 号票，但结构现在就要能装**——
-  -- 票上明写不许二次改表。服务层对 team 档目前显式报"尚未实现"，而不是让它变成
-  -- 一个静默返回空的死档。
+  -- human | agent | team。**结构一次建对，不许二次改表**（24 号票上明写）。
+  -- team 档由 05 号票接活，member_id 存的是 ~/.coagenthub/teams/ 下的目录名——
+  -- 团队是可携带的文件资产（SPEC §9.1），没有生成 id，所以这一列不加外键。
   member_type  TEXT        NOT NULL,
   -- agent id / team id / 'human'（单机单用户，人只有一个）
   member_id    TEXT        NOT NULL,

@@ -23,7 +23,7 @@ describe('协作空间状态机（24 号票）', () => {
     assert.deepEqual([...SPACE_KINDS], ['conversation', 'project', 'task_thread']);
     assert.deepEqual([...SPACE_ORIGINS], ['kernel', 'human', 'agent']);
     assert.deepEqual([...SPACE_STATUSES], ['active', 'frozen']);
-    // Team 档由 05 号票实现，但类型现在就要能装（票上"不许二次改表"）
+    // 三档齐全：human / agent / team（team 的 id 是 teams 目录名，05 号票接活）
     assert.deepEqual([...SPACE_MEMBER_TYPES], ['human', 'agent', 'team']);
   });
 

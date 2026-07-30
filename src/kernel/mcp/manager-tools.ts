@@ -129,28 +129,108 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
       description:
         '注册并拉起一个新的 Worker Agent。**先用 `list_agents` 看看现有的够不够用**——' +
         '每多一个常驻 Worker 就多一份订阅额度消耗，而额度是全队共享的。' +
-        '名称要唯一，人以后会用这个名字称呼它。' +
-        'cwd 省略时用你自己的工作目录；**编码类任务应当显式指定仓库目录**，' +
+        '\n\n**两条路，优先走模板那条：**' +
+        '\n1. **按团队模板实例化（推荐）**：给 `team` + `member`，内核照 `team.yaml` 取厂商、' +
+        '模型与身份提示词（`prompts/<成员>.md`）把它起出来。这些文件是**人维护的资产**——' +
+        '人改了提示词，下次重起的它就是新版本。名字默认 `<团队>-<成员>`。' +
+        '\n2. **手写身份起一个通用 Worker**：给 `name`（+ 可选 `vendor` / `prompt`）。' +
+        '这份身份只活在这一个 Agent 上，人在文件里看不到它。临时活才用这条。' +
+        '\n\n**没有"建新团队/新成员"的工具**——那要经 `request_human` 问人（SPEC §5）。' +
+        '\ncwd 省略时用你自己的工作目录；**编码类任务应当显式指定仓库目录**，' +
         '因为 CLI 的会话按目录作用域，目录选错了之后每次续接都回错地方。',
       inputSchema: {
-        name: z.string().min(1).max(100).describe('便利别名，唯一'),
+        name: z
+          .string()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe('便利别名，唯一。按模板实例化时可省，默认 `<团队>-<成员>`'),
+        team: z.string().min(1).max(64).optional().describe('团队模板名（目录名），与 member 配对使用'),
+        member: z.string().min(1).max(64).optional().describe('模板里的成员名，与 team 配对使用'),
         vendor: z
           .enum(['claude-code', 'codex'])
           .optional()
-          .describe('CLI 厂商，默认 claude-code'),
+          .describe('CLI 厂商，默认 claude-code。按模板实例化时不要给——厂商写在模板里'),
         cwd: z.string().min(1).max(4096).optional().describe('工作目录（绝对路径），默认同你'),
-        model: z.string().min(1).max(200).optional().describe('指定模型，默认用 CLI 自己的默认'),
+        model: z
+          .string()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe('指定模型，默认用 CLI 自己的默认。按模板实例化时不要给'),
         prompt: z
           .string()
           .max(100_000)
           .optional()
-          .describe('身份提示词：它是谁、擅长什么。平台协议层由内核注入，你不用写'),
+          .describe(
+            '身份提示词：它是谁、擅长什么。平台协议层与动态层由内核注入，你不用写。' +
+              '按模板实例化时不要给——身份在模板文件里',
+          ),
         projectId: z.string().min(1).max(128).optional().describe('归属项目（prj_…）'),
       },
     },
-    async ({ name, vendor, cwd, model, prompt, projectId }) =>
+    async ({ name, team, member, vendor, cwd, model, prompt, projectId }) =>
       guard(async () => {
         const me = await lifecycle.get(ctx.agent.id);
+
+        // team / member 必须成对：只给一个是最容易犯的错，而"静默忽略另一半"
+        // 会退化成手写模式起一个没有身份的 Worker，且不报错。
+        if ((team === undefined) !== (member === undefined)) {
+          throw new CoagentError(
+            'invalid_request',
+            'team 与 member 要成对给：team 是团队目录名，member 是那个团队 team.yaml 里的成员名。' +
+              '只给一个的话内核无从知道该照哪份身份提示词起它。',
+            { details: { team: team ?? null, member: member ?? null } },
+          );
+        }
+
+        if (team !== undefined && member !== undefined) {
+          // 模板路径下，厂商/模型/身份都来自文件。允许这些参数覆盖等于让 Agent
+          // 悄悄绕过人维护的模板，而人在文件里看不到这次覆盖——那正是模板作为
+          // "可携带资产"要防的漂移。所以显式拒绝，不静默忽略。
+          const overrides = [
+            vendor !== undefined ? 'vendor' : null,
+            model !== undefined ? 'model' : null,
+            prompt !== undefined ? 'prompt' : null,
+          ].filter((field): field is string => field !== null);
+          if (overrides.length > 0) {
+            throw new CoagentError(
+              'invalid_request',
+              `按模板实例化时不能同时给 ${overrides.join(' / ')}：厂商、模型与身份提示词都写在模板文件里` +
+                `（~/.coagenthub/teams/${team}/）。要改它们请 request_human 让人改文件——` +
+                '那样改动才会留在资产里，下次起人还生效。',
+              { details: { team, member, overrides } },
+            );
+          }
+          const result = await ctx.teams.instantiate({
+            team,
+            member,
+            ...(name !== undefined ? { name } : {}),
+            cwd: cwd ?? me.cwd,
+            ...(projectId !== undefined ? { projectId } : {}),
+            actor: `agent:${ctx.agent.id}`,
+          });
+          return ok(
+            [
+              `已按模板实例化：团队「${result.team.title}」（${result.team.name}）的成员 ${result.member.name}`,
+              `→ Agent ${result.agent.name}（${result.agent.id}）`,
+              `厂商：${result.agent.vendor}　角色：${result.agent.role}　状态：${result.agent.state}　cwd：${result.agent.cwd}`,
+              `身份提示词取自 ${result.member.promptFile}（${result.member.identityPrompt.length} 字），` +
+                '人改这个文件即生效，你不必也不该复述它的内容。',
+              '',
+              `现在可以 delegate_task 时把 assignee 写成 "${result.agent.name}"。`,
+            ].join('\n'),
+          );
+        }
+
+        if (name === undefined) {
+          throw new CoagentError(
+            'invalid_request',
+            '要么给 name（手写身份起一个通用 Worker），要么给 team + member（按模板实例化）。' +
+              '两个都没给的话内核不知道该起谁。',
+          );
+        }
+
         const created = await lifecycle.create({
           name,
           vendor: vendor ?? 'claude-code',
@@ -166,6 +246,8 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
             `厂商：${created.vendor}　状态：${created.state}　cwd：${created.cwd}`,
             '',
             `现在可以 delegate_task 时把 assignee 写成 "${created.name}"。`,
+            '提醒：这是手写身份的临时 Worker，人在团队文件里看不到它。' +
+              '如果这类活以后还会有，用 request_human 请人把它加进某个团队模板。',
           ].join('\n'),
         );
       }),
@@ -229,8 +311,10 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
       title: '请人拍板',
       description:
         '把一件需要人决定的事放进人的收件箱。' +
-        '**用在真的需要人拍板的时候**：新建团队、超出授权范围的改动、两条路都说得通而代价不同、' +
-        '或者你被卡住而 Worker 也解不开。' +
+        '**用在真的需要人拍板的时候**：' +
+        '**新建团队 / 新建模板 / 往模板里加成员 / 改成员的厂商或身份提示词**（SPEC §5 要求这几件必须经人，' +
+        '你没有对应工具，把要什么、为什么说清楚交给人去改文件）、' +
+        '超出授权范围的改动、两条路都说得通而代价不同、或者你被卡住而 Worker 也解不开。' +
         '与 send_message 的区别是它会成为一条**待办**（人的收件箱里看得见），' +
         'send_message 只是会话流里的一句话，人可能一直没看到。' +
         '**别拿它当聊天用**——每条都要占用人的注意力。',

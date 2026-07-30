@@ -27,6 +27,7 @@ beforeEach(async () => {
     taskService: env.taskService,
     projectService: env.projectService,
     spaceService: env.spaceService,
+    teamService: env.teamService,
     lifecycle: env.lifecycle,
     agentStore: env.agentStore,
   });
