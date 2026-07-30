@@ -698,6 +698,16 @@ export class TaskService {
       },
     });
 
+    // 人发起消息重开因果链，但**不清无进展预算**（推演 §3.4、§4.6）：两者的重置
+    // 条件刻意不同，否则人偶尔插一句话就会连带把预算也免单。v1 尚未给人开放
+    // 直接往任务线程说话的 CLI/REST 入口（`coagent say` 只认 agent:/conversation:
+    // 两种目标），但这条内核能力必须先备好——不能等那个入口落地时才发现
+    // "设了却没有地方生效"。只有 `kind: inform` 才可能是人发起的（request/escalate
+    // 下面会因非 Agent actor 报错），所以放在这里、`inform` 提前返回之前执行。
+    if (isHumanActor(actor)) {
+      await this.tasks.resetChainDepth(task.id).catch((error) => this.options.onError?.(error));
+    }
+
     if (kind === 'inform') return { event, delivery: { attempted: false } };
 
     // request/escalate 只能由 Agent 发起——人的话另有专门通道（人机频道 say、
