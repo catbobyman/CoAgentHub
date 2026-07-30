@@ -1,6 +1,12 @@
 import path from 'node:path';
 import pg from 'pg';
-import { ensureConfigFile, persistPgHostPort, type KernelConfig, type PostgresConfig } from '../shared/config.js';
+import {
+  describeConfigOverrides,
+  ensureConfigFile,
+  persistPgHostPort,
+  type KernelConfig,
+  type PostgresConfig,
+} from '../shared/config.js';
 import { ensureDataDirs } from '../shared/paths.js';
 import { ensureKernelToken } from '../shared/kernel-token.js';
 import { createLogger, type Logger } from '../shared/logger.js';
@@ -151,12 +157,24 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
   const logger = options.logger ?? createLogger({ level: config.logLevel });
 
   ensureDataDirs(config.paths);
-  ensureConfigFile(config.paths);
+  // 传 env 而不是让它退回 process.env：生成配置文件时要取的是**本次生效值**
+  // （25 号票），而"生效值"的定义就来自调用方给的这一份环境（daemon-entry
+  // 与测试给的可能不是 process.env）。两处用不同的 env 就会写出一份与运行时
+  // 不符的配置——正是本票在修的那一类。
+  ensureConfigFile(config.paths, { ...(options.env !== undefined ? { env: options.env } : {}) });
 
   let pgContainer: string | null = null;
   let pgStorage: { mode: 'bind' | 'volume'; source: string } | null = null;
   /** 本次启动里内核替用户做的决定，会写进 daemon.json 并由 CLI 转述 */
   const startupNotices: string[] = [];
+
+  // 配置文件严格幂等（口令必须长期稳定），所以"文件生成于第一次启动、而环境变量
+  // 之后被改了"这个窗口关不掉——只能如实说出来（25 号票第 5 条）。不说的话，
+  // 用户打开配置文件看到的是一个正在被无视的值，而排障时他会照着它去找。
+  for (const override of describeConfigOverrides(config)) {
+    logger.warn(override.notice);
+    startupNotices.push(override.notice);
+  }
 
   // 本地凭据（23 号票）。在最早期就位：REST 面没有它压根起不来（createApiServer
   // 的 auth 是必填），而它的生成不依赖数据库、Docker 或任何网络。
@@ -200,7 +218,12 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       // 原因由这里给——docker 那一层无从知道端口是从哪来的，猜一个说出来就是撒谎。
       ...(portPinnedByEnv
         ? { persistSkipNotice: '端口由环境变量 COAGENTHUB_PG_PORT 钉死，写回配置文件也会被它盖掉' }
-        : { persistHostPort: (port: number) => persistPgHostPort(config.paths, port) }),
+        : {
+            persistHostPort: (port: number) =>
+              persistPgHostPort(config.paths, port, {
+                ...(options.env !== undefined ? { env: options.env } : {}),
+              }),
+          }),
       log: (message) => logger.info(message),
     });
     postgres = result.postgres;

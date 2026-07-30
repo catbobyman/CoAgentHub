@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import type { EventLog } from '../events/event-log.js';
 import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/errors.js';
 import { installChineseZodMessages } from '../../shared/zod-i18n.js';
+import { configFilePath } from '../../shared/paths.js';
 import { appendEventSchema, eventQuerySchema, parseOrThrow } from './schemas.js';
 import { kernelAuthMiddleware, type KernelCredential } from './auth.js';
 import { registerAgentRoutes } from './agent-routes.js';
@@ -99,7 +100,7 @@ function translateListenError(
       'precondition_failed',
       `端口 ${port} 已被占用，内核无法监听 ${host}:${port}。` +
         `可能是已有一个守护进程在跑（试试 \`coagent daemon status\`），` +
-        `或该端口被别的程序占用——可在 ~/.coagenthub/config.json 里改 port，` +
+        `或该端口被别的程序占用——可在 ${configFilePath()} 里改 port，` +
         `或设环境变量 COAGENTHUB_PORT。`,
       { details: { reason: 'port_in_use', host, port } },
     );

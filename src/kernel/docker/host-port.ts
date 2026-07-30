@@ -1,6 +1,7 @@
 import net from 'node:net';
 import { execFile } from 'node:child_process';
 import { CoagentError } from '../../shared/errors.js';
+import { configFilePath } from '../../shared/paths.js';
 
 /**
  * PostgreSQL 宿主端口的可用性判定与自动避让（22 号票缺陷 1）。
@@ -339,7 +340,7 @@ export async function resolveHostPort(
   throw new CoagentError(
     'precondition_failed',
     `${describeReason(requested, reason, excludedRange)}，且在 ${probed} 个候选端口里也没找到可用的替代端口。\n` +
-      `请手工挑一个空闲端口，写进 ${options.configFile ?? '~/.coagenthub/config.json'} 的 ` +
+      `请手工挑一个空闲端口，写进 ${options.configFile ?? configFilePath()} 的 ` +
       '`postgres.hostPort` 字段后重试。\n' +
       `排查提示：${WINDOWS_PORT_TROUBLESHOOTING}`,
     { details: { requested, reason, excludedRange, probed } },
