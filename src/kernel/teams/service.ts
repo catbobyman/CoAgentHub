@@ -484,6 +484,13 @@ export class TeamAssetService implements TeamAssetLookup {
    * 若停用之后仍然起不了新的，这道闸门就从"防重复"变成了"锁死"。
    * `error` 算活着——那是个还在册、待人排障的 Leader，多起一个只会让两份
    * plan.md 同时存在，而根因一点没解决。
+   *
+   * ## 这道闸门守的是"按模板实例化"这条路，人的直接控制面绕得过去
+   *
+   * `POST /api/agents { role: "leader", teamId }` 与 `coagent agent create --role leader`
+   * 不经本服务，因此不受这道闸门约束。这是**故意留的**——SPEC §5：人是最高协调者，
+   * 拥有绕过 Manager 的直接确定性控制面。Agent 那一侧绕不过去：`spawn_worker` 的
+   * 手写身份分支写死了 `role: 'worker'`，模板分支落在这里。
    */
   private async assertNoLiveLeader(team: TeamAsset): Promise<void> {
     const live = (await this.instances(team.name)).filter(
