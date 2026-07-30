@@ -298,6 +298,16 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
             '归属项目（prj_…）。挂上之后这个任务的全部事件都会出现在项目活动流里；' +
               '项目已暂停或已收工时派单会被拒绝',
           ),
+        teamId: z
+          .string()
+          .min(1)
+          .max(64)
+          .optional()
+          .describe(
+            '归属团队（团队名，即 ~/.coagenthub/teams/ 下的目录名）。挂上之后这个任务的' +
+              '全部事件都会出现在团队频道里。省略时按执行者自己的团队归属推定——' +
+              '按模板实例化出来的 Worker 本来就带着它，通常你不必显式给',
+          ),
         note: z.string().max(4000).optional().describe('给 Worker 的额外交代，可省'),
         requiresHumanAcceptance: z
           .boolean()
@@ -312,6 +322,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
       assignee,
       conversationId,
       projectId,
+      teamId,
       note,
       requiresHumanAcceptance,
       idempotencyKey,
@@ -324,6 +335,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           delegatedBy: actor,
           conversationId: conversationId ?? null,
           projectId: projectId ?? null,
+          teamId: teamId ?? null,
           note: note ?? null,
           ...(requiresHumanAcceptance !== undefined ? { requiresHumanAcceptance } : {}),
           idempotencyKey: idempotencyKey ?? null,
@@ -334,6 +346,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
             `已派单：${task.id}（${task.title}）`,
             `执行者：${task.assigneeAgentId}`,
             ...(task.projectId ? [`归属项目：${task.projectId}`] : []),
+            ...(task.teamId ? [`归属团队：${task.teamId}`] : []),
             `任务目录：${task.dir}`,
             `需求已写入：${layout.spec}`,
             `验收方式：${task.requiresHumanAcceptance ? '需人工验收（你通过后还要人放行）' : '自动验收（你通过即关单）'}`,

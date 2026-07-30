@@ -50,7 +50,9 @@ const memberArg = z
   .string()
   .min(1)
   .max(300)
-  .describe('成员引用：agent:<id 或名称>、team:<id 或名称>（05 号票）、或 human');
+  .describe(
+    '成员引用：agent:<id 或名称>、team:<团队名>（把整个团队拉进来，团队名即 ~/.coagenthub/teams/ 下的目录名）、或 human',
+  );
 
 const spaceRefArg = z
   .string()

@@ -41,7 +41,13 @@ export interface SpaceMemberRecord extends SpaceMemberRef {
 export interface ListSpacesFilter {
   kind?: SpaceKind;
   status?: SpaceStatus;
-  /** 只列这个成员所在的空间 */
+  /**
+   * 只列这个成员所在的空间。
+   *
+   * 服务层会先把它**展开成身份集合**（一个 Agent 同时以 `agent:<id>` 和
+   * 它所属团队的 `team:<name>` 两种身份出现在成员表里），再交给 store。
+   * 见 {@link StoreListSpacesFilter.members}。
+   */
   member?: SpaceMemberRef;
   /**
    * keyset 游标：只返回 id 严格小于（desc）或大于（asc）它的行。
@@ -74,5 +80,13 @@ export interface ListMembersPage {
  * 不能建、不能改、更不能碰它的状态。
  */
 export interface SpaceAgentLookup {
-  get(idOrName: string): Promise<{ id: string; name: string }>;
+  /**
+   * 一个 Agent 的规范 id、名字与团队归属。
+   *
+   * `teamId` 是 05 号票加的，且**不是可选的**：成员表里 `team:<name>` 这一档
+   * 生效之后，"这个 Agent 在哪些空间里"的答案必须把它所属团队的成员身份算进去。
+   * 拿不到 teamId 就只能少算一半，而少算的症状是"人明明把整个团队拉进来了、
+   * 队员却收不到消息"——与"对面还没回"长得一模一样。
+   */
+  get(idOrName: string): Promise<{ id: string; name: string; teamId: string | null }>;
 }

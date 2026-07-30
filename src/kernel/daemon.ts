@@ -319,6 +319,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       db,
       eventLog,
       agents: supervisor,
+      // team 成员档（05 号票）：只用来确认 `team:<name>` 这个团队目录真的存在
+      teams: teamService,
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('协作空间服务出错', error),
     });
@@ -329,6 +331,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       tasksRoot: config.paths.tasks,
       agents: supervisor,
       spaces: spaceService,
+      teams: teamService,
       // 防循环三段式的两个上限（21 号票），来自 shared/config.ts（可配置，
       // 且启动时已校验 maxNoProgressMessages > maxChainDepth）。
       loopGuard: {

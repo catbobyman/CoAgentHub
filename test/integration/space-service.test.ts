@@ -199,19 +199,33 @@ describe('人的编排入口：建空间、拉人、无边界（票上第 7 条�
     assert.notEqual(different.space.id, first.space.id);
   });
 
-  it('Team 档的能力被声明为"没有"，而不是收下一个永远投不到的成员行', async () => {
+  it('Team 档已接活（05 号票），但团队不存在时报 not_found 而不是收下一个投不到的成员行', async () => {
     const { space } = await env.spaceService.createConversationSpace({
       title: '小队',
       createdBy: 'human',
     });
+    // 团队标识就是 teams 目录名（SPEC §9.1）。指向不存在的团队与指向不存在的 Agent
+    // 是同一类错：人以为拉进来了、消息投不到，而那与"对面还没回"长得一模一样。
     await assert.rejects(
       env.spaceService.addMember({
         spaceRef: space.id,
-        member: { type: 'team', id: 'tem_1' },
+        member: { type: 'team', id: 'nosuchteam' },
         actor: 'human',
       }),
-      /05 号票|还没有实现/,
+      /找不到团队/,
     );
+
+    env.writeTeam('coding', {
+      'team.yaml': ['members:', '  - name: dev', '    role: worker', '    vendor: claude-code'].join('\n'),
+      'prompts/dev.md': '# dev\n',
+    });
+    const added = await env.spaceService.addMember({
+      spaceRef: space.id,
+      member: { type: 'team', id: 'coding' },
+      actor: 'human',
+    });
+    assert.equal(added.added, true);
+    assert.deepEqual(added.member, { type: 'team', id: 'coding' });
   });
 });
 

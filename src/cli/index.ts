@@ -36,6 +36,7 @@ import { registerAgentCommands } from './agent-commands.js';
 import { registerProjectCommands } from './project-commands.js';
 import { registerSpaceCommands } from './space-commands.js';
 import { registerTaskCommands } from './task-commands.js';
+import { registerTeamCommands } from './team-commands.js';
 import { taskStatusLabel } from './task-render.js';
 import { projectStatusLabel } from './project-render.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
@@ -426,6 +427,7 @@ export function buildProgram(): Command {
   registerProjectCommands(program, { connect: connectToKernel });
   registerSpaceCommands(program, { connect: connectToKernel });
   registerTaskCommands(program, { connect: connectToKernel });
+  registerTeamCommands(program, { connect: connectToKernel });
 
   /**
    * 裸 `coagent`：工作台摘要（SPEC §13）。

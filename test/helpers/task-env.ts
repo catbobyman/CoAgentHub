@@ -97,30 +97,6 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     },
   };
 
-  // 协作空间服务是**真实现**：它没有任何外部副作用（不拉进程、不写盘），
-  // 而"成员关系到底写进去了没有"正是 24 号票要断言的东西，假掉它就等于不验。
-  const spaceService = new CollaborationSpaceService({
-    db: testDb.db,
-    eventLog,
-    agents: dispatcher,
-  });
-
-  const taskService = new TaskService({
-    db: testDb.db,
-    eventLog,
-    tasksRoot,
-    agents: dispatcher,
-    spaces: spaceService,
-  });
-
-  const projectService = new ProjectService({
-    db: testDb.db,
-    eventLog,
-    agents: dispatcher,
-    tasks: taskService,
-    spaces: spaceService,
-  });
-
   // 团队域的 Agent 端口：与 lifecycle 同样落在真 AgentStore 上（建记录不拉进程）。
   // 按模板实例化要断言"厂商/模型/身份提示词有没有照模板落进 Agent 记录"，
   // 那份记录必须是真的。
@@ -134,6 +110,34 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
   };
 
   const teamService = new TeamAssetService({ teamsRoot, eventLog, agents: teamAgents });
+
+  // 协作空间服务是**真实现**：它没有任何外部副作用（不拉进程、不写盘），
+  // 而"成员关系到底写进去了没有"正是 24 号票要断言的东西，假掉它就等于不验。
+  const spaceService = new CollaborationSpaceService({
+    db: testDb.db,
+    eventLog,
+    agents: dispatcher,
+    // team 成员档（05 号票）落在真的团队资产上：`team:<name>` 要能被校验，
+    // 而校验的依据就是 teamsRoot 下有没有那个目录
+    teams: teamService,
+  });
+
+  const taskService = new TaskService({
+    db: testDb.db,
+    eventLog,
+    tasksRoot,
+    agents: dispatcher,
+    spaces: spaceService,
+    teams: teamService,
+  });
+
+  const projectService = new ProjectService({
+    db: testDb.db,
+    eventLog,
+    agents: dispatcher,
+    tasks: taskService,
+    spaces: spaceService,
+  });
 
   const lifecycleCalls: TaskTestEnv['lifecycleCalls'] = [];
   const lifecycle: AgentLifecyclePort = {

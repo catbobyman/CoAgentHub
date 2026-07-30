@@ -40,6 +40,7 @@ import type {
   SpaceMemberRecord,
   SpaceRecord,
 } from './types.js';
+import type { TeamAssetLookup } from '../teams/types.js';
 
 /**
  * 协作空间领域服务（24 号票；SPEC §4、§5、§7）。
@@ -79,6 +80,13 @@ export interface SpaceServiceOptions {
   eventLog: EventLog;
   /** 只用来确认成员 Agent 存在；空间域碰不到 Agent 的任何状态 */
   agents: SpaceAgentLookup;
+  /**
+   * 只用来确认 `team:<name>` 这个团队真的存在（05 号票把 team 成员档接活）。
+   *
+   * **必填**，与 agents 同款理由：可选的话，忘了注入就得在"收下一个没校验的
+   * 团队成员"和"继续报尚未实现"之间选一个，两条都是静默的错。
+   */
+  teams: TeamAssetLookup;
   onLog?: (message: string) => void;
   onError?: (error: unknown) => void;
 }
@@ -180,8 +188,32 @@ export class CollaborationSpaceService {
     return this.spaces.requireBySubject(subjectType, subjectId);
   }
 
-  list(filter: ListSpacesFilter = {}): Promise<SpaceRecord[]> {
-    return this.spaces.list(filter);
+  async list(filter: ListSpacesFilter = {}): Promise<SpaceRecord[]> {
+    const { member, ...rest } = filter;
+    return this.spaces.list({
+      ...rest,
+      ...(member !== undefined ? { members: await this.identitiesOf(member) } : {}),
+    });
+  }
+
+  /**
+   * 一个参与者在成员表里可能以哪些身份出现（05 号票）。
+   *
+   * - `human` / `team` → 就它自己一种。
+   * - **`agent` → 它自己 + 它所属团队**。人可以把整个团队拉进一个空间
+   *   （用户定案原文：「随时添加、移除 Agent 或 Team」），那一行写的是 `team:<name>`，
+   *   而投递时问的是某个具体 Agent 可不可达。不展开的话，"把整个团队拉进来"
+   *   就成了一个加得进去、却对投递毫无作用的动作——本项目明令禁止的
+   *   "设了没生效且不报错"。
+   *
+   * 展开放在服务层而不是 store：只有这一层认识 Agent 的团队归属。
+   */
+  private async identitiesOf(member: SpaceMemberRef): Promise<SpaceMemberRef[]> {
+    const canonical = await this.resolveMemberForQuery(member);
+    if (canonical.type !== 'agent') return [canonical];
+    const agent = await this.options.agents.get(canonical.id);
+    const teamId = agent.teamId?.trim();
+    return teamId ? [canonical, { type: 'team', id: teamId }] : [canonical];
   }
 
   /** 成员枚举，keyset 分页。**没有"取全部"的对外接口**——理由见 SpaceStore 类注释。 */
@@ -211,12 +243,18 @@ export class CollaborationSpaceService {
     return { total, byStatus };
   }
 
-  /** 这个成员在哪些空间里。Agent 的 `list_spaces` 与 GUI 的空间视图用它。 */
+  /**
+   * 这个成员在哪些空间里。Agent 的 `list_spaces`、GUI 的空间视图、
+   * 以及动态层提示词的"你所在的频道"都用它。
+   *
+   * 一个 Agent 因为**所属团队**被整个拉进来而在里面的空间同样会列出来
+   * （见 {@link identitiesOf}）。
+   */
   spacesForMember(
     member: SpaceMemberRef,
     options: { status?: SpaceStatus; limit?: number; afterId?: string } = {},
   ): Promise<SpaceRecord[]> {
-    return this.spaces.list({ member, ...options });
+    return this.list({ member, ...options });
   }
 
   // -------------------------------------------------------------------------
@@ -243,7 +281,11 @@ export class CollaborationSpaceService {
     // 正确的回答是"没这个人"，不是"不可达"。
     const from = await this.resolveMemberForQuery(input.from);
     const to = await this.resolveMemberForQuery(input.to);
-    const sharedSpaces = await this.spaces.sharedSpaces(from, to);
+    // 两边都展开成身份集合：一个 Agent 可能是因为整个团队被拉进来才在这个空间里
+    const sharedSpaces = await this.spaces.sharedSpaces(
+      await this.identitiesOf(from),
+      await this.identitiesOf(to),
+    );
     return decideReachability({ from, to, sharedSpaces });
   }
 
@@ -839,7 +881,11 @@ export class CollaborationSpaceService {
     // 人始终可达：它是最高协调者，把人拉进来只是让人看得见，不会扩大 Agent 的权限
     if (member.type === 'human') return;
     if (member.type === 'agent' && member.id === callerAgentId) return;
-    const shared = await this.spaces.sharedSpaces({ type: 'agent', id: callerAgentId }, member);
+    // 两边都展开身份集合：调用方与被拉的人任一方可能是因为所属团队在里面
+    const shared = await this.spaces.sharedSpaces(
+      await this.identitiesOf({ type: 'agent', id: callerAgentId }),
+      await this.identitiesOf(member),
+    );
     if (shared.length > 0) return;
     throw new CoagentError(
       'conflict',
@@ -929,13 +975,11 @@ export class CollaborationSpaceService {
   private async validateMember(member: SpaceMemberRef): Promise<SpaceMemberRef> {
     if (member.type === 'human') return { type: 'human', id: ACTOR_HUMAN };
     if (member.type === 'team') {
-      // 能力必须可声明为"没有"：这里显式报错，而不是收下一个永远不会被投递的成员行
-      throw new CoagentError(
-        'invalid_request',
-        'Team 作为成员单位需要团队资产（05 号票），当前还没有实现。' +
-          '成员表与外键结构已经能装它，落地之后不必改表。现在请逐个把 Agent 加进来。',
-        { details: { member: formatMemberRef(member) } },
-      );
+      // 团队标识就是 teams 目录名（SPEC §9.1：团队是可携带的文件资产）。
+      // 存一个指向不存在团队的成员行，症状与存一个不存在的 Agent 完全一样：
+      // 人以为拉进来了、消息投不到，而那与"对面还没回"长得一模一样。
+      const name = await this.options.teams.requireTeamName(member.id);
+      return { type: 'team', id: name };
     }
     const agent = await this.options.agents.get(member.id);
     return { type: 'agent', id: agent.id };
@@ -945,7 +989,8 @@ export class CollaborationSpaceService {
    * 查询/移除路径的引用收敛：agent 名称 → 规范 id；human 收敛成规范值。
    *
    * 与 {@link validateMember} 的差别只有 team 档：这里**不拒绝** team——
-   * 可达性查询与移除动作对一个（将来由 05 号票写入的）team 成员必须能工作，
+   * 查询侧刻意**不校验团队还在不在**：团队目录被删之后，那条 team 成员行仍然
+   * 必须查得到、删得掉（写入侧才校验）。
    * 拒绝会让那种成员一旦存在就既查不了也删不掉。写入侧（addMember）仍然走
    * validateMember，team 在那里被显式声明为"尚未实现"。
    */

@@ -175,7 +175,7 @@ export function registerSpaceCommands(program: Command, ctx: SpaceCommandContext
   addScriptOptions(space.command('add'))
     .description('把成员拉进空间（人无边界：可跨项目、跨团队拉任何 Agent）')
     .argument('<空间>', '空间 id，也接受 conversation:<…> / project:<…>')
-    .argument('<成员>', '成员引用：agent:<id 或名称>；05 号票后也收 team:<…>')
+    .argument('<成员>', '成员引用：agent:<id 或名称>、team:<团队名>（整个团队一起拉进来）、human')
     .option('--note <说明>', '为什么拉它进来，会进事件流')
     .action(async (ref: string, member: string, _options, command: Command) => {
       const out = scriptOptions(command);
@@ -203,7 +203,7 @@ export function registerSpaceCommands(program: Command, ctx: SpaceCommandContext
   addScriptOptions(space.command('remove'))
     .description('把成员移出空间：它此后收不到这个空间的消息，历史保留')
     .argument('<空间>', '空间 id，也接受 conversation:<…> / project:<…>')
-    .argument('<成员>', '成员引用：agent:<id 或名称>')
+    .argument('<成员>', '成员引用：agent:<id 或名称>、team:<团队名>、human')
     .option('--note <说明>', '为什么移除，会进事件流')
     .action(async (ref: string, member: string, _options, command: Command) => {
       const out = scriptOptions(command);

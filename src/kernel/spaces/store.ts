@@ -22,6 +22,33 @@ import type {
 } from './types.js';
 
 /**
+ * store 这一层的列表过滤条件。
+ *
+ * 与 {@link ListSpacesFilter} 只差一处：成员是**身份集合**而不是单个引用。
+ * 一个 Agent 在成员表里可能以两种身份出现（`agent:<id>`，以及它所属团队的
+ * `team:<name>`），"这个人在哪些空间里"必须把两者都算上。展开由服务层做
+ * （它才认识 Agent 的团队归属），store 只管按集合查。
+ */
+export interface StoreListSpacesFilter extends Omit<ListSpacesFilter, 'member'> {
+  members?: readonly SpaceMemberRef[];
+}
+
+/**
+ * 把一组身份编成 `(member_type, member_id) IN (...)` 的 SQL 片段。
+ *
+ * 用元组 IN 而不是 `member_type = A AND member_id = B OR …`：后者的括号一旦
+ * 写漏就会静默变成"任意 team 成员都算"，而那种越权可达是查不出来的。
+ */
+function memberTupleIn(
+  members: readonly SpaceMemberRef[],
+  alias: string,
+  bind: (value: unknown) => string,
+): string {
+  const tuples = members.map((member) => `(${bind(member.type)}, ${bind(member.id)})`);
+  return `(${alias}.member_type, ${alias}.member_id) IN (${tuples.join(', ')})`;
+}
+
+/**
  * collaboration_spaces / collaboration_space_members 的读写。
  *
  * ## 这里没有"直接设置状态"的方法，这是故意的
@@ -216,7 +243,7 @@ export class SpaceStore {
     return found;
   }
 
-  async list(filter: ListSpacesFilter = {}): Promise<SpaceRecord[]> {
+  async list(filter: StoreListSpacesFilter = {}): Promise<SpaceRecord[]> {
     const params: unknown[] = [];
     const bind = (value: unknown): string => {
       params.push(value);
@@ -225,12 +252,11 @@ export class SpaceStore {
     const where: string[] = [];
     if (filter.kind !== undefined) where.push(`s.kind = ${bind(filter.kind)}`);
     if (filter.status !== undefined) where.push(`s.status = ${bind(filter.status)}`);
-    if (filter.member !== undefined) {
+    if (filter.members !== undefined && filter.members.length > 0) {
       where.push(
         `EXISTS (SELECT 1 FROM collaboration_space_members m
                   WHERE m.space_id = s.id
-                    AND m.member_type = ${bind(filter.member.type)}
-                    AND m.member_id = ${bind(filter.member.id)})`,
+                    AND ${memberTupleIn(filter.members, 'm', bind)})`,
       );
     }
     const order = filter.order ?? 'desc';
@@ -402,8 +428,22 @@ export class SpaceStore {
    *
    * 一条自连接查完，不是"先列 A 的空间再列 B 的空间在内存里求交集"——后者要么
    * 带 limit（于是交集会静默漏），要么把两份全表拉进内存。
+   *
+   * 两边都收**身份集合**（05 号票）：一个 Agent 既可能自己是成员，也可能因为
+   * 它所属团队被整个拉进来而是成员。少算后者的症状是"人明明把整个团队拉进来了、
+   * 队员却收不到消息"。`DISTINCT` 是必须的——两边都以两种身份命中同一个空间时
+   * 自连接会出重复行，而 `via` 与 `alsoIn` 会因此把同一个空间列两遍。
    */
-  async sharedSpaces(a: SpaceMemberRef, b: SpaceMemberRef): Promise<ReachabilitySpaceFact[]> {
+  async sharedSpaces(
+    a: readonly SpaceMemberRef[],
+    b: readonly SpaceMemberRef[],
+  ): Promise<ReachabilitySpaceFact[]> {
+    if (a.length === 0 || b.length === 0) return [];
+    const params: unknown[] = [];
+    const bind = (value: unknown): string => {
+      params.push(value);
+      return `$${params.length}`;
+    };
     const { rows } = await this.db.query<{
       id: string;
       title: string;
@@ -411,14 +451,14 @@ export class SpaceStore {
       origin: string;
       status: string;
     }>(
-      `SELECT s.id, s.title, s.kind, s.origin, s.status
+      `SELECT DISTINCT s.id, s.title, s.kind, s.origin, s.status
          FROM collaboration_spaces s
          JOIN collaboration_space_members ma
-           ON ma.space_id = s.id AND ma.member_type = $1 AND ma.member_id = $2
+           ON ma.space_id = s.id AND ${memberTupleIn(a, 'ma', bind)}
          JOIN collaboration_space_members mb
-           ON mb.space_id = s.id AND mb.member_type = $3 AND mb.member_id = $4
+           ON mb.space_id = s.id AND ${memberTupleIn(b, 'mb', bind)}
         ORDER BY s.id ASC`,
-      [a.type, a.id, b.type, b.id],
+      params,
     );
     return rows.map((row) => ({
       id: row.id,

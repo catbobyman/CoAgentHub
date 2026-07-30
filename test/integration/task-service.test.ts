@@ -76,13 +76,24 @@ let dispatcher: FakeDispatcher;
  */
 let spaces: CollaborationSpaceService;
 
+/**
+ * 本文件压根不碰团队资产，但团队查询在空间域与任务域都是**必填**（05 号票）：
+ * 做成可选的话，忘了注入就会静默收下一个没校验的团队引用。这里给一个恒等实现。
+ */
+const noTeams = { requireTeamName: async (name: string) => name };
+
 beforeEach(async () => {
   testDb = await createTestDb();
   eventLog = new EventLog(testDb.db);
   tasksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-tasks-'));
   dispatcher = createFakeDispatcher();
-  spaces = new CollaborationSpaceService({ db: testDb.db, eventLog, agents: dispatcher });
-  service = new TaskService({ db: testDb.db, eventLog, tasksRoot, agents: dispatcher, spaces });
+  spaces = new CollaborationSpaceService({
+    db: testDb.db,
+    eventLog,
+    agents: dispatcher,
+    teams: noTeams,
+  });
+  service = new TaskService({ db: testDb.db, eventLog, tasksRoot, agents: dispatcher, spaces, teams: noTeams });
 });
 
 afterEach(async () => {
@@ -96,7 +107,7 @@ afterEach(async () => {
  * 不影响其余测试用的那个默认配置的 `service`。
  */
 function createServiceWithLoopGuard(loopGuard: TaskServiceOptions['loopGuard']): TaskService {
-  return new TaskService({ db: testDb.db, eventLog, tasksRoot, agents: dispatcher, spaces, loopGuard });
+  return new TaskService({ db: testDb.db, eventLog, tasksRoot, agents: dispatcher, spaces, teams: noTeams, loopGuard });
 }
 
 const delegate = (overrides: Partial<Parameters<TaskService['delegate']>[0]> = {}) =>
