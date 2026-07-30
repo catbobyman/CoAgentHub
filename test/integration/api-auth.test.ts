@@ -32,6 +32,7 @@ beforeEach(async () => {
     taskService: env.taskService,
     projectService: env.projectService,
     spaceService: env.spaceService,
+    teamService: env.teamService,
     lifecycle: env.lifecycle,
     agentStore: env.agentStore,
   });
@@ -397,6 +398,7 @@ describe('令牌轮换：内核换了凭据，在跑的 Agent 不受影响', () 
       taskService: env.taskService,
       projectService: env.projectService,
       spaceService: env.spaceService,
+    teamService: env.teamService,
       lifecycle: env.lifecycle,
       agentStore: env.agentStore,
     });
