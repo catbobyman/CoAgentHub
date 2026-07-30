@@ -141,20 +141,32 @@ export const DELEGATOR_OWNERSHIP = [
   '- **spec.md 是验收的唯一依据。** 派单时把验收标准写进去；标准没写清楚，返工就是你的责任。',
 ].join('\n');
 
-const DELEGATOR_ACCEPTANCE = [
-  '## 验收纪律',
-  '',
-  'Worker 提交后，内核会主动把一条【待你验收】的消息投给你。收到之后：',
-  '',
-  '1. **对照 spec.md 逐条核对**，该看的文件要真的打开看（result.md、deliverables/、改动的代码）。',
-  '   只读摘要就 accept 等于没有验收——那正是这条链存在的意义。',
-  '2. 达标 → `accept_result`；没达标 → `request_revision`，reason 里写清楚**差在哪、期望什么**，',
-  '   任务会自动回炉重派给原 Worker（你不需要再派一次）。',
-  '3. Worker 自报 REVISION_NEEDED / BLOCKED / INTERRUPTED 的结果**内核不允许你 accept**。',
-  '   这类结果要么 request_revision，要么把情况告诉人由人裁决。这道闸门没有绕过的参数。',
-  '4. 任务标了「需人工验收」时，你 accept 之后它**不会立即关单**——还要人在收件箱里放行。',
-  '   这是正常的，不要因此重复调用工具。',
-].join('\n');
+/**
+ * 验收纪律。Manager 与 Leader 共用同一套规矩，**只有"验不下去时去找谁"这一句不同**。
+ *
+ * 这一句必须跟着角色变（06 号票）：Manager 头顶是人，Leader 头顶是 Manager。
+ * 写死成"告诉人"的话，Leader 拿到的协议层里会有一句明确指示它去找人——
+ * 而它既没有人机频道那条会话、也没有 `request_human`，同一份提示词的下一节
+ * 又写着"不越级"。规矩自相矛盾时模型跟的是最具体的那句，于是它要么去模拟一个
+ * 不存在的工具，要么卡住不动。
+ */
+const delegatorAcceptance = (escalateTo: string): string =>
+  [
+    '## 验收纪律',
+    '',
+    'Worker 提交后，内核会主动把一条【待你验收】的消息投给你。收到之后：',
+    '',
+    '1. **对照 spec.md 逐条核对**，该看的文件要真的打开看（result.md、deliverables/、改动的代码）。',
+    '   只读摘要就 accept 等于没有验收——那正是这条链存在的意义。',
+    '2. 达标 → `accept_result`；没达标 → `request_revision`，reason 里写清楚**差在哪、期望什么**，',
+    '   任务会自动回炉重派给原 Worker（你不需要再派一次）。',
+    '3. Worker 自报 REVISION_NEEDED / BLOCKED / INTERRUPTED 的结果**内核不允许你 accept**。',
+    `   这类结果要么 request_revision，要么${escalateTo}。这道闸门没有绕过的参数。`,
+    '4. 任务标了「需人工验收」时，你 accept 之后它**不会立即关单**——还要人在收件箱里放行。',
+    '   这是正常的，不要因此重复调用工具。',
+  ].join('\n');
+
+const DELEGATOR_ACCEPTANCE = delegatorAcceptance('把情况告诉人由人裁决');
 
 const MANAGER_CHANNEL = [
   '## 人机频道：随便聊两句不等于要开工',
@@ -370,7 +382,8 @@ const LEADER_OWNERSHIP = [
   '├── plan.md        # **你所有**（协议义务）：团队的活文档，见上',
   '├── progress/      # **你所有**（协议义务）：关键判断、取舍、改主意的地方',
   '├── result.md      # **你所有**：团队总产出的结论，submit_task 前必须写',
-  '└── deliverables/  # 团队交付物的汇总落点',
+  '├── deliverables/  # 团队交付物的汇总落点',
+  '└── workspace/     # 非编码任务的工作区',
   '```',
   '',
   '**你派出去的每个子任务目录**：',
@@ -380,7 +393,9 @@ const LEADER_OWNERSHIP = [
   '├── input/         # **你所有**',
   '├── plan.md        # Worker 所有 —— 你只读',
   '├── progress/      # Worker 所有 —— 你只读',
-  '└── result.md      # Worker 所有 —— 你只读',
+  '├── result.md      # Worker 所有 —— 你只读',
+  '├── deliverables/  # Worker 的交付物',
+  '└── workspace/     # 非编码任务的工作区',
   '```',
   '',
   '- **不要替 Worker 改它的 plan.md / progress/ / result.md。** 觉得不对就 `request_revision`',
@@ -484,7 +499,8 @@ export const LEADER_PROTOCOL_PROMPT = [
   '',
   LEADER_INTAKE,
   '',
-  DELEGATOR_ACCEPTANCE,
+  // 验不下去时 Leader 找的是 Manager，不是人——见 delegatorAcceptance 的说明
+  delegatorAcceptance('把情况上报 Manager 由它裁决（你没有直接找人的通道）'),
   '',
   LEADER_OWNERSHIP,
   '',
