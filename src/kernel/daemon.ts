@@ -16,6 +16,7 @@ import { AgentStore } from './agents/store.js';
 import { createManagerService, DEFAULT_MANAGER_NAME, type ManagerService } from './agents/manager.js';
 import { TaskService } from './tasks/service.js';
 import { ProjectService } from './projects/service.js';
+import { CollaborationSpaceService } from './spaces/service.js';
 import { buildMcpConfig } from './mcp/config.js';
 import { writeDaemonState, clearDaemonState } from './daemon-state.js';
 
@@ -63,6 +64,13 @@ export interface RunningKernel {
   taskService: TaskService;
   /** 项目领域服务（SPEC §4）：项目状态机的唯一迁移入口；创建与升格共用它 */
   projectService: ProjectService;
+  /**
+   * 协作空间领域服务（SPEC §4；24 号票）：成员关系的唯一权威写入口。
+   *
+   * 人的编排面（REST/CLI）、Agent 的编排面（MCP）、内核自动维护的空间（任务线程、
+   * 项目、人机频道）写的都是它，再由它单向同步到底层 allowlist 与运行时会话。
+   */
+  spaceService: CollaborationSpaceService;
   /** Manager 单例（SPEC §5）：人机频道的对面，也是派单与总验收的那一层 */
   managerService: ManagerService;
   host: string;
@@ -255,11 +263,23 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       onError: (error) => logger.error('Agent 监督者出错', error),
     });
 
+    // 协作空间领域服务（SPEC §4；24 号票）。**构造在任务域与项目域之前**：
+    // 那两个域都要在自己的创建链条里开空间、同步空间状态，而空间域压根不认识它们
+    // ——依赖方向严格单向，不存在环。
+    const spaceService = new CollaborationSpaceService({
+      db,
+      eventLog,
+      agents: supervisor,
+      onLog: (message) => logger.info(message),
+      onError: (error) => logger.error('协作空间服务出错', error),
+    });
+
     const taskService = new TaskService({
       db,
       eventLog,
       tasksRoot: config.paths.tasks,
       agents: supervisor,
+      spaces: spaceService,
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('任务服务出错', error),
     });
@@ -273,6 +293,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       eventLog,
       agents: supervisor,
       tasks: taskService,
+      spaces: spaceService,
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('项目服务出错', error),
     });
@@ -321,6 +342,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     const statusProviders: Record<string, () => unknown | Promise<unknown>> = {
       tasks: () => taskService.summary(),
       projects: () => projectService.summary(),
+      spaces: () => spaceService.summary(),
       // 工作台摘要要说清楚"有没有 Manager"：没有的话 `coagent do` 会走直派，
       // 而人多半以为自己在跟 Manager 说话（SPEC §13：不静默）
       manager: async () => {
@@ -357,6 +379,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       supervisor,
       taskService,
       projectService,
+      spaceService,
       agentStore,
       managerService,
       statusProviders,
@@ -405,6 +428,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       monitor,
       taskService,
       projectService,
+      spaceService,
       managerService,
       host: address.host,
       port: address.port,

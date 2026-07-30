@@ -15,6 +15,11 @@ export const ID_PREFIX = {
   team: 'tem',
   repository: 'rep',
   message: 'msg',
+  /**
+   * 协作空间（24 号票）。成员关系的一等对象，锚定在会话 / 项目 / 任务上。
+   * 引用形态 `space:spc_042`，与 `task:` / `project:` 同款。
+   */
+  space: 'spc',
 } as const;
 
 export type ObjectKind = keyof typeof ID_PREFIX;

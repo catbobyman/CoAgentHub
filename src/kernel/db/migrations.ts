@@ -314,4 +314,200 @@ ALTER TABLE agents ADD COLUMN last_active_at TIMESTAMPTZ NOT NULL DEFAULT now();
 CREATE INDEX agents_last_active_idx ON agents (last_active_at);
 `,
   },
+  {
+    version: '007_collaboration_spaces',
+    sql: `
+-- 协作空间：成员关系成为一等对象（24 号票；SPEC §4 对象模型、§5 协调模型）。
+--
+-- ## 为什么要建这两张表
+--
+-- 本票之前，"谁能看见谁、谁能跟谁通信"有三套互不一致的推导规则：
+--   conversations.participants（显式列表）
+--   tasks.delegated_by + tasks.assignee_agent_id（两列推导）
+--   agents.project_id（反查）
+-- 三套并存的必然结果是可达性判定写成三段特判，而成员关系没有单一权威时，
+-- 规则就会在不同地方长出不同答案且**不报错**——只是某天某条消息没送到。
+-- 这与调研过的 AgentTeams 那个"文档说 Worker 只认 Leader、代码在 peerMentions
+-- 默认开启时会加同队 Worker"的分叉是同一类病。
+--
+-- ## 破例建表的理由与 agents / tasks / projects 相同
+--
+-- 成员关系必须**可查询且唯一**：每条 Agent 间消息都要问一次"这两位共处空间吗"，
+-- 从事件流里折叠出当前成员既慢又容易与真相分叉。
+-- 成员**变更**仍然全部产生事件（space.member.added / removed），事件日志依旧是
+-- 变更历史的单点真相。
+--
+-- ## 空间没有自己的消息流，所以 events 表一列都不用加
+--
+-- 每个空间锚定一个既有一等对象（subject_type/subject_id：会话 / 项目 / 任务），
+-- 线程就是 subject 的线程。events 的 conversation_id / project_id / task_id 已经
+-- 够用，"消息只存一份、各视图按字段过滤投影"（SPEC §7）照旧成立。
+CREATE TABLE collaboration_spaces (
+  id            TEXT        PRIMARY KEY,
+
+  -- 给人看的名字。**不唯一**：两个"后端小队"在语义上完全合法（一个人建的、
+  -- 一个 Manager 建的），而 projects.name 那种唯一约束在这里只会挡住正常用法——
+  -- 空间的稳定标识是 id，引用形态还可以是 subject（conversation:cnv_…）。
+  title         TEXT        NOT NULL,
+
+  -- conversation | project | task_thread。取值全集与规则在
+  -- kernel/spaces/state-machine.ts，刻意不用 CHECK 约束：与任务/项目状态机同款理由，
+  -- CHECK 只能管住取值、管不住迁移与分权，两处各写一半反而误导。
+  kind          TEXT        NOT NULL,
+
+  -- kernel | human | agent。**审计字段**：人加的与 Agent 加的在事后排查时意义
+  -- 完全不同（票上第 11 条验收标准）。它同时参与分权：Agent 只能改自己建的空间与
+  -- 项目空间，改不了人机频道与人建的空间（见 memberEditPolicy）。
+  origin        TEXT        NOT NULL DEFAULT 'human',
+
+  -- active | frozen。**没有删除**：事件日志是永久的，"当时谁看得见"也该可追溯。
+  -- 冻结后不可投递、历史可读。
+  status        TEXT        NOT NULL DEFAULT 'active',
+
+  -- human / agent:<id>
+  created_by    TEXT        NOT NULL DEFAULT 'human',
+
+  -- 锚定的一等对象：conversation | project | task。
+  -- 刻意**不加外键约束**：与 projects.leader_agent_id 同款理由——加了 ON DELETE
+  -- 之类的约束之后，删一个对象会连带把空间行也带走，而空间恰恰是要留下来当历史的。
+  subject_type  TEXT        NOT NULL,
+  subject_id    TEXT        NOT NULL,
+
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 一个 subject 只有一个空间。放在数据库而不是服务层"先查再建"：后者在并发下
+-- 必然有窗口，而两个空间挂同一个任务的症状极难查——消息按其中一个投递，
+-- 另一个的成员安静地什么都收不到。
+CREATE UNIQUE INDEX collaboration_spaces_subject_uidx
+  ON collaboration_spaces (subject_type, subject_id);
+CREATE INDEX collaboration_spaces_status_idx ON collaboration_spaces (status);
+CREATE INDEX collaboration_spaces_kind_idx   ON collaboration_spaces (kind);
+
+-- 权威成员表。**人与 Agent 两套编排入口写的是这同一张表**，内核由它向下同步到
+-- 底层 room / allowlist / 运行时会话（用户定案第 7 条）。反向入口不存在。
+CREATE TABLE collaboration_space_members (
+  space_id     TEXT        NOT NULL REFERENCES collaboration_spaces (id) ON DELETE CASCADE,
+
+  -- human | agent | team。**team 档的实现属于 05 号票，但结构现在就要能装**——
+  -- 票上明写不许二次改表。服务层对 team 档目前显式报"尚未实现"，而不是让它变成
+  -- 一个静默返回空的死档。
+  member_type  TEXT        NOT NULL,
+  -- agent id / team id / 'human'（单机单用户，人只有一个）
+  member_id    TEXT        NOT NULL,
+
+  -- 谁把它加进来的：human / agent:<id> / kernel。票上第 11 条验收标准的另一半
+  -- （前一半是 collaboration_spaces.origin）。人加的与 Agent 加的在事后排查时
+  -- 意义完全不同，所以这条事实必须落在行上，而不是只留在事件里——
+  -- 事件要靠时间倒查，而"这个人现在是谁拉进来的"是一个当前态问题。
+  added_by     TEXT        NOT NULL DEFAULT 'human',
+  added_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  PRIMARY KEY (space_id, member_type, member_id)
+);
+
+-- 反向查："这个成员在哪些空间里"。可达性判定（两个成员的共处空间）走它自连接。
+CREATE INDEX collaboration_space_members_member_idx
+  ON collaboration_space_members (member_type, member_id, space_id);
+
+-- ---------------------------------------------------------------------------
+-- 既有数据回填。
+--
+-- 用户基数为零，但开发机上存在旧库。不回填的后果是"老对象没有空间"，
+-- 于是可达性对新老数据静默给出不同答案——正是本票要根除的那类失败。
+--
+-- 新 id 复用 subject id 的后缀（cnv_XXXX → spc_XXXX）：既唯一，又保持
+-- "同类型 id 字典序即时间序"（见 shared/ids.ts）。
+-- ---------------------------------------------------------------------------
+
+INSERT INTO collaboration_spaces
+  (id, title, kind, origin, status, created_by, subject_type, subject_id)
+SELECT 'spc_' || substr(c.id, 5), c.title, 'conversation', 'kernel',
+       CASE WHEN c.status = 'closed' THEN 'frozen' ELSE 'active' END,
+       c.created_by, 'conversation', c.id
+  FROM conversations c;
+
+INSERT INTO collaboration_spaces
+  (id, title, kind, origin, status, created_by, subject_type, subject_id)
+SELECT 'spc_' || substr(p.id, 5), p.name, 'project', 'kernel',
+       CASE WHEN p.status IN ('draft', 'active') THEN 'active' ELSE 'frozen' END,
+       p.created_by, 'project', p.id
+  FROM projects p;
+
+INSERT INTO collaboration_spaces
+  (id, title, kind, origin, status, created_by, subject_type, subject_id)
+SELECT 'spc_' || substr(t.id, 5), t.title, 'task_thread', 'kernel',
+       CASE WHEN t.status IN ('completed', 'cancelled') THEN 'frozen' ELSE 'active' END,
+       t.delegated_by, 'task', t.id
+  FROM tasks t;
+
+-- 会话成员由 participants 反解。actor 形态 → (member_type, member_id)：
+-- 'agent:<id>' → agent；'team:<id>' → team；其余（human / human:<设备>）→ human。
+-- 'kernel' 被排除：内核是同步的执行者，不是参与者。
+INSERT INTO collaboration_space_members (space_id, member_type, member_id, added_by)
+SELECT s.id,
+       CASE
+         WHEN a.actor LIKE 'agent:%' THEN 'agent'
+         WHEN a.actor LIKE 'team:%'  THEN 'team'
+         ELSE 'human'
+       END,
+       CASE
+         WHEN a.actor LIKE 'agent:%' THEN substr(a.actor, 7)
+         WHEN a.actor LIKE 'team:%'  THEN substr(a.actor, 6)
+         ELSE 'human'
+       END,
+       'kernel'
+  FROM collaboration_spaces s
+  JOIN conversations c ON c.id = s.subject_id AND s.subject_type = 'conversation'
+  CROSS JOIN LATERAL jsonb_array_elements_text(c.participants) AS a(actor)
+ WHERE a.actor <> 'kernel'
+ON CONFLICT DO NOTHING;
+
+-- 任务线程成员 = 派单方 + 承接方（票上第 4 条）。此后由内核**写进成员表**，
+-- 不再查询时现算。
+INSERT INTO collaboration_space_members (space_id, member_type, member_id, added_by)
+SELECT s.id,
+       CASE WHEN t.delegated_by LIKE 'agent:%' THEN 'agent' ELSE 'human' END,
+       CASE WHEN t.delegated_by LIKE 'agent:%' THEN substr(t.delegated_by, 7) ELSE 'human' END,
+       'kernel'
+  FROM collaboration_spaces s
+  JOIN tasks t ON t.id = s.subject_id AND s.subject_type = 'task'
+ WHERE t.delegated_by <> 'kernel'
+ON CONFLICT DO NOTHING;
+
+INSERT INTO collaboration_space_members (space_id, member_type, member_id, added_by)
+SELECT s.id, 'agent', t.assignee_agent_id, 'kernel'
+  FROM collaboration_spaces s
+  JOIN tasks t ON t.id = s.subject_id AND s.subject_type = 'task'
+ WHERE t.assignee_agent_id IS NOT NULL
+ON CONFLICT DO NOTHING;
+
+-- 项目空间成员 = 建它的人/Agent + Leader + **当时已归属该项目的 Agent**。
+-- 注意这是一次**显式的一次性迁移**，不是"查询时按 project_id 反查"——后者正是
+-- 本票要根除的第三套推导规则。此后成员一律显式增删。
+INSERT INTO collaboration_space_members (space_id, member_type, member_id, added_by)
+SELECT s.id,
+       CASE WHEN p.created_by LIKE 'agent:%' THEN 'agent' ELSE 'human' END,
+       CASE WHEN p.created_by LIKE 'agent:%' THEN substr(p.created_by, 7) ELSE 'human' END,
+       'kernel'
+  FROM collaboration_spaces s
+  JOIN projects p ON p.id = s.subject_id AND s.subject_type = 'project'
+ WHERE p.created_by <> 'kernel'
+ON CONFLICT DO NOTHING;
+
+INSERT INTO collaboration_space_members (space_id, member_type, member_id, added_by)
+SELECT s.id, 'agent', p.leader_agent_id, 'kernel'
+  FROM collaboration_spaces s
+  JOIN projects p ON p.id = s.subject_id AND s.subject_type = 'project'
+ WHERE p.leader_agent_id IS NOT NULL
+ON CONFLICT DO NOTHING;
+
+INSERT INTO collaboration_space_members (space_id, member_type, member_id, added_by)
+SELECT s.id, 'agent', ag.id, 'kernel'
+  FROM collaboration_spaces s
+  JOIN agents ag ON ag.project_id = s.subject_id AND s.subject_type = 'project'
+ON CONFLICT DO NOTHING;
+`,
+  },
 ];

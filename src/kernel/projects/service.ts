@@ -9,12 +9,14 @@ import {
   fingerprint,
   type IdempotencyScope,
 } from '../events/idempotency.js';
-import { ACTOR_HUMAN, type KernelEvent } from '../events/types.js';
+import { ACTOR_HUMAN, ACTOR_KERNEL, type KernelEvent } from '../events/types.js';
+import type { CollaborationSpaceService } from '../spaces/service.js';
 import { isTaskSettled } from '../tasks/state-machine.js';
 import type { TaskRecord } from '../tasks/types.js';
 import { PROJECT_EVENT_TYPES } from './events.js';
 import {
   assertProjectTransition,
+  isProjectOpenForWork,
   projectTransitionLabel,
   type ProjectStatus,
   type ProjectTrigger,
@@ -62,6 +64,11 @@ export interface ProjectServiceOptions {
   agents: ProjectAgentLookup;
   /** 升格链条的第二步用它把任务挂进项目；不给则 Task 升格不可用 */
   tasks: ProjectTaskPort;
+  /**
+   * 协作空间领域服务（24 号票）。**必填**：可选的话，忘了注入的后果是项目
+   * 悄悄没有成员表，而症状只会在 21 号票的可达性判定上表现为"这两位不可达"。
+   */
+  spaces: CollaborationSpaceService;
   onLog?: (message: string) => void;
   onError?: (error: unknown) => void;
 }
@@ -268,6 +275,17 @@ export class ProjectService {
           planPath: project.planPath,
         },
       });
+      // 项目的协作空间（24 号票）。初始成员 = 建它的人/Agent + Leader（若有）。
+      // **刻意不按 agent.project_id 反查把项目下的 Agent 都塞进来**——那正是本票要
+      // 根除的第三套推导规则，而且归属项目与"能跟谁说话"本来就该解耦：解耦之后
+      // 人才能跨项目组队（用户定案：「人可以把不同 agent 拉进来」）。
+      await this.options.spaces.openProjectSpace({
+        projectId: project.id,
+        title: project.name,
+        createdBy,
+        leaderAgentId: project.leaderAgentId,
+        openForWork: isProjectOpenForWork(project.status),
+      });
       this.options.onLog?.(`项目 ${project.id}（${project.name}）已创建`);
 
       if (request.activate !== true) return project;
@@ -280,8 +298,18 @@ export class ProjectService {
     }
   }
 
-  /** 创建链条失败时的补偿：把项目行删掉。删不掉只记日志，别把原始错误盖住。 */
+  /**
+   * 创建链条失败时的补偿：把项目行连同它的协作空间一起删掉。
+   * 删不掉只记日志，别把原始错误盖住。
+   *
+   * 空间必须一起撤：项目行没了、空间还在，就是一个锚定在空气上的孤儿——
+   * 它的成员"看得见"一个不存在的项目，而 requireBySubject 会把它当成
+   * 数据不一致炸出来，指向错误的根因。
+   */
   private async rollbackProject(projectId: string): Promise<void> {
+    await this.options.spaces
+      .hardDeleteSpaceForSubjectRollback('project', projectId)
+      .catch((cleanupError) => this.options.onError?.(cleanupError));
     await this.projects
       .hardDeleteForRollback(projectId)
       .catch((cleanupError) => this.options.onError?.(cleanupError));
@@ -439,6 +467,22 @@ export class ProjectService {
         note: options.note ?? null,
       },
     });
+
+    // 项目空间的死活跟着项目走（24 号票）：不再接活（paused / completed / archived）
+    // 就冻结，恢复就解冻。判据复用**现成的** isProjectOpenForWork，不新建谓词——
+    // 两个各写一半的谓词迟早会给出不同答案（21 号票设计推演 §4.6）。
+    //
+    // 同步失败不回滚状态迁移：项目确实已经暂停了。但要如实记错，否则会出现
+    // "项目暂停了、空间还活着"，让 21 号票的可达性判定给出过期答案。
+    await this.options.spaces
+      .syncSubjectStatus({
+        subjectType: 'project',
+        subjectId: project.id,
+        desired: isProjectOpenForWork(to) ? 'active' : 'frozen',
+        actor: ACTOR_KERNEL,
+        note: `项目${projectTransitionLabel(trigger)}`,
+      })
+      .catch((error) => this.options.onError?.(error));
     return updated;
   }
 
@@ -572,6 +616,19 @@ export class ProjectService {
         ...(leaderAgentId !== null ? { agentId: leaderAgentId } : {}),
         payload: { from: project.leaderAgentId, to: leaderAgentId },
       });
+      // 新 Leader 进项目空间。**旧 Leader 不移除**：成员身份只是可见性与通信能力，
+      // 换掉 Leader 不等于把它从项目里赶出去（SPEC §4：换/删 Leader 项目仍在）。
+      // 真要清人是一次独立的、有审计的动作（`coagent space remove`）。
+      if (leaderAgentId !== null) {
+        await this.options.spaces
+          .addMemberByKernel({
+            subjectType: 'project',
+            subjectId: project.id,
+            member: { type: 'agent', id: leaderAgentId },
+            reason: '被指定为项目 Leader',
+          })
+          .catch((error) => this.options.onError?.(error));
+      }
       return updated;
     });
   }

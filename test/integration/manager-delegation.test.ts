@@ -8,6 +8,7 @@ import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js'
 import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
 import {
   DELEGATOR_MCP_TOOLS,
+  SPACE_MCP_TOOLS,
   WORKER_MCP_TOOLS,
   toolsForRole,
   MANAGER_MCP_TOOLS,
@@ -45,6 +46,7 @@ beforeEach(async () => {
     version: 'test',
     taskService: env.taskService,
     projectService: env.projectService,
+    spaceService: env.spaceService,
     lifecycle: env.lifecycle,
     agentStore: env.agentStore,
   });
@@ -124,7 +126,11 @@ describe('MCP 工具面的三层分权 (SPEC §10)', () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     // 10 号票起 Manager 在派单方之上多一层专属组（§10 的表就是这么分的）
-    assert.deepEqual(names, [...DELEGATOR_MCP_TOOLS, ...MANAGER_MCP_TOOLS].sort() as string[]);
+    // 24 号票起派单方那一层还叠了协作空间的编排组（Agent 的编排入口）
+    assert.deepEqual(
+      names,
+      [...DELEGATOR_MCP_TOOLS, ...SPACE_MCP_TOOLS, ...MANAGER_MCP_TOOLS].sort() as string[],
+    );
 
     // 派单方不执行任务：给了 ack/submit 就等于允许它自己接自己的单
     for (const forbidden of ['ack_task', 'submit_task']) {
@@ -148,8 +154,12 @@ describe('MCP 工具面的三层分权 (SPEC §10)', () => {
   });
 
   it('角色 → 工具集是一张明表；认不出的角色按最小权限当 Worker', () => {
-    assert.deepEqual(toolsForRole('manager'), [...DELEGATOR_MCP_TOOLS, ...MANAGER_MCP_TOOLS]);
-    assert.deepEqual(toolsForRole('leader'), DELEGATOR_MCP_TOOLS);
+    assert.deepEqual(toolsForRole('manager'), [
+      ...DELEGATOR_MCP_TOOLS,
+      ...SPACE_MCP_TOOLS,
+      ...MANAGER_MCP_TOOLS,
+    ]);
+    assert.deepEqual(toolsForRole('leader'), [...DELEGATOR_MCP_TOOLS, ...SPACE_MCP_TOOLS]);
     assert.deepEqual(toolsForRole('worker'), WORKER_MCP_TOOLS);
     assert.deepEqual(toolsForRole('未来某个新角色'), WORKER_MCP_TOOLS);
   });

@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { DELEGATOR_MCP_TOOLS, registerDelegatorTools } from './delegator-tools.js';
 import { MANAGER_MCP_TOOLS, registerManagerTools } from './manager-tools.js';
+import { SPACE_MCP_TOOLS, registerSpaceTools } from './space-tools.js';
 import { WORKER_MCP_TOOLS, registerWorkerTools } from './worker-tools.js';
 import type { ToolContext } from './tool-kit.js';
 
@@ -10,8 +11,15 @@ import type { ToolContext } from './tool-kit.js';
  * | 角色 | 注册的工具集 | 谁实现 |
  * |---|---|---|
  * | `worker` | {@link WORKER_MCP_TOOLS} | worker-tools.ts（03 号票） |
- * | `leader` | {@link DELEGATOR_MCP_TOOLS} | delegator-tools.ts（04 号票） |
+ * | `leader` | {@link DELEGATOR_MCP_TOOLS} + {@link SPACE_MCP_TOOLS} | delegator-tools.ts（04 号票）+ space-tools.ts（24 号票） |
  * | `manager` | 派单方组 **+** {@link MANAGER_MCP_TOOLS} | 再叠一层 manager-tools.ts（10 号票） |
+ *
+ * ## 协作空间的编排组也叠在派单方那一层（24 号票）
+ *
+ * `create_space` / `add_space_member` / `remove_space_member` / `list_spaces` 属于
+ * **Agent 的编排入口**，与人的编排入口（CLI / REST）写同一张权威成员表。
+ * 它给派单方而不给 Worker：让最底层的执行者自行扩大可达范围，等于"谁能跟谁说话"
+ * 这件事没有负责人。分权仍然靠"没注册"——Worker 的工具列表里压根不存在它们。
  *
  * ## 分权靠"没注册"，不靠"调了再拒"
  *
@@ -33,6 +41,7 @@ import type { ToolContext } from './tool-kit.js';
 export { WORKER_MCP_TOOLS, registerWorkerTools } from './worker-tools.js';
 export { DELEGATOR_MCP_TOOLS, registerDelegatorTools } from './delegator-tools.js';
 export { MANAGER_MCP_TOOLS, registerManagerTools } from './manager-tools.js';
+export { SPACE_MCP_TOOLS, registerSpaceTools } from './space-tools.js';
 export type { AgentLifecyclePort } from './manager-tools.js';
 export type { ToolContext } from './tool-kit.js';
 export type { WorkerToolContext } from './worker-tools.js';
@@ -58,9 +67,8 @@ const MANAGER_ROLES: ReadonlySet<string> = new Set(['manager']);
  */
 export function toolsForRole(role: string): readonly string[] {
   if (!DELEGATOR_ROLES.has(role)) return WORKER_MCP_TOOLS;
-  return MANAGER_ROLES.has(role)
-    ? [...DELEGATOR_MCP_TOOLS, ...MANAGER_MCP_TOOLS]
-    : DELEGATOR_MCP_TOOLS;
+  const delegator = [...DELEGATOR_MCP_TOOLS, ...SPACE_MCP_TOOLS];
+  return MANAGER_ROLES.has(role) ? [...delegator, ...MANAGER_MCP_TOOLS] : delegator;
 }
 
 /** 按角色注册工具。与 {@link toolsForRole} 共用同一份角色划分。 */
@@ -70,5 +78,6 @@ export function registerToolsForRole(server: McpServer, ctx: ToolContext): void 
     return;
   }
   registerDelegatorTools(server, ctx);
+  registerSpaceTools(server, ctx);
   if (MANAGER_ROLES.has(ctx.agent.role)) registerManagerTools(server, ctx);
 }

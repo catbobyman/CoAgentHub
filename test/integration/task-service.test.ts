@@ -7,6 +7,7 @@ import { createTestDb, type TestDb } from '../helpers/db.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
 import { TaskService } from '../../src/kernel/tasks/service.js';
+import { CollaborationSpaceService } from '../../src/kernel/spaces/service.js';
 import { TASK_EVENT_TYPES, NOTIFICATION_TASK_EVENT_TYPES } from '../../src/kernel/tasks/events.js';
 import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
 import { CoagentError } from '../../src/shared/errors.js';
@@ -68,7 +69,10 @@ beforeEach(async () => {
   eventLog = new EventLog(testDb.db);
   tasksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-tasks-'));
   dispatcher = createFakeDispatcher();
-  service = new TaskService({ db: testDb.db, eventLog, tasksRoot, agents: dispatcher });
+  // 协作空间服务用真实现：它没有外部副作用，而"任务线程的成员表到底写进去了没有"
+  // 正是 24 号票要验的东西，假掉它等于不验。
+  const spaces = new CollaborationSpaceService({ db: testDb.db, eventLog, agents: dispatcher });
+  service = new TaskService({ db: testDb.db, eventLog, tasksRoot, agents: dispatcher, spaces });
 });
 
 afterEach(async () => {

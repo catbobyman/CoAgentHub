@@ -5,6 +5,7 @@ import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/error
 import { VERSION } from '../../shared/version.js';
 import type { AgentStore } from '../agents/store.js';
 import type { ProjectService } from '../projects/service.js';
+import type { CollaborationSpaceService } from '../spaces/service.js';
 import type { TaskService } from '../tasks/service.js';
 import { MCP_ROUTE_PREFIX, MCP_SERVER_NAME } from './config.js';
 import { registerToolsForRole } from './tools.js';
@@ -33,6 +34,8 @@ export interface McpRoutesOptions {
   taskService: TaskService;
   /** 派单方的 create_project / close_project 落在它上（08 号票） */
   projectService: ProjectService;
+  /** 派单方的编排组 create_space / add_space_member / … 落在它上（24 号票） */
+  spaceService: CollaborationSpaceService;
   /** Manager 专属组的 spawn_worker / sleep_agent / wake_agent / request_human（10 号票） */
   lifecycle: AgentLifecyclePort;
   agentStore: AgentStore;
@@ -73,6 +76,7 @@ async function handleMcpRequest(
     agent,
     taskService: options.taskService,
     projectService: options.projectService,
+    spaceService: options.spaceService,
     lifecycle: options.lifecycle,
   });
 
