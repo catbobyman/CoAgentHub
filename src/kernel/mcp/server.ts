@@ -7,6 +7,7 @@ import type { AgentStore } from '../agents/store.js';
 import type { ProjectService } from '../projects/service.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import type { TaskService } from '../tasks/service.js';
+import type { TeamAssetService } from '../teams/service.js';
 import { MCP_ROUTE_PREFIX, MCP_SERVER_NAME } from './config.js';
 import { registerToolsForRole } from './tools.js';
 import type { AgentLifecyclePort } from './manager-tools.js';
@@ -38,6 +39,8 @@ export interface McpRoutesOptions {
   spaceService: CollaborationSpaceService;
   /** Manager 专属组的 spawn_worker / sleep_agent / wake_agent / request_human（10 号票） */
   lifecycle: AgentLifecyclePort;
+  /** Manager 的 spawn_worker 按模板实例化 Worker 落在它上（05 号票） */
+  teamService: TeamAssetService;
   agentStore: AgentStore;
   onError?: (error: unknown) => void;
 }
@@ -78,6 +81,7 @@ async function handleMcpRequest(
     projectService: options.projectService,
     spaceService: options.spaceService,
     lifecycle: options.lifecycle,
+    teams: options.teamService,
   });
 
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

@@ -6,6 +6,7 @@ import { renderTaskBriefing } from '../prompts/dispatch.js';
 import type { ProjectService } from '../projects/service.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import type { TaskService } from '../tasks/service.js';
+import type { TeamAssetService } from '../teams/service.js';
 import type { MessageDeliveryOutcome, TaskRecord } from '../tasks/types.js';
 import type { AgentRecord } from '../agents/types.js';
 // 只取类型，`import type` 在编译后被完全擦除，因此与 manager-tools 之间不构成运行时循环。
@@ -47,6 +48,18 @@ export interface ToolContext {
    * 悄悄少两个工具，而 Manager 只会表现为"不知道该怎么建项目"，不报任何错。
    */
   projectService: ProjectService;
+  /**
+   * 团队资产领域服务（05 号票）。
+   *
+   * Manager 的 `spawn_worker` 靠它按模板实例化 Worker（SPEC §5：可从既有模板
+   * 自主实例化）。与上面几个同款理由做成**必填**：可选的话，忘了注入的后果是
+   * Manager 的 `spawn_worker` 悄悄退化成"只能手写提示词起一个通用 Worker"，
+   * 而人以为它在按自己维护的模板起人。
+   *
+   * **注意这里只有读与实例化**：建团队、加成员不在任何 Agent 的工具面里——
+   * SPEC §5 要求那条路必须经 `request_human`，分权靠"没注册"（见 tools.ts）。
+   */
+  teams: TeamAssetService;
 }
 
 export function ok(text: string): CallToolResult {

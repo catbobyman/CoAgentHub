@@ -14,6 +14,7 @@ import type {
   SessionExit,
 } from '../adapters/types.js';
 import { composeSystemPrompt } from '../prompts/protocol.js';
+import { renderDynamicLayer, type DynamicContext } from '../prompts/dynamic.js';
 import { renderMessagePacket, type InjectionReason, type PendingMessage } from '../prompts/injection.js';
 import { AgentStore } from './store.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES, toInjectedMessageEvent, toKernelEventInput } from './events.js';
@@ -97,6 +98,22 @@ export interface AgentSupervisorOptions {
    * 会与 DB 不同步的进程内缓存。
    */
   mcpConfigFor?: (agent: AgentRecord) => Promise<Record<string, unknown> | undefined>;
+  /**
+   * 收集动态层的事实（SPEC §9.2 三层裁剪的第三层：团队拓扑、频道、成员名单、
+   * 当前任务上下文）。
+   *
+   * 与 mcpConfigFor 同款做成回调，理由不同：这些事实分布在**三个领域服务**里
+   * （团队资产、协作空间、任务），而监督者刻意不认识它们——那条依赖一旦建立，
+   * Agent 生命周期就与任务状态机绑死了（见 monitor.ts 顶部的说明）。
+   * 由 daemon.ts 那一层组装，本文件只负责"每次拉进程都重新问一次"。
+   *
+   * 返回 undefined = 这个 Agent 没有可说的处境（独立 Worker、还没进任何空间、
+   * 手上没活），此时**不注入这一层**而不是注入一段"（无）"。
+   *
+   * **失败不阻断拉起**：收集事实要查库，查库会失败，而"因为查不到队友名单所以
+   * 起不来"是荒谬的权衡。失败时记一条错误事件并按无动态层继续（见 startProcess）。
+   */
+  dynamicContextFor?: (agent: AgentRecord) => Promise<DynamicContext | undefined>;
   onLog?: (message: string) => void;
   onError?: (error: unknown) => void;
 }
@@ -714,6 +731,40 @@ export class AgentSupervisor {
   }
 
   /**
+   * 动态层（SPEC §9.2 第三层）。
+   *
+   * **收集失败不阻断拉起**：这些事实要查三个域的库，而"因为查不到队友名单所以
+   * 这个 Agent 起不来"是荒谬的权衡——它照样能接单、能提交，只是不知道队里有谁。
+   * 但也绝不静默：失败落一条 `agent.error` 事件，`coagent agent logs` 看得见。
+   */
+  private async dynamicLayerFor(agent: AgentRecord): Promise<string | null> {
+    if (this.options.dynamicContextFor === undefined) return null;
+    try {
+      const context = await this.options.dynamicContextFor(agent);
+      return context === undefined ? null : renderDynamicLayer(context);
+    } catch (error) {
+      this.options.onError?.(error);
+      await this.options.eventLog
+        .append({
+          type: AGENT_EVENT_TYPES.error,
+          actor: ACTOR_KERNEL,
+          agentId: agent.id,
+          teamId: agent.teamId,
+          projectId: agent.projectId,
+          payload: {
+            vendor: agent.vendor,
+            message:
+              '收集动态层提示词（团队拓扑/频道/成员名单/任务）时出错，本次按无动态层拉起。' +
+              '该 Agent 照样能接单与提交，但它不知道队里有谁、在哪些频道里。',
+            detail: error instanceof Error ? error.message : String(error),
+          },
+        })
+        .catch(() => undefined);
+      return null;
+    }
+  }
+
+  /**
    * 拉起进程。
    *
    * `reason`（为什么启动）与 `resumedSession`（CLI 会话有没有续上）是**两件正交的事**，
@@ -735,10 +786,15 @@ export class AgentSupervisor {
 
     // SPEC §2 约束 4：resume 必须回原 cwd。cwd 一律取 DB 里那一份，
     // 绝不用内核进程的当前目录——那是这条约束最容易被破坏的方式。
-    // SPEC §9.2 三层裁剪：平台协议层（内核出厂内置）+ 身份层（模板作者写的）。
+    // SPEC §9.2 三层裁剪：平台协议层（内核出厂内置）+ 身份层（模板作者写的）
+    // + 动态层（当下的团队拓扑/频道/成员名单/任务，每次拉进程重算）。
     // 协议层由内核无条件注入，模板作者删不掉——所有权约定、状态机纪律、
     // 工具边界都在里面，缺了它 Worker 就不知道该 ack、该写 result.md、该 submit。
-    const systemPrompt = composeSystemPrompt(agent.role, agent.systemPrompt);
+    const systemPrompt = composeSystemPrompt(
+      agent.role,
+      agent.systemPrompt,
+      await this.dynamicLayerFor(agent),
+    );
     // 内核工具面（SPEC §10）。适配器按 capabilities.mcpInjection 决定怎么送进去，
     // 并在 CLI 报告"没连上"时产生错误事件——否则症状会是"Worker 干完活但从不 submit"。
     const mcpConfig = await this.options.mcpConfigFor?.(agent);

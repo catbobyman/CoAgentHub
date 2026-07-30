@@ -138,6 +138,50 @@ export class TeamAssetService implements TeamAssetLookup {
     return this.options.agents.list({ teamId: assertTeamName(teamName) });
   }
 
+  /**
+   * 成员位 → 已实例化的 Agent。动态层与 `team show` 共用这一份对应关系。
+   *
+   * ## 对应关系怎么建立，以及为什么会有 `unmatched`
+   *
+   * 实例化时 Agent 名默认是 `<团队>-<成员>`，多起几个同类的可以叫
+   * `<团队>-<成员>-2`。对应关系就按这个前缀建立（按成员名**从长到短**匹配，
+   * 于是 `dev` 与 `dev-backend` 两个成员并存时不会认错）。
+   *
+   * 但 Manager 可以给实例任意起名，人也能直接 `coagent agent create --team`。
+   * 那些对不上任何成员位的 Agent 落进 `unmatched` 并**照样展示出来**——
+   * 悄悄不显示的症状是"团队里明明有三个 Agent 在烧额度，`team show` 只看到两个"。
+   */
+  async roster(teamName: string): Promise<{
+    team: TeamAsset;
+    members: Array<{ member: TeamMemberAsset; instances: AgentRecord[] }>;
+    unmatched: AgentRecord[];
+  }> {
+    const team = await this.require(teamName);
+    const agents = await this.instances(team.name);
+    const claimed = new Set<string>();
+    // 长名字优先：成员 dev 与 dev-backend 并存时，Agent「t-dev-backend」该归后者
+    const byLongestName = [...team.members].sort((a, b) => b.name.length - a.name.length);
+    const matched = new Map<string, AgentRecord[]>();
+    for (const member of byLongestName) {
+      const prefix = defaultAgentName(team.name, member.name);
+      const mine = agents.filter(
+        (agent) =>
+          !claimed.has(agent.id) && (agent.name === prefix || agent.name.startsWith(`${prefix}-`)),
+      );
+      for (const agent of mine) claimed.add(agent.id);
+      matched.set(member.name, mine);
+    }
+    return {
+      team,
+      // 输出顺序跟着 team.yaml 的名单走，不跟着上面那个排序走
+      members: team.members.map((member) => ({
+        member,
+        instances: matched.get(member.name) ?? [],
+      })),
+      unmatched: agents.filter((agent) => !claimed.has(agent.id)),
+    };
+  }
+
   async summary(): Promise<{ total: number; broken: number; members: number }> {
     const { teams, broken } = await this.list();
     return {
