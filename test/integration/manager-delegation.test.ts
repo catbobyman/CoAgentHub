@@ -646,19 +646,46 @@ describe('人机频道与"聊两句不生成任务" (SPEC §4)', () => {
     assert.equal(started.task, null);
   });
 
-  it('manager 模式下给不了归属团队时吵闹地失败，而不是假装接受（SPEC §13）', async () => {
+  /**
+   * `--team` 的语义从 05 号票起变了。
+   *
+   * 此前它在 manager 模式下**直接报错**，让人加 `--direct` 绕过 Manager——理由是
+   * delegate_task 没有 teamId 参数，收下它就是"接受了但没生效"。05 号票把整条链
+   * 补齐了（团队成了文件资产、delegate_task 有了 teamId），所以现在它真的生效：
+   * 人指定的团队当场校验，再作为硬要求带给 Manager。
+   *
+   * 不变的是那条纪律本身：**写错了要吵闹地失败，且失败得早**。
+   */
+  it('manager 模式下的 --team：团队不存在就当场炸，连会话都不留下（SPEC §13）', async () => {
     await assert.rejects(
-      env.taskService.startWork({ request: '给订单服务加限流', teamId: 'tem_1' }),
+      env.taskService.startWork({ request: '给订单服务加限流', teamId: 'nosuchteam' }),
       (error: unknown) => {
         const err = error as { code?: string; message?: string };
-        assert.equal(err.code, 'invalid_request');
-        assert.match(String(err.message), /--team/);
-        assert.match(String(err.message), /--direct/);
+        assert.equal(err.code, 'not_found');
+        assert.match(String(err.message), /找不到团队/);
         return true;
       },
     );
     // 失败得早：连会话都不该留下
     assert.equal((await env.taskService.listConversations()).length, 0);
+  });
+
+  it('团队存在时 --team 生效：当作硬要求带给 Manager，并告诉它可以按模板起人', async () => {
+    env.writeTeam('coding', {
+      'team.yaml': ['members:', '  - name: dev', '    role: worker', '    vendor: claude-code'].join('\n'),
+      'prompts/dev.md': '# dev\n',
+    });
+
+    const started = await env.taskService.startWork({ request: '给订单服务加限流', teamId: 'coding' });
+    assert.equal(started.task, null, '交给 Manager 澄清时不该立刻物化任务');
+
+    const toManager = env.delivered.find((d) => d.agentId === manager.id);
+    assert.ok(toManager !== undefined, 'Manager 没收到澄清消息');
+    // 人的指定必须原样带到派单那一刻，否则 --team 又变成"接受了没生效"
+    assert.match(toManager.message.text, /coding/);
+    assert.match(toManager.message.text, /teamId/);
+    // 队里没人手时该怎么办也要说清楚——这正是本票给 Manager 的新能力
+    assert.match(toManager.message.text, /spawn_worker/);
   });
 
   it('归属项目从 08 号票起在 manager 模式下也生效，作为硬要求带给 Manager', async () => {
