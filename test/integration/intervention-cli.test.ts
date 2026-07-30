@@ -191,6 +191,35 @@ describe('coagent say task:<id> —— 人往任务线程插话（15 号票）',
   });
 });
 
+/**
+ * 配置自相矛盾时**守护进程起不来**（15 号票收尾）。
+ *
+ * 这条是那道闸门唯一的端到端证据：单测证明判据会返回拒绝，但证明不了那个拒绝
+ * 真的走到了用户面前。而这条矛盾（要了逐操作审批、却用一个实测零回调的静态档位）
+ * 恰恰是"没有任何运行时症状"的那一类——收件箱永远是空的，而"没人发审批"与
+ * "今天没干危险的事"在任何视图里长得一模一样。所以它必须在启动那一刻就喊停。
+ */
+describe('自相矛盾的审批配置让守护进程起不来（15 号票）', () => {
+  it('只开 approvalMode 而不改默认 permissionMode → daemon start 失败并说明要两项一起改', async () => {
+    const started = await runCli(['daemon', 'start'], {
+      COAGENTHUB_AGENT_APPROVAL_MODE: 'required',
+    });
+    assert.notEqual(started.code, 0, `守护进程不该在自相矛盾的配置下起来：${started.stdout}`);
+    const output = started.stdout + started.stderr;
+    assert.match(output, /自相矛盾/);
+    assert.match(output, /两项一起改/, '不说清怎么改，用户只会以为平台坏了');
+    assert.match(output, /"default"/);
+  });
+
+  it('两项一起改就能起来——出路是真的走得通的，不是一句空话', async () => {
+    const started = await runCli(['daemon', 'start'], {
+      COAGENTHUB_AGENT_APPROVAL_MODE: 'required',
+      COAGENTHUB_AGENT_PERMISSION_MODE: 'default',
+    });
+    assert.equal(started.code, 0, `按错误文案给的出路改完却起不来：${started.stderr}`);
+  });
+});
+
 describe('coagent inbox 上的审批条目（15 号票）', () => {
   /**
    * 审批请求由内核直接造（`POST /api/inbox` 不存在，也不该存在——审批条目的唯一
@@ -199,13 +228,15 @@ describe('coagent inbox 上的审批条目（15 号票）', () => {
    * 真实回调链路由 claude-code-real.test.ts 的门控用例覆盖（要真 CLI）。
    */
   it('审批条目在 list 上标成"等你审批"，approve 之后如实说操作在继续', async () => {
-    await runCli([
-      'agent',
-      'create',
-      'coagenthub-test-appr',
-      '--cwd',
-      agentCwd,
-    ], { COAGENTHUB_AGENT_APPROVAL_MODE: 'required' });
+    // 开逐操作审批**必须两项一起改**：permissionMode 默认是 accept-edits，
+    // 而实测那一档下审批桥零回调，所以只设 approvalMode 会被判据当场拒绝、
+    // 守护进程压根起不来。这不是测试的将就，正是产品要求用户做的那两步
+    // （见 adapters/approval.ts 的 approvalModeConflict）。
+    const approvalEnv = {
+      COAGENTHUB_AGENT_APPROVAL_MODE: 'required',
+      COAGENTHUB_AGENT_PERMISSION_MODE: 'default',
+    };
+    await runCli(['agent', 'create', 'coagenthub-test-appr', '--cwd', agentCwd], approvalEnv);
 
     const base = daemonBase();
     // 取这个 Agent 的 MCP token：审批桥挂在它自己那条 /mcp/<token> 上
