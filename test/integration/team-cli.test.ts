@@ -324,7 +324,8 @@ describe('文件为真相（票上第 1 条）', () => {
 
 describe('coagent team spawn：人这一侧的按模板实例化', () => {
   it('按模板起一个 Agent，身份来自文件，团队归属落库', async () => {
-    fs.mkdirSync(path.join(teamsDir(), 'research', 'prompts'), { recursive: true });
+    // 注意别在这之前手工建出 teams/research —— `team create` 遇到已存在的目录会
+    // 正确地拒绝（"团队目录里可能有你自己的内容，平台不覆盖它"）。
     await runCli(['team', 'create', 'research', '--member', 'digger', '--vendor', 'codex', '--quiet']);
     fs.writeFileSync(
       path.join(teamsDir(), 'research', 'prompts', 'digger.md'),
