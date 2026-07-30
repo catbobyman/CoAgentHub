@@ -1,6 +1,6 @@
 import { CoagentError } from '../../shared/errors.js';
 import type { ApprovalPolicy } from '../../shared/config.js';
-import type { AdapterCapabilities, VendorId } from './types.js';
+import type { AdapterCapabilities, PermissionPolicy, VendorId } from './types.js';
 
 export type { ApprovalPolicy };
 
@@ -61,6 +61,130 @@ export function approvalToolRef(serverName: string): string {
   return `mcp__${serverName}__${APPROVAL_TOOL_NAME}`;
 }
 
+/**
+ * 静态审批档位对逐操作审批的**覆盖范围**。
+ *
+ * ## 为什么必须有这个概念
+ *
+ * 逐操作审批不是一个独立开关：`--permission-prompt-tool` **只在 CLI 本来就要为某个
+ * 工具求授权时才被回调**。所以 `agents.permissionMode` 那一档一旦把询问关掉，
+ * 审批桥就一次都不会触发——用户显式配了"每步都要我点头"，实际每步都在无审批放行，
+ * 而平台一声不吭。这正是本项目的头号红线（"设了没生效且不报错"），
+ * 与 21 号票顺带修的"你要沙箱我给你无沙箱、只在日志留一条"是同一个病。
+ *
+ * - `full`：每一次需要授权的工具调用都会走审批桥（`default` 档）。
+ * - `none`：CLI 跳过全部权限询问，审批桥**一次都不会被回调**（`bypass` 档）。
+ * - `unreliable`：**说不清**。CLI 自己会自动接受一部分操作，到底还剩哪些会来问，
+ *   取决于它的自动接受规则以及用户自己的 settings 允许清单——**平台控制不了，
+ *   也就无从承诺**（`accept-edits` 档）。
+ * - `not-applicable`：只读规划，压根没有要审批的操作（`plan` 档）。
+ *   它不是缺口——比开着审批更严格，所以任何一档策略下都放行。
+ *
+ * `unreliable` 与 `none` 的处置**相同**（都拒绝），但保留成两个取值：前者是
+ * "我们不知道"，后者是"我们知道没有"。把不知道的说成知道的，是另一种撒谎。
+ */
+export type ApprovalCoverage = 'full' | 'none' | 'unreliable' | 'not-applicable';
+
+/**
+ * 静态档位 → 覆盖范围。**这张表是判据的事实基础，改它之前先读证据等级。**
+ *
+ * 三档在真 Claude Code（本机 win32，已登录）上跑过，见
+ * `test/integration/approval-real.test.ts`（`COAGENTHUB_TEST_REAL_CLAUDE=1` 门控）：
+ *
+ * - `default → full`：**实测**。让它写一个文件，`--permission-prompt-tool` 收到
+ *   `{tool_name:"Write", input:{file_path,content}, tool_use_id:"toolu_…"}`，
+ *   回 `{"behavior":"allow"}` 之后文件真的落盘。审批桥回调 **1 次**。
+ * - `bypass → none`：**实测**。同样让它写文件，审批桥回调 **0 次**、文件照样落盘。
+ *   审批被完全架空。
+ * - `accept-edits → unreliable`：**实测，且推翻了先前的推测**。原以为它只豁免文件编辑、
+ *   命令类工具照常询问，于是打算把这一档当成"可接受的部分缺口"。真跑一遍：
+ *   一个回合里 Write 与 PowerShell（Windows 上 Bash 工具的实际形态）**各调用一次，
+ *   审批桥回调 0 次**。也就是说这一档下命令类工具同样没有走审批。
+ *
+ *   成因至少有两个，而它们都不在平台手里：CLI 自己的自动接受规则，以及
+ *   `--setting-sources user,project,local` 带进来的**用户个人允许清单**
+ *   （见 shared/config.ts 关于 settingSources 默认含 user 的说明）。
+ *   所以正确的结论不是"它豁免文件编辑"，而是"**这一档下还剩哪些操作会来问，
+ *   平台说不清**"——说不清就不能承诺，于是与 `none` 同样拒绝。
+ * - `plan → not-applicable`：**推导**。只读规划不执行改动性工具，没有要审批的操作；
+ *   即使某个工具触发了询问，那也只会让审批更多而不是更少，不构成缺口。
+ *
+ * ## 一条残余风险，别以为这条已经关死
+ *
+ * 即便是 `default` 档，用户自己 `~/.claude/settings.json` 里的权限允许清单仍然可能
+ * 把某些工具预先放行，那些操作不会来问、也就不会进收件箱。平台复用用户登录态与
+ * 个人设置是 SPEC §1.2 的产品定位（去掉 `user` 会打断 apiKeyHelper 那一路用户的认证），
+ * 所以这条只能如实登记而不能靠平台关死：**逐操作审批保证的是"平台不会替你跳过审批"，
+ * 保证不了"你自己没在别处放行过"**。
+ */
+export function approvalCoverageOf(mode: PermissionPolicy['mode']): ApprovalCoverage {
+  switch (mode) {
+    case 'default':
+      return 'full';
+    case 'accept-edits':
+      return 'unreliable';
+    case 'bypass':
+      return 'none';
+    case 'plan':
+      return 'not-applicable';
+  }
+}
+
+/**
+ * 配置自相矛盾的判据：要了逐操作审批，却又用一个会把它架空的静态档位。
+ *
+ * ## 与"厂商不支持"是两类不同的事，所以处置不同
+ *
+ * 厂商缺口是**能力**问题（Codex 压根没有这个机制），`where-supported` 那一档的
+ * 全部意义就是"接受这类缺口、留一条事件"。而这里是**用户自己另一个设置**把审批
+ * 关掉了——不是能力缺口，是两条配置互相矛盾。矛盾没有"尽力而为"这一说，
+ * 所以**两档策略下都拒绝**：`where-supported` 从来没有承诺过要容忍一份自相矛盾的配置。
+ *
+ * ## 为什么 `accept-edits` 也拒（这一条是实测推翻推测得来的）
+ *
+ * 先前的设计打算区别对待：以为 `accept-edits` 只豁免文件编辑、命令类工具照常询问，
+ * 于是 `where-supported` 下放行 + 留一条降级事件即可。**真跑一遍推翻了它**：
+ * 一个回合里 Write 与 PowerShell 各调用一次，审批桥回调 **0 次**
+ * （见 {@link approvalCoverageOf} 的证据段）。成因不在平台手里，所以平台说不清
+ * 这一档下还剩哪些操作会来问——说不清就不能承诺。
+ *
+ * 代价要说清楚：`accept-edits` 是 `agents.permissionMode` 的**默认值**，所以打开
+ * 逐操作审批必须同时改这一项。这是一个真实的两步操作，但它换来的是"开了就真的会问"。
+ * 反过来只改一项就放行，等于把默认配置做成一个静默无效的开关。
+ */
+export function approvalModeConflict(input: {
+  policy: ApprovalPolicy;
+  permissionMode: PermissionPolicy['mode'];
+}): { refusal: string | null; degradation: string | null } {
+  const clean = { refusal: null, degradation: null };
+  if (input.policy === 'off') return clean;
+  const coverage = approvalCoverageOf(input.permissionMode);
+  if (coverage === 'full' || coverage === 'not-applicable') return clean;
+
+  const observed =
+    coverage === 'none'
+      ? `agents.permissionMode = "${input.permissionMode}" 让 CLI **跳过全部权限询问**` +
+        `（实测：这一档下审批桥回调 0 次，而操作照常执行）`
+      : `agents.permissionMode = "${input.permissionMode}" 让 CLI 自动接受一部分操作，` +
+        `而"到底还剩哪些会来问"取决于 CLI 自己的规则与你个人 settings 里的允许清单，` +
+        `平台控制不了、也就无从承诺（实测：这一档下 Write 与 Bash 各调用一次，审批桥回调 0 次）`;
+
+  return {
+    refusal:
+      `配置自相矛盾：agents.approvalMode = "${input.policy}" 要求逐操作审批，而 ${observed}。\n` +
+      `逐操作审批是靠 CLI 的权限询问触发的——\`--permission-prompt-tool\` 只在它本来就要求授权时才回调，` +
+      `所以这套组合下你会以为每一步都有人把关，实际可能一步都没有。\n` +
+      `平台拒绝在这种组合下运行，而不是留一条日志了事（"设了没生效且不报错"是本项目红线）。\n` +
+      `两条出路，选一条：\n` +
+      `  1. 让审批真的生效：把 agents.permissionMode 设为 "default"` +
+      `（或设环境变量 COAGENTHUB_AGENT_PERMISSION_MODE=default）。` +
+      `那一档实测每一次需要授权的操作都会进你的收件箱。` +
+      `注意它是**两项一起改**：permissionMode 是默认 "accept-edits"，只开 approvalMode 不够；\n` +
+      `  2. 承认自己不要逐操作审批：把 agents.approvalMode 设为 "off"（那是默认值）。`,
+    degradation: null,
+  };
+}
+
 /** 判据的输出。三种结局互斥，写成判别式的三个字段是为了让调用方必须逐个处置。 */
 export interface ApprovalDecision {
   /** 要传给适配器的工具名；null = 这次不接逐操作审批。 */
@@ -83,15 +207,25 @@ function unsupportedFact(vendor: VendorId): string {
 /**
  * 这个 Agent 这一次该不该接逐操作审批。**两个执法点唯一的判据。**
  *
- * 判据只看三样东西：平台策略、这家 CLI 的能力声明、审批桥的工具名。
- * 刻意**不看** `permission.mode`——静态审批档位说的是"文件编辑要不要我点头"，
- * 逐操作审批说的是"危险操作要不要**人**点头"，两者不是一个维度。
- * 把它们掺在一起判，第一个后果就是 `bypass` 档悄悄绕过人的审批。
+ * 判据看四样东西：平台策略、这家 CLI 的能力声明、**静态审批档位**、工具面在不在。
+ *
+ * ## 关于 `permission.mode`：先前的判断是错的，这里记下反转
+ *
+ * 本函数最初刻意**不看** `permission.mode`，理由写的是"两者不是一个维度，
+ * 掺在一起判的第一个后果就是 bypass 档悄悄绕过人的审批"。**反了**：正因为不看它，
+ * `bypass` 档才会悄悄绕过人的审批——`--permission-prompt-tool` 只在 CLI 本来就要
+ * 求授权时才回调，而 `bypass` 让它一次都不问。于是一份写着
+ * `approvalMode: required` 的配置被另一条配置静默架空，平台一声不吭。
+ *
+ * 两者确实是两个维度，但它们**相乘**才等于"到底有没有人在把关"。判据必须看两个。
+ * 详见 {@link approvalModeConflict}。
  */
 export function decideApprovalTool(input: {
   vendor: VendorId;
   capabilities: Pick<AdapterCapabilities, 'perOperationApproval'>;
   policy: ApprovalPolicy;
+  /** 这次拉进程用的静态审批档位。它决定 CLI 会不会来问，也就决定审批桥会不会被回调。 */
+  permissionMode: PermissionPolicy['mode'];
   /** 审批桥的完整工具名（`mcp__<server>__approval_prompt`）。 */
   toolRef: string;
   /**
@@ -106,6 +240,8 @@ export function decideApprovalTool(input: {
   const none: ApprovalDecision = { approvalTool: null, refusal: null, degradation: null };
   if (input.policy === 'off') return none;
 
+  // 厂商能力排在最前：那是"这个 Agent 永远做不到"，而静态档位是"你另一个设置把它
+  // 关掉了"。对一个 Codex Agent 说"去改 permissionMode"是误导——改了也没用。
   if (!input.capabilities.perOperationApproval) {
     if (input.policy === 'required') {
       return {
@@ -134,6 +270,15 @@ export function decideApprovalTool(input: {
     };
   }
 
+  // 这家支持审批，那就轮到"你自己另一条配置有没有把它架空"。
+  const conflict = approvalModeConflict({
+    policy: input.policy,
+    permissionMode: input.permissionMode,
+  });
+  if (conflict.refusal !== null) {
+    return { approvalTool: null, refusal: conflict.refusal, degradation: null };
+  }
+
   if (!input.mcpInjected) {
     return {
       approvalTool: null,
@@ -146,7 +291,9 @@ export function decideApprovalTool(input: {
     };
   }
 
-  return { approvalTool: input.toolRef, refusal: null, degradation: null };
+  // 桥真的接上了。`conflict.degradation` 非空表示接上了但**有例外**
+  // （accept-edits 档：文件编辑不经审批），那一句必须原样带出去落成事件。
+  return { approvalTool: input.toolRef, refusal: null, degradation: conflict.degradation };
 }
 
 /**

@@ -312,6 +312,10 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       service: approvalService,
       // 能力矩阵取自适配器自己的声明，不在这里另抄一份「哪家支持审批」
       capabilitiesOf: (vendor) => registry.get(vendor).capabilities,
+      // 静态档位与逐操作审批**相乘**才等于"到底有没有人在把关"：
+      // bypass 让 CLI 一次都不问，审批桥于是一次都不会被回调。
+      // 这条矛盾在 loadConfig 里已经启动即报错，这里再传一次是让两个执法点同源。
+      permissionMode: config.agents.permissionMode,
       serverName: MCP_SERVER_NAME,
     });
     if (config.agents.approvalMode !== 'off') {

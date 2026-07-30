@@ -298,6 +298,7 @@ export function buildPermissionArgs(
       capabilities: codexCapabilities(options.platform),
       // 能走到这里就说明调用方**要**逐操作审批，等价于 required 档
       policy: 'required',
+      permissionMode: permission.mode,
       toolRef: permission.approvalTool,
       mcpInjected: true,
     });

@@ -41,6 +41,7 @@ async function boot(options: { policy?: ApprovalPolicy; timeoutMs?: number } = {
     policy: options.policy ?? 'required',
     service: approvals,
     capabilitiesOf: (vendor) => ({ perOperationApproval: vendor === 'claude-code' }),
+    permissionMode: 'default',
     serverName: 'coagenthub',
   });
   api = createApiServer({

@@ -43,7 +43,15 @@ function makeSupervisor(options: {
   policy: ApprovalPolicy;
   /** false = 这次不注入内核工具面（审批桥不存在） */
   mcp?: boolean;
-  /** 让 codex 那家也可用（假 CLI 同一个脚本，只验参数不验行为） */
+  /**
+   * 静态审批档位，默认 `default`。
+   *
+   * **不能省**：`default` 是唯一实测过"每一次授权都走审批桥"的档位，而平台的
+   * 出厂默认静态档是 `accept-edits`——实测那一档下审批桥零回调，所以它与开着的
+   * 逐操作审批是一份自相矛盾的配置，会被判据当场拒绝。这里显式写死，
+   * 是为了让"档位冲突"与"厂商缺口"两条闸门在测试里各自独立可见。
+   */
+  permissionMode?: 'default' | 'accept-edits' | 'plan' | 'bypass';
 }): AgentSupervisor {
   const registry = createAdapterRegistry({
     scratchDir,
@@ -65,11 +73,16 @@ function makeSupervisor(options: {
     db: testDb.db,
     eventLog,
     registry,
-    settings: { maxResumeRetries: 0, resumeBackoffMs: 10 },
+    settings: {
+      maxResumeRetries: 0,
+      resumeBackoffMs: 10,
+      defaultPermission: { mode: options.permissionMode ?? 'default' },
+    },
     approvals: createApprovalGate({
       policy: options.policy,
       service: fakePort,
       capabilitiesOf: (vendor) => registry.get(vendor).capabilities,
+      permissionMode: options.permissionMode ?? 'default',
       serverName: 'coagenthub',
     }),
     ...(options.mcp === false
@@ -136,13 +149,20 @@ describe('拉进程时的逐操作审批执法（15 号票）', () => {
     assert.equal(argv[index + 1], TOOL, '工具名必须带完整 mcp__<server>__ 前缀，CLI 只认这个形态');
   });
 
-  it('off（默认）→ 一个字都不传，静态策略照旧', async () => {
-    supervisor = makeSupervisor({ policy: 'off' });
+  /**
+   * 出厂零配置那一格：`approvalMode: off` + `permissionMode: accept-edits`。
+   * 它必须一个字都不传审批相关的旗标，而静态策略照常生效——审批默认关着，
+   * 是因为审批会阻塞 Agent 的一步操作直到人回应，而 v1 里 Agent 大量时间无人值守。
+   */
+  it('off + accept-edits（出厂默认组合）→ 不传审批旗标，静态策略照旧', async () => {
+    supervisor = makeSupervisor({ policy: 'off', permissionMode: 'accept-edits' });
     await supervisor.create({ name: 'coagenthub-test-a2', vendor: 'claude-code', cwd: workDir });
 
     const argv: string[] = (await waitForRecords(1))[0]!.argv;
     assert.ok(!argv.includes('--permission-prompt-tool'));
-    assert.ok(argv.includes('--permission-mode'), '静态策略仍然生效');
+    const index = argv.indexOf('--permission-mode');
+    assert.ok(index >= 0, `静态策略仍然生效，argv：${argv.join(' ')}`);
+    assert.equal(argv[index + 1], 'acceptEdits');
   });
 
   /**
@@ -157,6 +177,37 @@ describe('拉进程时的逐操作审批执法（15 号票）', () => {
         assert.equal(error.code, 'precondition_failed');
         assert.match(String(error.message), /perOperationApproval = false/);
         assert.match(String(error.message), /claude-code/);
+        return true;
+      },
+    );
+  });
+
+  /**
+   * 静态档位那道闸门在拉进程这一侧同样执法（15 号票收尾补）。
+   *
+   * 配置层（loadConfig）已经把这条矛盾挡在守护进程启动之前，但那不够：
+   * 直接构造监督者的调用方（别的票、将来的 GUI 后端、测试）绕过了配置层。
+   * 判据是同一个函数，所以这里拿到的是同一段话。
+   */
+  it('required + accept-edits（出厂默认静态档）→ 拒绝拉起，说明要两项一起改', async () => {
+    supervisor = makeSupervisor({ policy: 'required', permissionMode: 'accept-edits' });
+    await assert.rejects(
+      supervisor.create({ name: 'coagenthub-test-a7', vendor: 'claude-code', cwd: workDir }),
+      (error: any) => {
+        assert.equal(error.code, 'precondition_failed');
+        assert.match(String(error.message), /自相矛盾/);
+        assert.match(String(error.message), /两项一起改/);
+        return true;
+      },
+    );
+  });
+
+  it('required + bypass → 拒绝拉起（实测那一档审批桥零回调，操作照常执行）', async () => {
+    supervisor = makeSupervisor({ policy: 'required', permissionMode: 'bypass' });
+    await assert.rejects(
+      supervisor.create({ name: 'coagenthub-test-a8', vendor: 'claude-code', cwd: workDir }),
+      (error: any) => {
+        assert.match(String(error.message), /跳过全部权限询问/);
         return true;
       },
     );

@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import { CoagentError } from './errors.js';
+// 只取判据函数。方向上 shared 不依赖 kernel，所以 ApprovalPolicy 这个**类型**定义在
+// 本文件、判据这段**逻辑**留在 adapters（那里才认识 AdapterCapabilities 与 PermissionPolicy）。
+// 判据只写一份是硬要求：配置层再抄一遍"哪些档位会架空审批"，两处迟早给出不同答案，
+// 而不一致的那一边会静静地放行。
+import { approvalModeConflict } from '../kernel/adapters/approval.js';
 import { resolveDataPaths, ensureDataDirs, type DataPaths } from './paths.js';
 
 /** 内核默认监听端口。改动会破坏已有 CLI/GUI 书签，只在 major 版本改。 */
@@ -187,7 +192,19 @@ export interface AgentsConfig {
    *
    * 默认 accept-edits 而不是 bypass：Worker 要能自己写文件才干得成活，
    * 但"全放行"意味着任意 shell 命令无审批执行，不该是零配置默认值。
-   * 逐操作审批（仅 Claude Code 支持，SPEC §2 约束 5）由 15 号票接入。
+   *
+   * ## 与 {@link AgentsConfig.approvalMode} 是两个维度，别混
+   *
+   * 这一项说的是"文件编辑要不要我点头"（静态策略，三家 CLI 都有）；
+   * `approvalMode` 说的是"危险操作要不要**人**点头"（运行中回调，只有 Claude Code 有）。
+   *
+   * **实测（真 Claude Code，15 号票）**：`--permission-prompt-tool` 只在 CLI 本来就
+   * 要为某个工具求授权时才被回调。也就是说这一档设成 `bypass` 时，CLI 什么都不问，
+   * 逐操作审批**一次都不会触发**——两项配置合起来才决定"到底有没有人在把关"。
+   * 平台目前**不做**这条交叉校验（`approvalMode: required` + `permissionMode: bypass`
+   * 不报错），因为 bypass 是用户显式选的"我不要审批"，而 required 说的是"支持审批的
+   * 厂商都要接上桥"——两句话都成立，只是合起来没有实际拦截。这一点写进了协议层
+   * 提示词，也记在这里，别当成漏检。
    */
   permissionMode: 'default' | 'accept-edits' | 'plan' | 'bypass';
   /**
@@ -436,6 +453,20 @@ function loadAgentsConfig(
         `where-supported = 支持的开、不支持的显式降级。）`,
       { details: { approvalMode } },
     );
+  }
+
+  // 跨字段不变量：要了逐操作审批，就不能同时用一个会把它架空的静态档位。
+  //
+  // 与 loadLoopGuardConfig 里那条 `maxNoProgressMessages > maxChainDepth` 同款处置
+  // ——**启动即报错，不接受一份自相矛盾的配置**。原因是这条矛盾没有任何运行时症状：
+  // 用户配了"每步都要我点头"，收件箱里却永远是空的，而"没人给我发审批"与
+  // "Agent 今天没干危险的事"长得一模一样。判据不在这里现写，调 adapters/approval.ts
+  // 那一份——两个执法点（监督者、适配器）用的是同一个函数。
+  const conflict = approvalModeConflict({ policy: approvalMode, permissionMode });
+  if (conflict.refusal !== null) {
+    throw new CoagentError('invalid_request', conflict.refusal, {
+      details: { approvalMode, permissionMode },
+    });
   }
 
   const windowsSandbox = (env.COAGENTHUB_CODEX_WINDOWS_SANDBOX ??

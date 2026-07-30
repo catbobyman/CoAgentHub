@@ -868,8 +868,13 @@ export class AgentSupervisor {
     // 那几秒 mcpBaseUrl 还是 null）。缓存成一个启动时算好的布尔值，就会出现
     // "传了 --permission-prompt-tool、而这次根本没有工具面"的组合——CLI 会在
     // 第一次要审批时让那步操作直接失败，且失败原因看起来与审批毫无关系。
+    const staticPermission = this.settings.defaultPermission ?? DEFAULT_PERMISSION;
     const approval = this.options.approvals?.decide({
       vendor: agent.vendor,
+      // 判据要看它：`--permission-prompt-tool` 只在 CLI 本来就要求授权时才回调，
+      // 所以静态档位一旦把询问关掉（bypass），审批桥一次都不会被触发——
+      // 而那正是"设了没生效且不报错"。见 adapters/approval.ts 的 approvalModeConflict。
+      permissionMode: staticPermission.mode,
       mcpInjected: mcpConfig !== undefined,
     }) ?? { approvalTool: null, refusal: null, degradation: null };
     if (approval.refusal !== null) {
@@ -904,7 +909,7 @@ export class AgentSupervisor {
         ? { mode: 'resume', sessionId }
         : { mode: 'new', sessionId },
       permission: {
-        ...(this.settings.defaultPermission ?? DEFAULT_PERMISSION),
+        ...staticPermission,
         ...(approval.approvalTool !== null ? { approvalTool: approval.approvalTool } : {}),
       },
       ...(wantedDirs.length > 0 ? { additionalDirectories: wantedDirs } : {}),
