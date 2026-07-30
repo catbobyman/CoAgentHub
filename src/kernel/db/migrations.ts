@@ -510,4 +510,25 @@ SELECT s.id, 'agent', ag.id, 'kernel'
 ON CONFLICT DO NOTHING;
 `,
   },
+  {
+    version: '008_message_loop_guard',
+    sql: `
+-- Agent 间消息投递的防循环计数（21 号票：因果链 TTL + 无进展预算）。
+--
+-- ## 为什么是两个整数列，不是扫事件日志数出来的
+--
+-- 本项目栽过四次（提交 b432014）：拿一个带 limit 的列表去"遍历"或"计数"，
+-- 超过 limit 之后数字会静静地停住、看不出它在说谎。链深与无进展计数改走
+-- SQL \`列 = 列 + 1\` 原子自增（kernel/tasks/store.ts 的 bumpLoopCounters），
+-- 没有任何一步需要拉列表。
+--
+-- ## 两列的重置条件不同，这是有意的（推演 §3.4、§4.6）
+--
+-- chain_depth 在人发起消息、或任务状态推进时都会清零（TaskStore.transition
+-- 与 resetChainDepth）；no_progress_count **只**在任务状态推进时清零。
+-- 否则"人偶尔插一句无关的话"就会连带把无进展预算也免单，预算就形同虚设。
+ALTER TABLE tasks ADD COLUMN chain_depth      INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN no_progress_count INTEGER NOT NULL DEFAULT 0;
+`,
+  },
 ];

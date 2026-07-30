@@ -27,6 +27,16 @@ export interface TaskRecord {
   revisionCount: number;
   /** 最近一次迁移的附注（验收意见 / 打回理由 / 阻塞原因） */
   lastNote: string | null;
+  /**
+   * 因果链 TTL 的当前计数（21 号票）：连续多少条 Agent 间投递消息未被人发起的
+   * 消息或任务状态推进重置。见 loop-guard.ts 的 {@link LoopGuardSettings.maxChainDepth}。
+   */
+  chainDepth: number;
+  /**
+   * 无进展预算的当前计数（21 号票）：连续多少条投递消息没有任何状态推进。
+   * 只被状态推进重置，比 chainDepth 的重置条件更窄。
+   */
+  noProgressCount: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -95,3 +105,74 @@ export interface AgentDispatcher {
   list(filter: { role?: string }): Promise<TaskAgentRef[]>;
   send(idOrName: string, message: DispatchMessage): Promise<TaskAgentRef | unknown>;
 }
+
+// ---------------------------------------------------------------------------
+// 消息投递语义（21 号票）
+// ---------------------------------------------------------------------------
+
+/**
+ * 三档投递语义，与业务分类解耦（设计推演 §3.3）：
+ *
+ * - `inform`（默认）：不投递，只落事件日志，人在 GUI/CLI 看得见。
+ * - `request`：投递并唤醒，收件人**显式指定**（`to`）且必须可达。
+ * - `escalate`：投递并唤醒，收件人**由内核沿派单边解析**；解析不到转人。
+ *
+ * 完成/验收/取消继续走专用状态工具（submit_task / accept_result / cancel_task），
+ * 不占这里的档位。
+ */
+export const MESSAGE_KINDS = ['inform', 'request', 'escalate'] as const;
+export type MessageKind = (typeof MESSAGE_KINDS)[number];
+
+/**
+ * `request` 的子类型：纯标签与路由输入，不承担任何投递语义。
+ *
+ * **`approval` 与 `submit_task` 是两回事**（推演 §4.4 的真实风险）：`approval`
+ * 是"请对面为某个决定拍板"，不是"请验收我的成果"——完成/验收永远走专用状态工具。
+ */
+export const REQUEST_TYPES = ['question', 'decision', 'approval', 'action'] as const;
+export type RequestType = (typeof REQUEST_TYPES)[number];
+
+/** `escalate` 的子类型：纯标签与路由输入。 */
+export const ESCALATE_REASONS = ['blocked', 'risk', 'conflict', 'timeout', 'loop'] as const;
+export type EscalateReason = (typeof ESCALATE_REASONS)[number];
+
+/**
+ * 投不到原定收件人的四种理由，穷举（推演 §4.6）。**必须都让调用方看得见**，
+ * 绝不静默丢弃：
+ *
+ * - `chain_ttl` / `no_progress_budget`：撞上防循环三段式的熔断，转人。
+ * - `escalated_to_human`：`escalate` 沿派单边解析不到 Agent（派单方是人，
+ *   或发起者本身已经是派单方），这是它本来的设计出路，不是失败。
+ * - `recipient_undeliverable`：收件人可达（共处未冻结空间），但这一刻投不进去
+ *   ——停用、异常、进程起不来。这一档**报错给调用方**，不自动转人：
+ *   谁来处理下一步是发起者的判断（换个人 request，或自己 escalate/request_human）。
+ */
+export const UNDELIVERED_REASONS = [
+  'chain_ttl',
+  'no_progress_budget',
+  'escalated_to_human',
+  'recipient_undeliverable',
+] as const;
+export type UndeliveredReason = (typeof UNDELIVERED_REASONS)[number];
+
+/** `postTaskMessage` 的投递结果：inform 从不尝试；request/escalate 要么投成、要么给出四种理由之一。 */
+export type MessageDeliveryOutcome =
+  | { attempted: false }
+  | {
+      attempted: true;
+      delivered: true;
+      toAgentId: string;
+      toAgentName: string;
+      /** 经由哪个协作空间判定可达（escalate 沿派单边解析时恒为任务线程本身的空间）。 */
+      viaSpaceId: string;
+      chainDepth: number;
+      noProgressCount: number;
+    }
+  | {
+      attempted: true;
+      delivered: false;
+      reason: UndeliveredReason;
+      detail: string;
+      chainDepth?: number;
+      noProgressCount?: number;
+    };

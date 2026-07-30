@@ -1,6 +1,6 @@
 import { taskDirLayout } from '../tasks/directory.js';
 import type { ConversationRecord } from '../conversations/store.js';
-import type { TaskRecord } from '../tasks/types.js';
+import type { EscalateReason, RequestType, TaskRecord } from '../tasks/types.js';
 
 /**
  * 派单与回炉消息（SPEC §9.2 的**动态层**：当前任务上下文，由内核在派单时注入）。
@@ -240,6 +240,102 @@ export function renderUnblockMessage(task: TaskRecord, note: string): string {
     '2. 按上面的说明继续；如果仍然干不下去，把缺什么写清楚再报 BLOCKED；',
     `3. 完成后更新 result.md 并调 submit_task（taskId: ${task.id}）。`,
   ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Agent 间消息投递（21 号票：kind = request / escalate 的投递正文）
+// ---------------------------------------------------------------------------
+
+const REQUEST_TYPE_LABEL: Record<RequestType, string> = {
+  question: '提问',
+  decision: '请你做一个决定',
+  approval: '请你为一件事拍板',
+  action: '请你去做一件事',
+};
+
+const ESCALATE_REASON_LABEL: Record<EscalateReason, string> = {
+  blocked: '卡住了，需要你帮忙解决',
+  risk: '发现一个风险，需要你知道',
+  conflict: '遇到了冲突，需要你裁决',
+  timeout: '等待超时，需要你介入',
+  loop: '和对方陷入了打转，需要你介入',
+};
+
+/**
+ * `kind: request` 投给收件人的正文。
+ *
+ * **收件人不一定是这条任务的参与者**——可达性判定的是"共处协作空间"，不是
+ * "同一条任务线程"（推演 §4.5 二次转向）。所以这里明确说这是**对方**在处理的任务，
+ * 不是暗示收件人自己有这个任务；收件人要回话，一律显式带上这个 taskId。
+ */
+export function renderRequestMessage(
+  task: TaskRecord,
+  input: { fromAgentName: string; requestType: RequestType; text: string },
+): string {
+  return [
+    `【request：${REQUEST_TYPE_LABEL[input.requestType]}】来自 ${input.fromAgentName}`,
+    '',
+    `任务 id：${task.id}（${task.title}）—— ${input.fromAgentName} 正在处理它，不一定是你的任务。`,
+    '',
+    input.text,
+    '',
+    `这是一条 request，对方在等你的回应。回话用 send_message（taskId: ${task.id}），` +
+      '这样它才能顺着同一条线程看到你的回答。',
+    ...(input.requestType === 'approval'
+      ? [
+          '',
+          '**这条 request 是请你为一个决定拍板，不是请你验收任务成果**——' +
+            '成果验收永远走 accept_result / request_revision，与这条 request 无关。',
+        ]
+      : []),
+  ].join('\n');
+}
+
+/**
+ * `kind: escalate` 投给收件人（内核沿派单边解析出的那一位）的正文。
+ *
+ * 与 request 的关键差别：收件人是内核解析出来的，它自己此刻并不知道为什么
+ * 突然收到这条消息，所以要比 request 更明确地交代"你为什么是收件人"。
+ */
+export function renderEscalateMessage(
+  task: TaskRecord,
+  input: { fromAgentName: string; reason: EscalateReason; text: string },
+): string {
+  return [
+    `【escalate：${ESCALATE_REASON_LABEL[input.reason]}】来自 ${input.fromAgentName}`,
+    '',
+    `你收到这条消息是因为你是任务 ${task.id}（${task.title}）的派单方——` +
+      `${input.fromAgentName} 沿派单边把这件事升级给了你。`,
+    '',
+    input.text,
+    '',
+    `回话用 send_message（taskId: ${task.id}）。这不是验收请求，不需要调 accept_result。`,
+  ].join('\n');
+}
+
+/**
+ * 一条 request/escalate 撞上防循环熔断或 escalate 解析不到人时，写进人收件箱的提示。
+ *
+ * 与 renderRequestMessage/renderEscalateMessage 分开：那两条是投给**另一个 Agent**的
+ * 正文，这条是投给**人**的收件箱待办——受众、语气、下一步动作完全不同。
+ */
+export function renderMessageEscalationHint(input: {
+  fromAgentName: string;
+  toDescription: string;
+  reasonLabel: string;
+  taskId: string;
+  chainDepth?: number;
+  noProgressCount?: number;
+}): string {
+  const counters =
+    input.chainDepth !== undefined && input.noProgressCount !== undefined
+      ? `（此刻链深 ${input.chainDepth}，无进展计数 ${input.noProgressCount}）`
+      : '';
+  return (
+    `${input.fromAgentName} 想对 ${input.toDescription} 说的一条消息${input.reasonLabel}${counters}，` +
+    `已转给你处理，不再投给原定收件人。` +
+    `完整对话见 coagent watch task:${input.taskId}。`
+  );
 }
 
 /**

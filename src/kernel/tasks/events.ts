@@ -16,6 +16,20 @@ export const TASK_EVENT_TYPES = {
   resultSubmitted: 'task.result.submitted',
   /** 任务线程里的一条消息（Worker 的进度播报、人的插话） */
   message: 'task.thread.message',
+  /**
+   * 一条 `request` / `escalate` 消息没能投到它原定的收件人（21 号票）。
+   *
+   * 与 `message` 分开成两条事件，而不是把投递结果塞进同一条 payload：`message`
+   * 在事件落库那一刻就已经写定（"事件先落库，再投递"，顺序不能反），
+   * 而投递结果要等落库之后才知道——事件是追加型的，不能回头改。
+   *
+   * payload: { kind, to, requestType, reason, undeliveredReason, detail,
+   *            chainDepth?, noProgressCount? }。四种 `undeliveredReason`
+   * （chain_ttl / no_progress_budget / escalated_to_human / recipient_undeliverable）
+   * 穷举于 tasks/types.ts 的 UndeliveredReason，这条事件是它们**共同**的可见落点——
+   * 不管调用方最终收到的是一个错误还是一句"已转人"，线程里都留得下这一条。
+   */
+  messageUndelivered: 'task.thread.message_undelivered',
 
   /**
    * 内核把验收请求投给了派单方（SPEC §5 验收链自动）。
@@ -57,6 +71,16 @@ export const NOTIFICATION_TASK_EVENT_TYPES = {
    * 与"正在被验收"在任何视图里长得一模一样。
    */
   reviewUndeliverable: 'notification.task.review_undeliverable',
+  /**
+   * 一条 Agent 间消息被转人了（21 号票）：撞上防循环熔断（TTL / 预算），
+   * 或 `escalate` 沿派单边解析不到 Agent（派单方是人，或发起者本身已是派单方）。
+   *
+   * 与 `task.thread.message_undelivered` 的差别：那条是**线程可见**的审计事件，
+   * 这条是**人的收件箱**待办——三种转人情形都需要人看见，唯独
+   * `recipient_undeliverable`（收件人这一刻投不进去）不在此列：那一档报错给
+   * 发起 Agent 自己判断下一步，不自动占用人的收件箱。
+   */
+  messageEscalated: 'notification.task.message_escalated',
 } as const;
 
 /** Conversation 域（SPEC §4：一等线程对象）。 */

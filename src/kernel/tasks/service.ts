@@ -27,8 +27,11 @@ import {
   renderCancelMessage,
   renderClarifyMessage,
   renderDispatchMessage,
+  renderEscalateMessage,
   renderHumanReplyMessage,
+  renderMessageEscalationHint,
   renderReportToHumanMessage,
+  renderRequestMessage,
   renderReviewRequestMessage,
   renderRevisionMessage,
   renderUnblockMessage,
@@ -50,6 +53,11 @@ import {
   NOTIFICATION_TASK_EVENT_TYPES,
   TASK_EVENT_TYPES,
 } from './events.js';
+import {
+  DEFAULT_LOOP_GUARD_SETTINGS,
+  evaluateLoopGuard,
+  type LoopGuardSettings,
+} from './loop-guard.js';
 import { isSuccessResultStatus, type ResultStatus } from './result-document.js';
 import {
   assertTransition,
@@ -59,7 +67,19 @@ import {
   type TaskTrigger,
 } from './state-machine.js';
 import { TaskStore, type TransitionPatch } from './store.js';
-import type { AgentDispatcher, ListTasksFilter, TaskAgentRef, TaskRecord } from './types.js';
+import {
+  ESCALATE_REASONS,
+  REQUEST_TYPES,
+  type AgentDispatcher,
+  type EscalateReason,
+  type ListTasksFilter,
+  type MessageDeliveryOutcome,
+  type MessageKind,
+  type RequestType,
+  type TaskAgentRef,
+  type TaskRecord,
+  type UndeliveredReason,
+} from './types.js';
 
 /**
  * 任务领域服务（SPEC §8、§10、§14）。
@@ -98,6 +118,12 @@ export interface TaskServiceOptions {
    * 依赖方向是单向的：任务域调空间域开空间、同步空间状态；空间域压根不认识任务域。
    */
   spaces: CollaborationSpaceService;
+  /**
+   * 防循环三段式的两个上限（21 号票）。不给则用 {@link DEFAULT_LOOP_GUARD_SETTINGS}
+   * ——测试与暂不关心这两个值的调用方可以不传。真实内核由 shared/config.ts 接入
+   * （`agents.maxChainDepth` / `agents.maxNoProgressMessages`），见 daemon.ts。
+   */
+  loopGuard?: LoopGuardSettings;
   onLog?: (message: string) => void;
   onError?: (error: unknown) => void;
 }
@@ -218,12 +244,15 @@ export class TaskService {
   private readonly chains = new SerialChains();
   private readonly idempotency: IdempotencyGuard;
 
+  private readonly loopGuard: LoopGuardSettings;
+
   constructor(private readonly options: TaskServiceOptions) {
     this.tasks = new TaskStore(options.db);
     this.conversations = new ConversationStore(options.db);
     this.projects = new ProjectStore(options.db);
     this.inbox = new InboxProjection(options.eventLog);
     this.idempotency = new IdempotencyGuard(options.eventLog);
+    this.loopGuard = options.loopGuard ?? DEFAULT_LOOP_GUARD_SETTINGS;
   }
 
   /**
@@ -502,25 +531,436 @@ export class TaskService {
     });
   }
 
-  /** 往任务线程发一条消息（Worker 的进度播报、人的插话）。 */
+  /**
+   * 往任务线程发一条消息（21 号票：Agent 间消息投递的核心执法点）。
+   *
+   * `kind` 决定投不投、唤不唤醒（推演 §3.3，与业务分类解耦）：
+   * - `inform`（默认）：只落这条事件，不投递——纯进度播报，人在 GUI/CLI 照样看得见。
+   * - `request`：投递并唤醒 `to` 指定的收件人，先过可达性
+   *   （{@link CollaborationSpaceService.reachabilityBetween}）；不可达**报错**
+   *   而不是静默不投（本项目红线）。
+   * - `escalate`：投递并唤醒**内核沿派单边解析**出的收件人（`task.delegatedBy`）；
+   *   解析不到（派单方是人，或发起者本身已是派单方）就转人，这是它的设计出路，
+   *   不算失败。
+   *
+   * 完成/验收/取消不占这里的档位，继续走 `submit_task` / `accept_result` / `cancel_task`。
+   *
+   * ## 事件先落库，再投递——顺序不能反
+   *
+   * 落库失败或进程中途没了时，这条消息仍在事件日志里；反过来则彻底丢失
+   * （与 supervisor.ts 的 `send()` 同一条纪律，理由见那里的注释）。
+   *
+   * ## 任务线程投递前执法空间冻结（本票收掉 24 号票留下的接口债）
+   *
+   * `assertDeliverable` 挡在**追加事件之前**，与 `postConversationMessage` 同一个
+   * 位置——冻结的任务线程不接受任何新消息，不止是不投递。
+   *
+   * ## 防循环三段式
+   *
+   * `request` / `escalate` 每次投递尝试都经 `TaskStore.bumpLoopCounters` 原子自增
+   * 链深与无进展计数（见 loop-guard.ts）；`inform` 不参与——它本来就不唤醒任何人，
+   * 谈不上"因果级联"。
+   *
+   * ## 全流程可幂等
+   *
+   * 与 `ack` / `submit` 同款：整段（含落库与投递副作用）包在 `IdempotencyGuard` 里，
+   * 重复调用只重放首次结果，不会把同一条消息再投第二次。
+   */
   async postTaskMessage(input: {
     taskId: string;
     text: string;
     actor?: string;
     agentId?: string | null;
+    /** 投递语义档位，默认 `inform`（不投递，只落日志）。 */
+    kind?: MessageKind;
+    /** `request` 必填：收件人（Agent id 或名称，也接受 `agent:<id>` 形态）。 */
+    to?: string | null;
+    /** `request` 必填的子类型，纯标签与路由输入，不承担投递语义。 */
+    requestType?: RequestType | null;
+    /** `escalate` 必填的子类型，纯标签与路由输入。 */
+    reason?: EscalateReason | null;
     idempotencyKey?: string | null;
-  }): Promise<KernelEvent> {
+  }): Promise<{ event: KernelEvent; delivery: MessageDeliveryOutcome }> {
+    const kind: MessageKind = input.kind ?? 'inform';
+    this.assertKindParams(kind, input);
+    return this.withTaskLock(input.taskId, () =>
+      this.idempotent(
+        'post_task_message',
+        TaskService.scopeOf({
+          taskId: input.taskId,
+          actor: input.actor ?? ACTOR_HUMAN,
+          agentId: input.agentId ?? null,
+          idempotencyKey: input.idempotencyKey ?? null,
+        }),
+        () => this.doPostTaskMessage(kind, input),
+      ),
+    );
+  }
+
+  /** 每档只接受自己的那一套参数，多给/少给都报错——绝不静默忽略多余参数。 */
+  private assertKindParams(
+    kind: MessageKind,
+    input: { to?: string | null; requestType?: RequestType | null; reason?: EscalateReason | null },
+  ): void {
+    const has = (v: string | null | undefined): boolean => v !== undefined && v !== null && v !== '';
+    if (kind === 'inform') {
+      if (has(input.to) || has(input.requestType) || has(input.reason)) {
+        throw new CoagentError(
+          'invalid_request',
+          'kind: inform 不投递、不唤醒任何人，不接受 to / requestType / reason——' +
+            '给了这些参数会让人误以为它们生效了。要定向唤醒请用 kind: request 或 escalate。',
+          { details: { kind } },
+        );
+      }
+      return;
+    }
+    if (kind === 'request') {
+      if (!has(input.to)) {
+        throw new CoagentError(
+          'invalid_request',
+          'kind: request 必须显式指定收件人（to）——它不像 escalate 那样由内核解析。',
+          { details: { kind } },
+        );
+      }
+      if (!has(input.requestType)) {
+        throw new CoagentError(
+          'invalid_request',
+          `kind: request 必须指定 requestType（${REQUEST_TYPES.join(' / ')}）。`,
+          { details: { kind } },
+        );
+      }
+      if (has(input.reason)) {
+        throw new CoagentError(
+          'invalid_request',
+          'kind: request 不接受 reason——那是 escalate 的参数，两者不能同时给。',
+          { details: { kind } },
+        );
+      }
+      return;
+    }
+    // escalate
+    if (!has(input.reason)) {
+      throw new CoagentError(
+        'invalid_request',
+        `kind: escalate 必须指定 reason（${ESCALATE_REASONS.join(' / ')}）。`,
+        { details: { kind } },
+      );
+    }
+    if (has(input.to)) {
+      throw new CoagentError(
+        'invalid_request',
+        'kind: escalate 的收件人由内核沿派单边解析，不接受显式 to——' +
+          '给了会让人以为可以指定收件人，实际会被忽略。',
+        { details: { kind } },
+      );
+    }
+    if (has(input.requestType)) {
+      throw new CoagentError(
+        'invalid_request',
+        'kind: escalate 不接受 requestType——那是 request 的参数。',
+        { details: { kind } },
+      );
+    }
+  }
+
+  private async doPostTaskMessage(
+    kind: MessageKind,
+    input: {
+      taskId: string;
+      text: string;
+      actor?: string;
+      agentId?: string | null;
+      to?: string | null;
+      requestType?: RequestType | null;
+      reason?: EscalateReason | null;
+    },
+  ): Promise<{ event: KernelEvent; delivery: MessageDeliveryOutcome }> {
     const task = await this.tasks.require(input.taskId);
-    return this.options.eventLog.append({
+    const actor = input.actor ?? ACTOR_HUMAN;
+
+    // 冻结的任务线程不接受任何新消息（不止是不投递）——见方法注释。
+    const space = await this.options.spaces.requireForSubject('task', task.id);
+    await this.options.spaces.assertDeliverable(space);
+
+    const event = await this.options.eventLog.append({
       type: TASK_EVENT_TYPES.message,
-      actor: input.actor ?? ACTOR_HUMAN,
+      actor,
       taskId: task.id,
       teamId: task.teamId,
       projectId: task.projectId,
       ...(input.agentId ? { agentId: input.agentId } : {}),
-      ...(input.idempotencyKey ? { idempotencyKey: `task-message:${input.idempotencyKey}` } : {}),
-      payload: { text: input.text },
+      payload: {
+        text: input.text,
+        kind,
+        ...(input.to ? { to: input.to } : {}),
+        ...(input.requestType ? { requestType: input.requestType } : {}),
+        ...(input.reason ? { reason: input.reason } : {}),
+      },
     });
+
+    if (kind === 'inform') return { event, delivery: { attempted: false } };
+
+    // request/escalate 只能由 Agent 发起——人的话另有专门通道（人机频道 say、
+    // Inbox 放行/打回），这两档要解的是"沿派单边解析"与"可达性"，对人没有意义。
+    const senderAgentId = this.requireSenderAgentId(actor, kind);
+    const sender = await this.options.agents.get(senderAgentId);
+
+    if (kind === 'request') {
+      const delivery = await this.deliverRequest(task, {
+        senderAgentId,
+        senderName: sender.name,
+        to: input.to!,
+        requestType: input.requestType!,
+        text: input.text,
+      });
+      return { event, delivery };
+    }
+
+    const delivery = await this.deliverEscalate(task, {
+      senderAgentId,
+      senderName: sender.name,
+      reason: input.reason!,
+      text: input.text,
+      viaSpaceId: space.id,
+    });
+    return { event, delivery };
+  }
+
+  private requireSenderAgentId(actor: string, kind: MessageKind): string {
+    const id = agentIdOfActor(actor);
+    if (id === null) {
+      throw new CoagentError(
+        'invalid_request',
+        `kind: ${kind} 只能由 Agent 发起（当前 actor 是 "${actor}"）。`,
+        { details: { actor, kind } },
+      );
+    }
+    return id;
+  }
+
+  /**
+   * `request`：收件人显式指定，且必须在可达范围内（推演 §4.5：共处同一个未冻结的
+   * 协作空间——不限于当前这条任务线程，peer 通道走的正是这条路）。
+   */
+  private async deliverRequest(
+    task: TaskRecord,
+    input: {
+      senderAgentId: string;
+      senderName: string;
+      to: string;
+      requestType: RequestType;
+      text: string;
+    },
+  ): Promise<MessageDeliveryOutcome> {
+    // `to` 既接受裸 id/名称也接受 `agent:<id>` 形态——Worker 从 get_task 里读到的
+    // 派单方就是 `agent:<id>` 这个形态，逼它自己切字符串只会增加出错面。
+    const toRef = input.to.startsWith('agent:') ? input.to.slice('agent:'.length) : input.to;
+    const recipient = await this.options.agents.get(toRef);
+
+    const reachability = await this.options.spaces.reachabilityBetween({
+      from: { type: 'agent', id: input.senderAgentId },
+      to: { type: 'agent', id: recipient.id },
+    });
+    if (!reachability.reachable) {
+      throw new CoagentError('conflict', reachability.message, {
+        details: {
+          reachabilityReason: reachability.reason,
+          from: input.senderAgentId,
+          to: recipient.id,
+        },
+      });
+    }
+
+    return this.attemptLoopGuardedDelivery(task, {
+      senderAgentId: input.senderAgentId,
+      senderName: input.senderName,
+      recipientAgentId: recipient.id,
+      recipientName: recipient.name,
+      viaSpaceId: reachability.via.id,
+      text: renderRequestMessage(task, {
+        fromAgentName: input.senderName,
+        requestType: input.requestType,
+        text: input.text,
+      }),
+      kindLabel: `request/${input.requestType}`,
+    });
+  }
+
+  /**
+   * `escalate`：收件人由内核沿派单边解析（当前任务的 `delegatedBy`）；解析不到
+   * 就转人——这是它本来的设计出路，**不受空间约束**（派单方与承接方恒共处任务线程
+   * 那个空间，重复判反而多一次无意义的查询）。
+   */
+  private async deliverEscalate(
+    task: TaskRecord,
+    input: {
+      senderAgentId: string;
+      senderName: string;
+      reason: EscalateReason;
+      text: string;
+      viaSpaceId: string;
+    },
+  ): Promise<MessageDeliveryOutcome> {
+    const targetAgentId = this.resolveEscalationTargetAgentId(task, input.senderAgentId);
+    if (targetAgentId === null) {
+      const why =
+        agentIdOfActor(task.delegatedBy) === null
+          ? '这个任务的派单方是人，escalate 直接转人。'
+          : '发起者本身就是这个任务的派单方——06 号票的 Leader 层落地前没有更上一级可去，直接转人。';
+      await this.recordUndelivered(task, { reason: 'escalated_to_human', detail: why });
+      await this.notify(task, NOTIFICATION_TASK_EVENT_TYPES.messageEscalated, {
+        severity: 'warn',
+        title: `${input.senderName} 升级了一件事：${task.title}`,
+        detail: `${input.text}\n\n（${why}）`,
+        hint: `完整上下文：coagent watch task:${task.id}`,
+      });
+      return { attempted: true, delivered: false, reason: 'escalated_to_human', detail: why };
+    }
+
+    const target = await this.options.agents.get(targetAgentId);
+    return this.attemptLoopGuardedDelivery(task, {
+      senderAgentId: input.senderAgentId,
+      senderName: input.senderName,
+      recipientAgentId: target.id,
+      recipientName: target.name,
+      viaSpaceId: input.viaSpaceId,
+      text: renderEscalateMessage(task, {
+        fromAgentName: input.senderName,
+        reason: input.reason,
+        text: input.text,
+      }),
+      kindLabel: `escalate/${input.reason}`,
+    });
+  }
+
+  /** 沿派单边解析："我"够不着的话，找派我这个任务的那一位。 */
+  private resolveEscalationTargetAgentId(task: TaskRecord, senderAgentId: string): string | null {
+    const delegatorAgentId = agentIdOfActor(task.delegatedBy);
+    if (delegatorAgentId === null) return null;
+    if (delegatorAgentId === senderAgentId) return null;
+    return delegatorAgentId;
+  }
+
+  /**
+   * `request` / `escalate` 共用的最后一步：过防循环三段式，过了就真的投递。
+   *
+   * 计数**先自增再判断**——即使这一次因为熔断没投给原定收件人，这次尝试本身
+   * 仍然计入链深与无进展预算（它确实是一次"想推进"的尝试，不计入的话熔断
+   * 本身就可能被绕开）。
+   */
+  private async attemptLoopGuardedDelivery(
+    task: TaskRecord,
+    input: {
+      senderAgentId: string;
+      senderName: string;
+      recipientAgentId: string;
+      recipientName: string;
+      viaSpaceId: string;
+      text: string;
+      /** 给人看的一句话标签，如 `request/question`、`escalate/blocked`。 */
+      kindLabel: string;
+    },
+  ): Promise<MessageDeliveryOutcome> {
+    const bumped = await this.tasks.bumpLoopCounters(task.id);
+    const verdict = evaluateLoopGuard(bumped, this.loopGuard);
+    if (verdict.tripped) {
+      const detail =
+        verdict.breach === 'chain_ttl'
+          ? `因果链 TTL 到顶（链深 ${verdict.counts.chainDepth} 超过上限 ${this.loopGuard.maxChainDepth}）`
+          : `无进展预算用尽（连续 ${verdict.counts.noProgressCount} 条消息没有任何状态推进，超过上限 ${this.loopGuard.maxNoProgressMessages}）`;
+      await this.recordUndelivered(task, {
+        reason: verdict.breach,
+        detail,
+        to: input.recipientAgentId,
+        chainDepth: verdict.counts.chainDepth,
+        noProgressCount: verdict.counts.noProgressCount,
+      });
+      await this.notify(task, NOTIFICATION_TASK_EVENT_TYPES.messageEscalated, {
+        severity: 'warn',
+        title: `消息投递触发防循环熔断：${task.title}`,
+        detail: renderMessageEscalationHint({
+          fromAgentName: input.senderName,
+          toDescription: `${input.recipientName}（${input.kindLabel}）`,
+          reasonLabel: `触发了${detail}`,
+          taskId: task.id,
+          chainDepth: verdict.counts.chainDepth,
+          noProgressCount: verdict.counts.noProgressCount,
+        }),
+        hint: `完整对话：coagent watch task:${task.id}`,
+      });
+      return {
+        attempted: true,
+        delivered: false,
+        reason: verdict.breach,
+        detail,
+        chainDepth: verdict.counts.chainDepth,
+        noProgressCount: verdict.counts.noProgressCount,
+      };
+    }
+
+    try {
+      // actor 是真实发件人，不是内核——收件人的事件流里应看到"是谁在跟它说话"，
+      // 而不是把每一条 request/escalate 都记成内核说的话。
+      await this.options.agents.send(input.recipientAgentId, {
+        text: input.text,
+        actor: actorForAgent(input.senderAgentId),
+        taskId: task.id,
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      await this.recordUndelivered(task, {
+        reason: 'recipient_undeliverable',
+        detail,
+        to: input.recipientAgentId,
+        chainDepth: bumped.chainDepth,
+        noProgressCount: bumped.noProgressCount,
+      });
+      // 报错而不是静默不投（本项目红线）：调用方（发起 Agent）据此自行决定下一步
+      // ——换个人 request，或自己 escalate / request_human。这一档刻意不自动转人：
+      // "对方此刻投不进去"与撞上防循环熔断是两类不同的事，前者需要发起者判断。
+      throw new CoagentError('conflict', `${input.recipientName} 此刻投不进去：${detail}`, {
+        details: { recipientAgentId: input.recipientAgentId, reason: 'recipient_undeliverable' as UndeliveredReason },
+      });
+    }
+
+    return {
+      attempted: true,
+      delivered: true,
+      toAgentId: input.recipientAgentId,
+      toAgentName: input.recipientName,
+      viaSpaceId: input.viaSpaceId,
+      chainDepth: bumped.chainDepth,
+      noProgressCount: bumped.noProgressCount,
+    };
+  }
+
+  /** 四种 UndeliveredReason 的共同落点：线程可见，绝不静默（推演 §4.6）。 */
+  private async recordUndelivered(
+    task: TaskRecord,
+    input: {
+      reason: UndeliveredReason;
+      detail: string;
+      to?: string | null;
+      chainDepth?: number;
+      noProgressCount?: number;
+    },
+  ): Promise<void> {
+    await this.options.eventLog
+      .append({
+        type: TASK_EVENT_TYPES.messageUndelivered,
+        actor: ACTOR_KERNEL,
+        taskId: task.id,
+        teamId: task.teamId,
+        projectId: task.projectId,
+        payload: {
+          reason: input.reason,
+          detail: input.detail,
+          to: input.to ?? null,
+          ...(input.chainDepth !== undefined ? { chainDepth: input.chainDepth } : {}),
+          ...(input.noProgressCount !== undefined ? { noProgressCount: input.noProgressCount } : {}),
+        },
+      })
+      .catch((error) => this.options.onError?.(error));
   }
 
   // -------------------------------------------------------------------------
@@ -1429,9 +1869,15 @@ export class TaskService {
           },
         });
         if (reviewerId === null) continue;
-        // 已知边缘不一致（24 号票遗留）：这里是**直投**，不过会话空间的冻结校验——
-        // 人手工冻结人机频道后仍会收到完工报告。修复归 21 号票的投递路径统一执法
-        // （其验收清单已有对应条目），本票不抢着改：投递语义是它的地盘。
+        // 冻结的会话空间不再投递（24 号票第 10 条；本票收掉这里遗留的接口债——
+        // 此前是直投，不过会话空间的冻结校验，人手工冻结人机频道后仍会收到完工
+        // 报告）。与 postConversationMessage 同一条纪律：冻结校验挡在投递之前。
+        // 抛出后仍落进本方法的 catch（onError），符合"全程失败不影响关单"。
+        const conversationSpace = await this.options.spaces.requireForSubject(
+          'conversation',
+          conversation.id,
+        );
+        await this.options.spaces.assertDeliverable(conversationSpace);
         await this.deliverToConversationAgent(conversation, reviewerId, {
           text: renderReportToHumanMessage(task, conversation, { result }),
           actor: ACTOR_KERNEL,
