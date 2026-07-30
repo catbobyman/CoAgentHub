@@ -149,10 +149,13 @@ export function hardenToOwnerOnly(filePath: string): FilePermissionReport {
     const principals = parseIcaclsPrincipals(verify.output, filePath);
     const onlyOwner = principals.length === 1 && isCurrentUser(principals[0]!, username);
     if (onlyOwner) {
+      // 展示用的名字取自 os.userInfo() 而不是 ACE 原文：ACE 按控制台代码页编码
+      // （本机是 GBK），而我们为了比对按 latin1 逐字节解——原样打进日志就是
+      // "XUBOHANµÄPC\18092" 这种乱码。比对用 latin1、展示用 Node 给的名字。
       return {
         hardened: true,
         mechanism: 'windows-acl',
-        detail: `已断开继承并只授予当前用户（${principals[0]}）完全控制`,
+        detail: `已断开继承并只授予当前用户（${username}）完全控制`,
       };
     }
     return {
@@ -160,7 +163,9 @@ export function hardenToOwnerOnly(filePath: string): FilePermissionReport {
       mechanism: 'none',
       detail:
         `令牌文件 ${filePath} 的 ACL 收敛未生效，实测仍有这些主体可访问：` +
-        `${principals.join('、') || '(icacls 输出无法解析)'}。` +
+        `${principals.join('、') || '(icacls 输出无法解析)'}` +
+        `（主体名的非 ASCII 部分可能因控制台代码页显示为乱码，` +
+        `用 \`icacls "${filePath}"\` 看原样输出）。` +
         (grant.ok ? '' : `收敛命令本身失败：${grant.failure}。`),
     };
   }
