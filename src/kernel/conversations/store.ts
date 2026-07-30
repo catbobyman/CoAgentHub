@@ -101,17 +101,18 @@ export class ConversationStore {
   constructor(private readonly db: Queryable) {}
 
   /**
-   * 建一条会话。
+   * 建一条会话。**唯一合法调用方是 `CollaborationSpaceService.createConversationSpace`**，
+   * 名字刻意起得刺眼——与 `hardDeleteForRollback` 同一套执法手段：想绕过空间服务
+   * 直建会话，得先在调用处写下这个名字，评审时一眼可见。
+   *
+   * 为什么必须经空间服务：会话（线程）与空间（成员表）必须一起诞生，否则
+   * "建了会话忘了开空间"就是一种可能状态，而它的症状是那条会话上谁都收不到消息。
    *
    * **刻意不收 participants**（24 号票）：成员由协作空间写，写完由同步链投影到
    * 这一列。收下这个参数就等于开了第二个权威——一个建会话时定的名单与一张成员表
    * 并存，两者迟早不一致且不报错。
-   *
-   * 因此这个方法**只应由 `CollaborationSpaceService.createConversationSpace` 调用**：
-   * 会话与空间必须一起诞生，否则"建了会话忘了开空间"就是一种可能状态，
-   * 而它的症状是那条会话上谁都收不到消息。
    */
-  async create(input: {
+  async createForSpaceService(input: {
     id: string;
     title: string;
     createdBy: string;

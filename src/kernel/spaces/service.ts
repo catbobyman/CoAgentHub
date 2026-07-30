@@ -319,7 +319,7 @@ export class CollaborationSpaceService {
     }
     const members = await this.resolveInitialMembers(createdBy, request.members);
 
-    const conversation = await this.conversations.create({
+    const conversation = await this.conversations.createForSpaceService({
       id: newId('conversation'),
       title,
       createdBy,

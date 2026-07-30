@@ -1429,6 +1429,9 @@ export class TaskService {
           },
         });
         if (reviewerId === null) continue;
+        // 已知边缘不一致（24 号票遗留）：这里是**直投**，不过会话空间的冻结校验——
+        // 人手工冻结人机频道后仍会收到完工报告。修复归 21 号票的投递路径统一执法
+        // （其验收清单已有对应条目），本票不抢着改：投递语义是它的地盘。
         await this.deliverToConversationAgent(conversation, reviewerId, {
           text: renderReportToHumanMessage(task, conversation, { result }),
           actor: ACTOR_KERNEL,
