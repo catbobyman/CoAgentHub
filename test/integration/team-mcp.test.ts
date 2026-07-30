@@ -4,6 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
+import { TEST_AUTH } from '../helpers/api-auth.js';
 import { toolsForRole } from '../../src/kernel/mcp/tools.js';
 import { TEAM_EVENT_TYPES } from '../../src/kernel/teams/events.js';
 import { NOTIFICATION_EVENT_TYPES } from '../../src/kernel/agents/events.js';
@@ -46,6 +47,7 @@ beforeEach(async () => {
     'prompts/dev.md': '# 我是 dev，擅长把事做完\n',
   });
   api = createApiServer({
+    auth: TEST_AUTH,
     eventLog: env.eventLog,
     version: 'test',
     taskService: env.taskService,

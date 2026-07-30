@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
+import { TEST_AUTH, authFetch } from '../helpers/api-auth.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
 import { TEAM_EVENT_TYPES } from '../../src/kernel/teams/events.js';
 
@@ -23,6 +24,7 @@ let baseUrl: string;
 beforeEach(async () => {
   env = await createTaskTestEnv();
   api = createApiServer({
+    auth: TEST_AUTH,
     eventLog: env.eventLog,
     version: 'test',
     taskService: env.taskService,
@@ -46,7 +48,7 @@ async function call(
   route: string,
   body?: unknown,
 ): Promise<{ status: number; body: any }> {
-  const response = await fetch(`${baseUrl}${route}`, {
+  const response = await authFetch(`${baseUrl}${route}`, {
     method,
     ...(body === undefined
       ? {}
