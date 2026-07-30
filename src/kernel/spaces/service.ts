@@ -297,6 +297,37 @@ export class CollaborationSpaceService {
     });
   }
 
+  /**
+   * 这个空间此刻的**收件人 Agent 全集**（05 号票）。
+   *
+   * 成员表里的 `agent:<id>` 直接算，`team:<name>` **展开成它此刻的成员 Agent**。
+   * 投递路径（人机频道、任务线程）问的就是它。
+   *
+   * ## 为什么在投递那一刻展开，而不是加成员时固化
+   *
+   * 固化的话，一个后来才被实例化进这个团队的 Agent 会安静地收不到这个空间的
+   * 任何消息——而人明明看到"整个团队都在里面"。这正是本项目要根除的那类漂移：
+   * 派生态与权威不一致，且不报错。
+   *
+   * 成员枚举走 {@link SpaceStore.allMembers}（keyset 走到底，**没有截断**）：
+   * 拿一页当全部会让超出一页的成员安静地收不到消息（提交 b432014 的纪律）。
+   */
+  async agentMembersOf(spaceId: string): Promise<string[]> {
+    const members = await this.spaces.allMembers(spaceId);
+    const ids = new Set<string>();
+    for (const member of members) {
+      if (member.type === 'agent') ids.add(member.id);
+    }
+    for (const member of members) {
+      if (member.type !== 'team') continue;
+      // 团队目录可能已经被人删了，而成员行还在。那不该让整条投递失败——
+      // 空间里其他成员照样该收到消息。查不到就当这个团队此刻没人。
+      const agents = await this.options.agents.list({ teamId: member.id }).catch(() => []);
+      for (const agent of agents) ids.add(agent.id);
+    }
+    return [...ids];
+  }
+
   /** 这个空间此刻能不能投递。冻结后不可投递、历史可读（票上第 10 条）。 */
   async assertDeliverable(space: SpaceRecord): Promise<void> {
     if (isSpaceDeliverable(space.status)) return;
@@ -927,7 +958,9 @@ export class CollaborationSpaceService {
       (a, b) => (rank[a.type] ?? 9) - (rank[b.type] ?? 9) || a.id.localeCompare(b.id),
     );
     const participants = ordered.map(formatMemberRef);
-    const agentIds = members.filter((m) => m.type === 'agent').map((m) => m.id);
+    // 会话存档指针要按**展开后**的收件人剪：team 成员里的 Agent 聊过之后也有
+    // 会话存档，只算 agent 档的话，它们的指针会在下一次同步时被误剪掉。
+    const agentIds = await this.agentMembersOf(space.id);
     await this.conversations.replaceParticipants(space.subjectId, participants);
     // 运行时会话同样是派生的：一个已经不在空间里的 Agent 还留着"这条线程用哪个
     // 会话存档"的指针，就是派生态与权威不一致——正是要根除的那类漂移。

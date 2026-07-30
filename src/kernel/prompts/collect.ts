@@ -1,4 +1,4 @@
-import { toCoagentError } from '../../shared/errors.js';
+import { CoagentError } from '../../shared/errors.js';
 // 只取类型（编译后完全擦除，不构成运行时依赖）。抄一份状态取值的话，
 // 任务域加一个状态时这里不会跟着改，症状是某一类未收尾任务从提示词里静默消失。
 import type { TaskStatus } from '../tasks/state-machine.js';
@@ -23,6 +23,19 @@ import type { DynamicContext, DynamicSpaceFact, DynamicTaskFact } from './dynami
  * 一个"团队块凭空消失"的提示词会让 Agent 以为自己是独立 Worker，然后自己找活干。
  * 所以任何一路查失败都落进 {@link DynamicContext.notes}，由渲染器写进提示词。
  */
+
+/**
+ * 把一次失败说成一句人（和模型）看得懂的话。
+ *
+ * **刻意不走 `toCoagentError`**：那个函数把非 CoagentError 一律折成
+ * "内核内部错误，详情见守护进程日志"——那是给 REST 响应用的措辞，用在这里等于
+ * 告诉 Agent "出了点事，去看你根本读不到的日志"。这一段的唯一用处就是让它知道
+ * 缺的是什么，所以原始 message 必须留着。
+ */
+function describeFailure(error: unknown): string {
+  if (error instanceof CoagentError) return error.message;
+  return error instanceof Error ? error.message : String(error);
+}
 
 /** 一次最多在提示词里列多少条（频道、任务各自）。超了如实说"还有更多"。 */
 const MAX_LISTED = 20;
@@ -129,7 +142,7 @@ export async function buildDynamicContext(
     } catch (error) {
       // 团队目录被删/被改坏时，绝不悄悄把团队块抹掉
       notes.push(
-        `平台没能读到你所属团队「${agent.teamId}」的资产：${toCoagentError(error).message}` +
+        `平台没能读到你所属团队「${agent.teamId}」的资产：${describeFailure(error)}` +
           ' 你仍然属于这个团队，只是这次拿不到成员名单。',
       );
     }
@@ -153,7 +166,7 @@ export async function buildDynamicContext(
       notes.push(`你在的协作空间超过 ${MAX_LISTED} 个，上面只列了一部分。`);
     }
   } catch (error) {
-    notes.push(`平台没能查到你在哪些协作空间里：${toCoagentError(error).message}`);
+    notes.push(`平台没能查到你在哪些协作空间里：${describeFailure(error)}`);
   }
 
   let openTasks: DynamicTaskFact[] = [];
@@ -174,7 +187,7 @@ export async function buildDynamicContext(
       notes.push(`你名下未收尾的任务超过 ${MAX_LISTED} 个，上面只列了最早的那些。`);
     }
   } catch (error) {
-    notes.push(`平台没能查到你名下的任务：${toCoagentError(error).message}`);
+    notes.push(`平台没能查到你名下的任务：${describeFailure(error)}`);
   }
 
   const context: DynamicContext = {

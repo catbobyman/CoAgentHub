@@ -427,9 +427,13 @@ export class TaskService {
     const shouldDeliver = input.deliver ?? !isAgentSpeaking;
     if (!shouldDeliver) return { event, deliveredTo: [] };
 
-    const targets = conversation.participants
-      .map((p) => agentIdOfActor(p))
-      .filter((id): id is string => id !== null && id !== agentIdOfActor(actor));
+    // 收件人取自**权威成员表**（经空间域展开 team 成员），不是 participants 那份
+    // 派生投影：一个后来才被实例化进团队的 Agent 必须立刻收得到这条会话的消息，
+    // 而派生投影只在成员变动时才刷新。
+    const speaker = agentIdOfActor(actor);
+    const targets = (await this.options.spaces.agentMembersOf(space.id)).filter(
+      (id) => id !== speaker,
+    );
 
     const deliveredTo: string[] = [];
     for (const agentId of targets) {

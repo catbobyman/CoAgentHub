@@ -102,7 +102,13 @@ export interface DispatchMessage {
  */
 export interface AgentDispatcher {
   get(idOrName: string): Promise<TaskAgentRef>;
-  list(filter: { role?: string }): Promise<TaskAgentRef[]>;
+  /**
+   * 按角色或团队筛 Agent。
+   *
+   * `teamId` 是 05 号票加的：协作空间里的 `team:<name>` 成员要在投递那一刻
+   * 展开成具体收件人（见 CollaborationSpaceService.agentMembersOf）。
+   */
+  list(filter: { role?: string; teamId?: string }): Promise<TaskAgentRef[]>;
   send(idOrName: string, message: DispatchMessage): Promise<TaskAgentRef | unknown>;
 }
 

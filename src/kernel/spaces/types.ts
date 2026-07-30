@@ -89,4 +89,13 @@ export interface SpaceAgentLookup {
    * 队员却收不到消息"——与"对面还没回"长得一模一样。
    */
   get(idOrName: string): Promise<{ id: string; name: string; teamId: string | null }>;
+  /**
+   * 某个团队此刻有哪些 Agent（05 号票）。
+   *
+   * 空间域需要它是因为 `team:<name>` 成员必须能**展开**成具体的收件人：
+   * 一个空间里写着"编码小队在这儿"，投递时要回答的却是"这条消息发给谁"。
+   * 展开必须在**投递那一刻**做，而不是加成员时把当时的名单固化下来——
+   * 后加进团队的 Agent 否则会安静地收不到这个空间的任何消息。
+   */
+  list(filter: { teamId?: string }): Promise<Array<{ id: string; name: string }>>;
 }
