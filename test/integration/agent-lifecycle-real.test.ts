@@ -60,7 +60,9 @@ beforeEach(async () => {
     registry: createAdapterRegistry({
       scratchDir,
       claudeCode: { command: CLAUDE_COMMAND },
-      codex: { command: CODEX_COMMAND },
+      // 显式放权：默认档在 Windows 上拒绝创建 Codex Agent（21 号票顺带修·甲），
+      // 而这条真实链路要的是"真模型读不读得懂排队合并后的消息包"，不是那道闸门。
+      codex: { command: CODEX_COMMAND, windowsSandbox: 'bypass' },
     }),
     // 真 CLI 上不做崩溃重试：一次失败的重试就是一次额外的额度支出
     settings: { maxResumeRetries: 0, resumeBackoffMs: 100 },

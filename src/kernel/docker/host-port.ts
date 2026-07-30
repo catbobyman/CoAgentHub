@@ -10,10 +10,15 @@ import { CoagentError } from '../../shared/errors.js';
  * Windows 会把动态端口区间（默认 49152-65535）里的一段段端口**动态保留**给
  * Hyper-V / WSL2，用 `netsh interface ipv4 show excludedportrange protocol=tcp` 能看到。
  * 这些区间**每次重启都会变**，而 Docker Desktop 本身就跑在 WSL2 上——也就是说
- * "同一条命令昨天成功今天失败"是常态而不是罕见环境。默认端口 55432 正落在
+ * "同一条命令昨天成功今天失败"是常态而不是罕见环境。当年的默认端口 55432 正落在
  * 动态端口区间内，实测被保留时 `docker run -p 127.0.0.1:55432:5432` 直接抛出
  * 一句原始英文：`bind: An attempt was made to access a socket in a way forbidden
  * by its access permissions`。
+ *
+ * **默认端口后来搬到了动态区之外（`DEFAULT_PG_HOST_PORT`，21 号票顺带修·乙），
+ * 但本模块一点都没变得可选**：用户自己配的端口、以及被别的程序临时占用的端口，
+ * 都还得靠这里避让。文中沿用 55432 作例子只因为它是本机实测有出处的那一对
+ * （55432 撞在 55373-55472 里），换成新默认值反而失去证据。
  *
  * ## 判据：Node bind
  *

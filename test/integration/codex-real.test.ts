@@ -57,7 +57,12 @@ after(async () => {
   removeTempDir(workDir);
 });
 
-const adapter = () => createCodexAdapter({ command: COMMAND });
+/**
+ * `windowsSandbox: 'bypass'` 是显式的，不是抄默认值：21 号票顺带修·甲之后默认档是
+ * "在 Windows 上拒绝创建 Codex Agent"，而本机就是 Windows。这里要验的是"真二进制
+ * 认不认我们拼的命令行"，所以必须先按真实用户的做法显式放权，否则连 probe 都过不去。
+ */
+const adapter = () => createCodexAdapter({ command: COMMAND, windowsSandbox: 'bypass' });
 
 describe('真 Codex：零成本的探测', { skip: !INSTALLED && '本机未安装 codex' }, () => {
   it('probe 认出真的 Codex 并报出版本号（不发起模型调用）', async () => {

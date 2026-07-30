@@ -62,6 +62,10 @@ function runCli(args: string[], options: { realCodex?: boolean } = {}): Promise<
         COAGENTHUB_CODEX_COMMAND_ARGS: JSON.stringify([FAKE_CODEX]),
         COAGENT_FAKE_CODEX_BEHAVIOR: JSON.stringify(CODEX_BEHAVIOR),
       };
+  // 走的正是真实用户在 Windows 上要走的那一步：21 号票顺带修·甲把默认档改成
+  // "拒绝创建 Codex Agent"，混编团队因此必须显式承认无沙箱的风险。
+  // 两档（真 codex / 假 codex）都要，闸门在 probe 上，与二进制真假无关。
+  const sandboxEnv = { COAGENTHUB_CODEX_WINDOWS_SANDBOX: 'bypass' };
   return new Promise((resolve) => {
     execFile(
       process.execPath,
@@ -79,6 +83,7 @@ function runCli(args: string[], options: { realCodex?: boolean } = {}): Promise<
             COAGENTHUB_CLAUDE_COMMAND: process.execPath,
             COAGENTHUB_CLAUDE_COMMAND_ARGS: JSON.stringify([FAKE_CLAUDE]),
             COAGENT_FAKE_BEHAVIOR: JSON.stringify(CLAUDE_BEHAVIOR),
+            ...sandboxEnv,
             ...codexEnv,
           },
         }),

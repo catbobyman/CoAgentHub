@@ -6,8 +6,26 @@ import { resolveDataPaths, ensureDataDirs, type DataPaths } from './paths.js';
 
 /** 内核默认监听端口。改动会破坏已有 CLI/GUI 书签，只在 major 版本改。 */
 export const DEFAULT_PORT = 7317;
-/** PostgreSQL 容器映射到宿主机的端口（避开本机可能已有的 5432）。 */
-export const DEFAULT_PG_HOST_PORT = 55432;
+/**
+ * PostgreSQL 容器映射到宿主机的端口。
+ *
+ * 选值有两个硬约束，改它之前先读完：
+ *
+ * 1. **必须低于 49152**——那是 Windows 动态端口区间的起点（见 docker/host-port.ts 的
+ *    `DEFAULT_DYNAMIC_PORT_START`）。系统会在那个区间里**动态保留**一段段端口给
+ *    Hyper-V / WSL2，`netsh int ipv4 show excludedportrange protocol=tcp` 能看到，
+ *    而这些区间**每次重启都变**，Docker Desktop 本身又跑在 WSL2 上。
+ *    落在区间里的默认值不是"运气不好"，是结构性选错了地盘：真冷启动的第一条命令
+ *    会时不时直接失败（Docker 抛一句原始英文 `bind: An attempt was made to access
+ *    a socket in a way forbidden by its access permissions`），或者每次都要靠
+ *    22 号票的避让逻辑救场。上一版默认值 55432 正是这么错的——本机实测撞在
+ *    保留区间 55373-55472 里。
+ * 2. **不能是 5432**：本机可能已经装着 PostgreSQL，撞上去会连到别人的库。
+ *
+ * 15432 同时满足两条，且末四位保留 5432 便于一眼认出这是"那个 PostgreSQL 端口"。
+ * 下一个想改它的人：别挑一个好看的高位数字，高位数字恰恰是系统的地盘。
+ */
+export const DEFAULT_PG_HOST_PORT = 15432;
 /**
  * PostgreSQL 镜像。
  *
@@ -159,12 +177,20 @@ export interface CodexVendorConfig {
   /**
    * Windows 上请求沙箱时怎么办（SPEC §2 约束 1）。
    *
-   * - `bypass`（默认）：降级为 `--dangerously-bypass-approvals-and-sandbox`，
-   *   并在事件日志里留一条说明。实测 Codex 的 Windows 沙箱要拉一个需要 UAC 提权的
-   *   setup helper，无头内核满足不了，不降级则 Worker 每条命令都失败。
+   * - `refuse-create`（默认）：**拒绝创建 Codex Agent**，并在错误里给出两条出路。
+   *   Windows 上 Codex 拿不到任何 OS 沙箱（要拉一个需 UAC 提权的 setup helper，
+   *   无头内核满足不了），而 SPEC §2 约束 1 给无沙箱配的补偿手段是 git worktree
+   *   弱隔离——那是 07 号票、尚未落地。默认降级等于"你要沙箱，我给你无沙箱"，
+   *   正是本项目明令禁止的失败形态。07 落地后这里改回 `bypass`。
+   * - `bypass`：降级为 `--dangerously-bypass-approvals-and-sandbox`，
+   *   并在事件日志里留一条说明。不降级则 Worker 每条命令都失败。
    * - `as-requested`：照原样传沙箱模式，命令会失败。要"跑不成也不放权"的人选它。
+   *   **注意它与 `refuse-create` 不是一回事**：这一档 Agent 建得起来、看着在跑，
+   *   只是什么都干不成。
+   *
+   * 判据与理由见 adapters/codex/adapter.ts 的 `windowsSandboxRefusal`。
    */
-  windowsSandbox: 'bypass' | 'as-requested';
+  windowsSandbox: 'refuse-create' | 'bypass' | 'as-requested';
   /**
    * 是否给 Codex Agent 加 `--ignore-user-config`（默认 false）。
    *
@@ -238,6 +264,12 @@ function parseCount(value: string | number | undefined, fallback: number, label:
 }
 
 const PERMISSION_MODES = ['default', 'accept-edits', 'plan', 'bypass'] as const;
+/** 报错时把三档全列出来：只列一两档会把人推向另一档而不是他真正想要的那一档。 */
+const WINDOWS_SANDBOX_POLICIES: readonly CodexVendorConfig['windowsSandbox'][] = [
+  'refuse-create',
+  'bypass',
+  'as-requested',
+];
 
 /**
  * 解析布尔配置项。
@@ -310,11 +342,12 @@ function loadAgentsConfig(
 
   const windowsSandbox = (env.COAGENTHUB_CODEX_WINDOWS_SANDBOX ??
     codex.windowsSandbox ??
-    'bypass') as CodexVendorConfig['windowsSandbox'];
-  if (!['bypass', 'as-requested'].includes(windowsSandbox)) {
+    'refuse-create') as CodexVendorConfig['windowsSandbox'];
+  if (!WINDOWS_SANDBOX_POLICIES.includes(windowsSandbox)) {
     throw new CoagentError(
       'invalid_request',
-      `agents.vendors.codex.windowsSandbox 只能是 bypass / as-requested，实得 "${windowsSandbox}"`,
+      `agents.vendors.codex.windowsSandbox 只能是 ${WINDOWS_SANDBOX_POLICIES.join(' / ')}，` +
+        `实得 "${windowsSandbox}"`,
     );
   }
 

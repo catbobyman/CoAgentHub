@@ -11,8 +11,10 @@ import {
   persistPgHostPort,
   withPgHostPort,
   DEFAULT_PORT,
+  DEFAULT_PG_HOST_PORT,
   FALLBACK_PG_PASSWORD,
 } from '../../src/shared/config.js';
+import { DEFAULT_DYNAMIC_PORT_START } from '../../src/kernel/docker/host-port.js';
 import { resolveDataPaths } from '../../src/shared/paths.js';
 
 const HOME = path.resolve('/tmp/fakehome');
@@ -27,6 +29,27 @@ describe('内核配置', () => {
     assert.equal(cfg.postgres.containerName, 'coagenthub-postgres');
     assert.match(cfg.postgres.image, /^postgres:/);
     assert.equal(cfg.paths.root, path.join(HOME, '.coagenthub'));
+  });
+
+  /**
+   * 21 号票顺带修·乙：默认 PG 宿主端口必须落在 Windows 动态端口区**之外**。
+   *
+   * 这条不是在锁一个具体数字，锁的是**选值理由**。旧默认 55432 落在动态端口区
+   * （本机实测 49152-65535）里，而那个区间由 Hyper-V / WSL2 动态保留、每次重启都变，
+   * Docker Desktop 本身又跑在 WSL2 上——于是真冷启动的第一条命令每次都要靠 22 号票的
+   * 避让逻辑救场。这是**结构性**选错了区间，不是运气不好。
+   *
+   * 有了这条断言，下一个人想把默认端口换成一个"好看的高位数字"时会当场失败。
+   */
+  it('默认 PG 宿主端口在 Windows 动态端口区之外，且不是 5432（21 号票顺带修·乙）', () => {
+    assert.ok(
+      DEFAULT_PG_HOST_PORT < DEFAULT_DYNAMIC_PORT_START,
+      `默认端口 ${DEFAULT_PG_HOST_PORT} 落在动态端口区（${DEFAULT_DYNAMIC_PORT_START} 起）内，` +
+        '系统会在这个区间里随机保留端口且每次重启都变，等于把首次启动的成败交给运气',
+    );
+    assert.ok(DEFAULT_PG_HOST_PORT >= 1024, '低于 1024 是特权端口，非 root 绑不上');
+    assert.notEqual(DEFAULT_PG_HOST_PORT, 5432, '要避开本机可能已有的 PostgreSQL');
+    assert.equal(loadConfig(base).postgres.hostPort, DEFAULT_PG_HOST_PORT, '零配置就该拿到这个默认值');
   });
 
   it('config.json 覆写默认值，未提供的字段回落默认', () => {
@@ -112,8 +135,29 @@ describe('Codex 厂商配置（票 012）', () => {
     assert.equal(codex.command, 'codex');
     assert.deepEqual(codex.commandArgs, []);
     assert.equal(codex.model, null);
-    assert.equal(codex.windowsSandbox, 'bypass');
+    assert.equal(
+      codex.windowsSandbox,
+      'refuse-create',
+      '21 号票顺带修·甲：默认拒绝创建，而不是默认悄悄降级成无沙箱',
+    );
     assert.equal(codex.ignoreUserConfig, false);
+  });
+
+  it('windowsSandbox 三档都收，报错文案要把三档都列出来', () => {
+    for (const value of ['refuse-create', 'bypass', 'as-requested'] as const) {
+      const cfg = loadConfig({ ...base, env: { COAGENTHUB_CODEX_WINDOWS_SANDBOX: value } });
+      assert.equal(cfg.agents.vendors.codex.windowsSandbox, value);
+    }
+    assert.throws(
+      () => loadConfig({ ...base, env: { COAGENTHUB_CODEX_WINDOWS_SANDBOX: 'refuse' } }),
+      (err: any) => {
+        // 只列一两档的报错会把人推向另一档而不是他真正想要的那一档
+        for (const value of ['refuse-create', 'bypass', 'as-requested']) {
+          assert.match(String(err.message), new RegExp(value));
+        }
+        return err.code === 'invalid_request';
+      },
+    );
   });
 
   it('config.json 与环境变量都能覆写，环境变量优先', () => {

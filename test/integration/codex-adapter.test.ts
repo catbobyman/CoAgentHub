@@ -9,6 +9,8 @@ import {
   codexCapabilities,
   createCodexAdapter,
   parseCodexVersion,
+  windowsSandboxRefusal,
+  type CodexAdapterOptions,
 } from '../../src/kernel/adapters/codex/adapter.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
 import type { AgentSession, AgentSpawnSpec, NormalizedEvent } from '../../src/kernel/adapters/types.js';
@@ -67,14 +69,25 @@ interface Behavior {
   holdTurnMs?: number;
 }
 
-function adapterWith(behavior: Behavior = {}) {
+/**
+ * @param overrides 平台与 Windows 沙箱档位的注入口。
+ *
+ * **默认显式写 `windowsSandbox: 'bypass'`**：21 号票顺带修·甲之后，这一项的默认档
+ * 是"在 Windows 上拒绝创建 Codex Agent"，而本文件绝大多数用例要验的是一次性进程
+ * 形态（排队、resume、崩溃重试、强杀），与沙箱无关——不显式放权的话它们会在
+ * Windows 上全部被那道闸门挡下，而挡下的原因与它们要验的东西毫无关系。
+ * 闸门本身的用例在 `Windows 上默认拒绝创建` 那一节，那里反过来显式不给这一项。
+ */
+function adapterWith(behavior: Behavior = {}, overrides: Partial<CodexAdapterOptions> = {}) {
   return createCodexAdapter({
     command: process.execPath,
     commandArgs: [FAKE_CLI],
+    windowsSandbox: 'bypass',
     env: {
       ...process.env,
       COAGENT_FAKE_CODEX_BEHAVIOR: JSON.stringify({ recordFile, stateFile, ...behavior }),
     },
+    ...overrides,
   });
 }
 
@@ -239,6 +252,152 @@ describe('Codex 审批策略 → 旗标（SPEC §2 约束 5、6）', () => {
     );
     assert.ok(result.unsupported.some((s) => s.includes('approvalTool')));
     assert.ok(result.unsupported.some((s) => s.includes('disallowedTools')));
+  });
+});
+
+/**
+ * 21 号票顺带修·甲：Windows 上默认拒绝创建 Codex Agent。
+ *
+ * 立论：本项目已立的原则是「能力必须可声明为"没有"，严禁"设了没生效且不报错"」。
+ * 改之前的行为恰恰是"你要沙箱，我给你无沙箱"——降级发生了，而 SPEC §2 约束 1 给
+ * 无沙箱配的补偿手段（git worktree 弱隔离，07 号票）尚未落地，那条 error 事件在
+ * 无人值守场景下也没人会去看。
+ *
+ * 闸门落在**两处**，缺一不可：
+ *   - `probe()`：这是监督者"把'这家用不了'的判断全部挡在建记录之前"的那个钩子。
+ *     拦在这里才不会留下一条建了又立刻标成 error 的 Agent 记录——那条记录会让
+ *     用户改完配置重试时撞上重名，属于最消耗信任的一类失败。
+ *   - `buildPermissionArgs()`：`autoStart: false` 建的 Agent 不走 probe，被消息唤醒时
+ *     直接进 start。没有这一道的话它会静默退化成 as-requested（每条命令以
+ *     UAC helper 报错失败），又是一次"设了没生效"。
+ *
+ * 平台一律显式注入，不用 `skip: process.platform !== 'win32'`：那样写的话两条分支
+ * 里永远只有一条被跑到，而"非 Windows 完全不受影响"正是本节要锁死的性质之一。
+ */
+describe('Windows 上默认拒绝创建 Codex Agent（21 号票顺带修·甲）', () => {
+  it('默认档就是拒绝：不写配置时 windowsSandbox 不再是 bypass', () => {
+    // 判据取自纯函数，与 createCodexAdapter 的默认值分别锁住，
+    // 免得"函数认 refuse-create、适配器默认仍是 bypass"这种半截修复
+    assert.equal(windowsSandboxRefusal({ platform: 'win32', windowsSandbox: 'refuse-create' }) !== null, true);
+    assert.equal(windowsSandboxRefusal({ platform: 'win32', windowsSandbox: 'bypass' }), null);
+    assert.equal(windowsSandboxRefusal({ platform: 'win32', windowsSandbox: 'as-requested' }), null);
+    assert.equal(windowsSandboxRefusal({ platform: 'linux', windowsSandbox: 'refuse-create' }), null);
+    assert.equal(windowsSandboxRefusal({ platform: 'darwin', windowsSandbox: 'refuse-create' }), null);
+  });
+
+  it('probe 在 Windows 上判为不可用，理由给出两条出路并说清为什么没有沙箱', async () => {
+    const probe = await adapterWith({}, { windowsSandbox: undefined, platform: 'win32' }).probe();
+
+    assert.equal(probe.available, false, '默认档下不该放行——放行就等于悄悄给一个无沙箱的 shell');
+    const reason = String(probe.reason);
+    // 出路一：显式承认风险
+    assert.match(reason, /windowsSandbox/, '要指名是哪个配置项');
+    assert.match(reason, /"bypass"|bypass/, '要给出该写什么值');
+    assert.match(reason, /COAGENTHUB_CODEX_WINDOWS_SANDBOX/, '环境变量那条路同样要给');
+    // 出路二：换一家
+    assert.match(reason, /claude-code/, '要给出"换用 Claude Code"这条出路');
+    // 为什么 Windows 上没有沙箱
+    assert.match(reason, /UAC/, '要说清沙箱为什么在 Windows 上拿不到');
+    assert.match(reason, /worktree|07/, '要说清补偿手段尚未落地，否则读者无从判断这道闸门何时会撤');
+  });
+
+  it('probe 的拒绝不去起任何进程——它是策略判断，与 CLI 装没装无关', async () => {
+    await adapterWith({}, { windowsSandbox: undefined, platform: 'win32' }).probe();
+    assert.deepEqual(readRecords(), [], '策略拒绝不该有任何调起记录');
+  });
+
+  it('start 也拦得住：autoStart=false 建的 Agent 被唤醒时不许静默退化成 as-requested', async () => {
+    const { sink } = collector();
+    await assert.rejects(
+      () => adapterWith({}, { windowsSandbox: undefined, platform: 'win32' }).start(spec(), sink),
+      (error: any) => {
+        assert.equal(error.code, 'precondition_failed');
+        assert.match(String(error.message), /windowsSandbox/);
+        return true;
+      },
+    );
+  });
+
+  it('buildPermissionArgs 在默认档下抛错，绝不返回一份跑不起来的沙箱参数', () => {
+    for (const mode of ['accept-edits', 'plan'] as const) {
+      assert.throws(
+        () => buildPermissionArgs({ mode }, { platform: 'win32', windowsSandbox: 'refuse-create' }),
+        (error: any) => error.code === 'precondition_failed',
+        `${mode} 下没有拦住`,
+      );
+    }
+  });
+
+  it('全局已经放权（permissionMode=bypass）时不多此一举地拦 start 的参数拼装', () => {
+    // 这一档压根没请求沙箱，拼出来的就是官方的 bypass 旗标，没有"设了没生效"可言。
+    // 建 Agent 那一步仍然由 probe 统一把关（见上面那条），两处的分工不重叠。
+    const result = buildPermissionArgs({ mode: 'bypass' }, { platform: 'win32', windowsSandbox: 'refuse-create' });
+    assert.deepEqual(result.args, ['--dangerously-bypass-approvals-and-sandbox']);
+    assert.equal(result.degradation, null);
+  });
+
+  it('显式写了 bypass 的路径照旧可用，且降级说明不因为加了闸门就被吞掉', async () => {
+    const logs: string[] = [];
+    const adapter = createCodexAdapter({
+      command: process.execPath,
+      commandArgs: [FAKE_CLI],
+      windowsSandbox: 'bypass',
+      platform: 'win32',
+      env: {
+        ...process.env,
+        COAGENT_FAKE_CODEX_BEHAVIOR: JSON.stringify({ recordFile, stateFile }),
+      },
+      onLog: (m) => logs.push(m),
+    });
+
+    assert.equal((await adapter.probe()).available, true, '显式放权后不该再被闸门挡住');
+
+    const { sink, waitFor } = collector();
+    const session = await adapter.start(spec(), sink);
+    openSessions.push(session);
+    assert.match(
+      logs.join('\n'),
+      /降级/,
+      '建 Agent 那一刻就要在守护进程日志里看到降级说明——做决定的人正在这一刻',
+    );
+
+    await session.send({ text: '干活' });
+    const event = await waitFor(
+      (e) => e.kind === 'error' && e.detail === 'sandbox_unavailable_on_platform',
+      '降级的 error 事件',
+    );
+    assert.match(String((event as { message?: string }).message), /worktree|隔离/);
+  });
+
+  it('as-requested 仍然放行（"跑不成也不放权"是显式选择，不是默认值）', async () => {
+    const probe = await adapterWith({}, { windowsSandbox: 'as-requested', platform: 'win32' }).probe();
+    assert.equal(probe.available, true);
+  });
+
+  it('非 Windows 平台完全不受影响：默认档照样能 probe、能起会话、没有降级', async () => {
+    const logs: string[] = [];
+    const adapter = createCodexAdapter({
+      command: process.execPath,
+      commandArgs: [FAKE_CLI],
+      platform: 'linux',
+      env: {
+        ...process.env,
+        COAGENT_FAKE_CODEX_BEHAVIOR: JSON.stringify({ recordFile, stateFile }),
+      },
+      onLog: (m) => logs.push(m),
+    });
+
+    assert.equal((await adapter.probe()).available, true);
+
+    const { sink, waitFor } = collector();
+    const session = await adapter.start(spec(), sink);
+    openSessions.push(session);
+    await session.send({ text: '干活' });
+    await waitFor((e) => e.kind === 'turn_end', '回合结束');
+
+    assert.ok(!/降级/.test(logs.join('\n')), '非 Windows 上不该有任何降级说明');
+    const args: string[] = readRecords()[0]!.argv;
+    assert.ok(args.includes('sandbox_mode="workspace-write"'), `沙箱要照原样传下去：${args.join(' ')}`);
   });
 });
 
@@ -577,7 +736,11 @@ describe('Codex 会话终止的语义（12/14 号票最容易写错的一条）'
   });
 
   it('起不来（CLI 没装）时 send 当场报前置依赖错误', async () => {
-    const adapter = createCodexAdapter({ command: 'codex-that-does-not-exist-xyz' });
+    // 显式放权：不然 start 会先撞上 Windows 沙箱闸门，这条用例就验不到"CLI 没装"了
+    const adapter = createCodexAdapter({
+      command: 'codex-that-does-not-exist-xyz',
+      windowsSandbox: 'bypass',
+    });
     const { sink } = collector();
     const session = await adapter.start(spec(), sink);
     openSessions.push(session);

@@ -44,13 +44,14 @@ import type {
  * 3. **Windows 上 OS 沙箱不可用**（SPEC §2 约束 1 的实证）：显式要沙箱时每条命令都会
  *    以 `windows sandbox: orchestrator_helper_launch_canceled: ShellExecuteExW failed
  *    to launch setup helper: 1223` 失败——它要拉一个需要 UAC 提权的 setup helper，
- *    而无头内核永远满足不了 UAC。见 {@link buildPermissionArgs}。
+ *    而无头内核永远满足不了 UAC。**因此 Windows 上默认拒绝创建 Codex Agent**，
+ *    见 {@link windowsSandboxRefusal}；显式放权后的降级见 {@link buildPermissionArgs}。
  * 4. **`--full-auto` 还在，但已废弃**（SPEC §2 约束 6 的版本陷阱）：0.145.0 打一句
  *    `warning: --full-auto is deprecated; use --sandbox workspace-write instead` 就继续跑。
  *    这里一律不用它。
  */
 
-export type WindowsSandboxPolicy = 'bypass' | 'as-requested';
+export type WindowsSandboxPolicy = 'refuse-create' | 'bypass' | 'as-requested';
 
 export interface CodexAdapterOptions {
   /** 可执行文件名或路径，默认 `codex`。 */
@@ -59,14 +60,27 @@ export interface CodexAdapterOptions {
   commandArgs?: string[];
   env?: NodeJS.ProcessEnv;
   /**
+   * 平台。**仅测试注入用**，生产一律取 `process.platform`。
+   *
+   * 有它才能在一台机器上把 Windows 与非 Windows 两条分支都跑到——
+   * 靠 `skip: process.platform !== 'win32'` 的写法永远只跑得到其中一条，
+   * 而"非 Windows 完全不受影响"恰恰是 {@link windowsSandboxRefusal} 要保证的性质。
+   */
+  platform?: NodeJS.Platform;
+  /**
    * Windows 上要求沙箱时怎么办。
    *
-   * - `bypass`（默认）：改用 `--dangerously-bypass-approvals-and-sandbox`，
+   * - `refuse-create`（默认）：**拒绝创建 Codex Agent**，见 {@link windowsSandboxRefusal}。
+   * - `bypass`：改用 `--dangerously-bypass-approvals-and-sandbox`，
    *   并产出一条 error 事件把这次降级说清楚。隔离退回平台自管（SPEC §2 约束 1：
    *   v1 用 git worktree 弱隔离）。不这么做的话 Worker 一条命令都跑不了，
    *   而症状是"Agent 干活全失败"，排查起来极贵。
    * - `as-requested`：照原样把沙箱模式传下去，命令会失败。想要"跑不成也不放权"
    *   的人可以选它。
+   *
+   * **`refuse-create` 与 `as-requested` 不是一回事**，别拿后者当前者用：后者是
+   * "照传，于是每条命令都失败"——Agent 建起来了、看着在跑、实际什么都干不成；
+   * 前者是"压根不让建"，失败发生在人还在看屏幕的那一刻。
    */
   windowsSandbox?: WindowsSandboxPolicy;
   /**
@@ -85,6 +99,61 @@ export interface CodexAdapterOptions {
 const INSTALL_HINT =
   '请先安装并登录 Codex CLI（npm i -g @openai/codex，然后 codex login），' +
   '或在 ~/.coagenthub/config.json 的 agents.vendors.codex.command 指定它的完整路径。';
+
+/**
+ * Windows 上为什么拿不到沙箱。降级说明与拒绝文案共用这一段——
+ * 抄两份的话迟早只有一处会跟着实测结论更新。
+ */
+const WINDOWS_SANDBOX_UNAVAILABLE =
+  'Codex 的 OS 沙箱在 Windows 上不可用：它要拉一个需要 UAC 提权的 setup helper，' +
+  '而无头内核永远满足不了 UAC（实测每条命令都以 "windows sandbox: ' +
+  'orchestrator_helper_launch_canceled" 失败）';
+
+/**
+ * Windows 上该不该拒绝创建这个 Codex Agent；可以创建则返回 null。
+ *
+ * ## 为什么默认是拒绝
+ *
+ * 降级本身的判断是对的——不降级则 Worker 每条命令都失败，症状是"Agent 干活全失败"，
+ * 排查极贵。但 SPEC §2 约束 1 给"无沙箱"配的补偿手段是 git worktree 弱隔离，
+ * 那是 07 号票、**尚未落地**。于是现状是降级发生了、补偿没到位：在 Windows 上建一个
+ * Codex Worker 等于交给它一个对整机无限制、且无人值守的 shell，而唯一的告知是一条
+ * error 事件——无人值守场景下没人会去看。
+ *
+ * 这跟本项目已立的「**能力必须可声明为"没有"，严禁"设了没生效且不报错"**」是同一条
+ * 原则：改之前的行为恰恰是"你要沙箱，我给你无沙箱"。
+ *
+ * ## 与权限档位无关，是故意的
+ *
+ * 判据只看平台与本项配置，**不看 `permission.mode`**。因为在 Windows 上没有任何一档
+ * 能让 Codex 拿到沙箱：`bypass` 是明说不要，`accept-edits` / `plan` 只能降级，
+ * `default` 走 Codex 自己的默认沙箱、于是每条命令失败。"Windows 上的 Codex 只有
+ * 无沙箱一种跑得起来的形态"是平台级事实，闸门就按平台级事实设，少一个会漂移的条件。
+ *
+ * ## 07 号票落地后
+ *
+ * worktree 弱隔离到位时把默认值改回 `bypass`（票 07 里留了回写标记）。
+ */
+export function windowsSandboxRefusal(options: {
+  platform: NodeJS.Platform;
+  windowsSandbox: WindowsSandboxPolicy;
+}): string | null {
+  if (options.platform !== 'win32' || options.windowsSandbox !== 'refuse-create') return null;
+  return (
+    `拒绝在 Windows 上创建 Codex Agent。${WINDOWS_SANDBOX_UNAVAILABLE}——` +
+    `也就是说 Windows 上的 Codex Agent 只有"完全无沙箱"一种跑得起来的形态。\n` +
+    `而 SPEC §2 约束 1 给无沙箱配的补偿手段是 git worktree 弱隔离（07 号票），尚未落地，` +
+    `此刻放行等于交给这个 Agent 一个对整机无限制、且无人值守的 shell，` +
+    `所以平台不替你做这个决定。\n` +
+    `两条出路，选一条：\n` +
+    `  1. 承认风险、显式放权：把 ~/.coagenthub/config.json 里的 ` +
+    `agents.vendors.codex.windowsSandbox 设为 "bypass"（或设环境变量 ` +
+    `COAGENTHUB_CODEX_WINDOWS_SANDBOX=bypass）。此后 Codex Agent 以 ` +
+    `--dangerously-bypass-approvals-and-sandbox 运行，隔离退回平台自管。\n` +
+    `  2. 换用 Claude Code：建 Agent 时加 \`--vendor claude-code\`。它不依赖 OS 沙箱，` +
+    `在 Windows 上照样按 agents.permissionMode 收紧权限。`
+  );
+}
 
 /** 停机时给正在跑的回合多少时间自己收尾，超了就精确杀进程树。 */
 const DEFAULT_STOP_GRACE_MS = 3000;
@@ -149,10 +218,16 @@ interface PermissionArgs {
  * 两条路径若一条用旗标一条用配置覆写，就会出现"首轮沙箱生效、续接之后悄悄换了策略"
  * 这种没人查得出来的漂移。`-c sandbox_mode=…` 两条路径都吃，所以统一走它。
  *
- * ## Windows 上的降级
+ * ## Windows 上的降级与拒绝
  *
  * 见 {@link CodexAdapterOptions.windowsSandbox}。降级**必须可见**——
  * 返回的 degradation 会被当成 error 事件写进日志。
+ *
+ * 默认档（`refuse-create`）下这里**抛错**而不是返回参数。这是第二道闸门：
+ * 建 Agent 那一步由 {@link CliAdapter.probe} 拦（拦得早，不留记录），但
+ * `autoStart: false` 建的 Agent 不走 probe，被消息唤醒时直奔 start。少了这一道，
+ * 它会静默落到最后那个 return 上，退化成 as-requested 的行为——每条命令以 UAC
+ * helper 报错失败，而没有任何地方说过一句话。又是一次"设了没生效且不报错"。
  */
 export function buildPermissionArgs(
   permission: PermissionPolicy,
@@ -177,17 +252,30 @@ export function buildPermissionArgs(
 
   const sandboxMode = permission.mode === 'plan' ? 'read-only' : 'workspace-write';
 
-  if (options.platform === 'win32' && options.windowsSandbox === 'bypass') {
-    return {
-      args: ['--dangerously-bypass-approvals-and-sandbox'],
-      degradation:
-        `Codex 的 OS 沙箱在 Windows 上不可用（它要拉一个需要 UAC 提权的 setup helper，无头内核满足不了），` +
-        `请求的 sandbox_mode=${sandboxMode} 已降级为 --dangerously-bypass-approvals-and-sandbox。` +
-        `不降级的话该 Agent 的每一条命令都会以 "windows sandbox: orchestrator_helper_launch_canceled" 失败。` +
-        `隔离退回平台自管（SPEC §2 约束 1：v1 用 git worktree 弱隔离）；` +
-        `要改回"跑不成也不放权"，把 agents.vendors.codex.windowsSandbox 设为 "as-requested"。`,
-      unsupported,
-    };
+  if (options.platform === 'win32') {
+    const refusal = windowsSandboxRefusal(options);
+    if (refusal !== null) {
+      throw new CoagentError('precondition_failed', refusal, {
+        details: {
+          vendor: 'codex',
+          platform: options.platform,
+          windowsSandbox: options.windowsSandbox,
+          requestedSandboxMode: sandboxMode,
+        },
+      });
+    }
+    if (options.windowsSandbox === 'bypass') {
+      return {
+        args: ['--dangerously-bypass-approvals-and-sandbox'],
+        degradation:
+          `${WINDOWS_SANDBOX_UNAVAILABLE}，请求的 sandbox_mode=${sandboxMode} 已降级为 ` +
+          `--dangerously-bypass-approvals-and-sandbox。` +
+          `隔离退回平台自管（SPEC §2 约束 1：v1 用 git worktree 弱隔离）；` +
+          `要改回"跑不成也不放权"，把 agents.vendors.codex.windowsSandbox 设为 "as-requested"；` +
+          `要连建都不让建，设为 "refuse-create"（那是默认值）。`,
+        unsupported,
+      };
+    }
   }
 
   return {
@@ -629,18 +717,30 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): CliAdapte
   const command = options.command ?? 'codex';
   const commandArgs = options.commandArgs ?? [];
   const env = options.env ?? process.env;
-  const windowsSandbox = options.windowsSandbox ?? 'bypass';
+  const platform = options.platform ?? process.platform;
+  // 默认拒绝而不是默认降级：见 windowsSandboxRefusal。07 号票的 worktree 弱隔离
+  // 落地后改回 'bypass'。
+  const windowsSandbox = options.windowsSandbox ?? 'refuse-create';
   const ignoreUserConfig = options.ignoreUserConfig ?? false;
 
   return {
     vendor: 'codex',
-    capabilities: codexCapabilities(),
+    capabilities: codexCapabilities(platform),
 
     /**
      * 探测可用性。**只跑 `--version` 与 `login status`，绝不发起模型调用**——
      * 订阅额度按账号共享且耗尽是一等故障态（SPEC §2 约束 2），探测烧额度不可接受。
+     *
+     * 这里同时是**创建闸门**：监督者 `create()` 在建记录之前调它，就是为了让
+     * "这家用不了"的判断都落在建记录之前（先建后失败会留下一条永远起不来的 Agent，
+     * 还占着名字让用户改完配置重试时撞重名）。所以 Windows 上的沙箱拒绝
+     * （见 {@link windowsSandboxRefusal}）也归这里。
      */
     async probe(): Promise<AdapterProbe> {
+      // 策略拒绝排在最前面：它不依赖本机装没装 codex，也不该为此起任何进程。
+      const refusal = windowsSandboxRefusal({ platform, windowsSandbox });
+      if (refusal !== null) return { available: false, version: null, reason: refusal };
+
       if (resolveExecutable(command, env) === null) {
         return {
           available: false,
@@ -715,10 +815,7 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): CliAdapte
         );
       }
 
-      const permission = buildPermissionArgs(spec.permission, {
-        platform: process.platform,
-        windowsSandbox,
-      });
+      const permission = buildPermissionArgs(spec.permission, { platform, windowsSandbox });
       // 降级要在**建 Agent 那一刻**就出现在守护进程日志里。归一化的 error 事件要等
       // 第一条消息才发（见 notifyDegradations），而做"要不要建这个 Codex Worker"
       // 这个决定的人，正是在这一刻。

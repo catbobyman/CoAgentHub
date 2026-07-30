@@ -10,6 +10,7 @@ import { EventLog } from '../../src/kernel/events/event-log.js';
 import { AgentSupervisor } from '../../src/kernel/agents/supervisor.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../../src/kernel/agents/events.js';
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
+import type { WindowsSandboxPolicy } from '../../src/kernel/adapters/codex/adapter.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
 
 /**
@@ -34,12 +35,22 @@ let scratchDir: string;
 let recordFile: string;
 let stateFile: string;
 
-function buildSupervisor(behavior: Record<string, unknown> = {}): AgentSupervisor {
+/**
+ * @param options.windowsSandbox 默认显式给 `bypass`。21 号票顺带修·甲把这一项的默认档
+ *   改成"在 Windows 上拒绝创建 Codex Agent"，而本文件绝大多数用例验的是一次性形态
+ *   对上层是否透明，与沙箱无关——不显式放权它们会在 Windows 上被那道闸门整片挡下。
+ *   闸门自身的用例显式传 `'refuse-create'`。
+ */
+function buildSupervisor(
+  behavior: Record<string, unknown> = {},
+  options: { windowsSandbox?: WindowsSandboxPolicy } = {},
+): AgentSupervisor {
   const registry = createAdapterRegistry({
     scratchDir,
     codex: {
       command: process.execPath,
       commandArgs: [FAKE_CLI],
+      windowsSandbox: options.windowsSandbox ?? 'bypass',
       env: {
         ...process.env,
         COAGENT_FAKE_CODEX_BEHAVIOR: JSON.stringify({ recordFile, stateFile, ...behavior }),
@@ -125,6 +136,46 @@ describe('Codex 落进内核：事件与 Claude 同构，退化路径对上层�
     const sessionEvent = mine.find((e) => e.type === AGENT_EVENT_TYPES.sessionStarted)!;
     assert.equal(sessionEvent.payload.vendor, 'codex', '11 号票按厂商分池冻结全靠它');
   });
+
+  /**
+   * 21 号票顺带修·甲在监督者这一层的验收：拒绝必须发生在**建记录之前**。
+   *
+   * 监督者 `create()` 的注释写明"把'这家用不了'的判断全部挡在建记录之前"，理由是
+   * 先建记录再失败会留下一条"看着是休眠、实际永远起不来"的 Agent。这里多验一条
+   * 后果：那条残留记录会占着名字，用户改完配置重试时撞重名——"我照做了它还是不行"
+   * 是最消耗信任的一类失败。所以断言不止于"报错了"，还要求库里干净。
+   */
+  it(
+    '默认档下 Windows 上建 Codex Agent 被拒，且不留下任何 Agent 记录',
+    { skip: process.platform !== 'win32' && '闸门只在 Windows 上生效（平台两分支的用例在 codex-adapter.test.ts）' },
+    async () => {
+      supervisor = buildSupervisor({}, { windowsSandbox: 'refuse-create' });
+
+      await assert.rejects(
+        () => supervisor.create({ name: 'cx-refused', vendor: 'codex', cwd: workDir }),
+        (error: any) => {
+          assert.equal(error.code, 'precondition_failed');
+          assert.match(String(error.message), /windowsSandbox/, '要指名改哪个配置项');
+          assert.match(String(error.message), /claude-code/, '要给出换一家这条出路');
+          return true;
+        },
+      );
+
+      const listed = await supervisor.list({});
+      assert.deepEqual(
+        listed.map((a) => a.name),
+        [],
+        '拒绝创建就该一条记录都不留，否则用户改完配置重试会撞重名',
+      );
+      const events = await eventLog.query({ limit: 100 });
+      assert.deepEqual(
+        events.filter((e) => e.type === AGENT_EVENT_TYPES.created),
+        [],
+        '没建成的 Agent 不该有 created 事件',
+      );
+      assert.deepEqual(readRecords(), [], '被拒绝时不该起过任何 Codex 进程');
+    },
+  );
 
   it('Windows 上的沙箱降级真的进了事件日志（SPEC §2 约束 1：降级不许静默）', { skip: process.platform !== 'win32' }, async () => {
     supervisor = buildSupervisor();
@@ -311,6 +362,8 @@ describe('混编团队：同一个监督者同时带 Claude 与 Codex', () => {
       codex: {
         command: process.execPath,
         commandArgs: [FAKE_CLI],
+        // 显式放权，理由同 buildSupervisor：这条验的是混编，不是那道沙箱闸门
+        windowsSandbox: 'bypass',
         env: {
           ...process.env,
           COAGENT_FAKE_CODEX_BEHAVIOR: JSON.stringify({ recordFile, stateFile }),

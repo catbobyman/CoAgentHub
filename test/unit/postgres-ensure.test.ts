@@ -11,7 +11,7 @@ import {
 } from '../../src/kernel/docker/postgres.js';
 import type { DockerRunner, RawDockerResult } from '../../src/kernel/docker/docker-cli.js';
 import { CoagentError } from '../../src/shared/errors.js';
-import { withPgHostPort, type PostgresConfig } from '../../src/shared/config.js';
+import { DEFAULT_PG_HOST_PORT, withPgHostPort, type PostgresConfig } from '../../src/shared/config.js';
 
 /**
  * 22 号票缺陷 2 与缺陷 3 的可测核心，全部不碰真 Docker。
@@ -495,6 +495,82 @@ describe('ensurePostgres：端口自动避让（缺陷 1 接线）', () => {
     const said = logs.join('\n');
     assert.match(said, /55432/, '要说配置里那个端口为什么用不了');
     assert.match(said, /45432/, '要说这次实际用的是哪个');
+  });
+});
+
+/**
+ * 21 号票顺带修·乙：让**真实默认端口**这条路径至少被走过一次。
+ *
+ * 22 号票的默认端口 bug 躲过了 562 项测试，根因不在测试少，而在测试助手的隔离契约：
+ * `cli-env.ts` 强制数据根落临时目录、走 Docker 的用例又一律用 `COAGENTHUB_PG_PORT`
+ * 钉一个系统分配的端口，于是**没有任何测试拿真的 `DEFAULT_PG_HOST_PORT` 走过一遍**。
+ * 隔离契约本身成了盲区。
+ *
+ * 这一节把那条路径补上：端口用**导入的常量**而不是抄一个字面量（抄了就会和默认值
+ * 各走各的，下次改默认值这里照样绿），容器名仍按测试纪律带 coagenthub-test- 前缀，
+ * 且全程不碰真 Docker。
+ */
+describe('ensurePostgres：真实默认端口走一遍（22 号票的方法盲区）', () => {
+  const withDefaultPort = () => ({
+    ...baseOptions(),
+    postgres: withPgHostPort(BASE, DEFAULT_PG_HOST_PORT),
+  });
+
+  it('默认端口在动态端口区之外，冷启动第一条命令不该触发任何避让', async () => {
+    const docker = makeDocker(null);
+    const logs: string[] = [];
+    const persisted: number[] = [];
+
+    const result = await ensurePostgres({
+      ...withDefaultPort(),
+      // 本机实测的两段保留区间（都在动态端口区内）。默认端口若还落在里面，
+      // 这条用例就会看到一次避让 —— 那正是改端口前的症状。
+      probePort: probeWith([55432, 55400]),
+      system: {
+        excludedRanges: [
+          { start: 55273, end: 55372 },
+          { start: 55373, end: 55472 },
+        ],
+        dynamicPortRange: { start: 49152, end: 65535 },
+      },
+      persistHostPort: (port) => void persisted.push(port),
+      run: docker.run,
+      log: (m) => logs.push(m),
+    });
+
+    assert.equal(result.hostPortChange, null, '默认端口就该一次就成，不该靠避让救场');
+    assert.equal(result.postgres.hostPort, DEFAULT_PG_HOST_PORT);
+    assert.equal(docker.container?.hostPort, DEFAULT_PG_HOST_PORT);
+    assert.deepEqual(persisted, [], '没换端口就没有什么要写回的');
+    assert.ok(!/自动改用/.test(logs.join('\n')));
+  });
+
+  it('新默认端口也被占用时，避让逻辑照旧生效并写回配置（22 号票的能力没被削弱）', async () => {
+    const docker = makeDocker(null);
+    const persisted: number[] = [];
+    const logs: string[] = [];
+
+    const result = await ensurePostgres({
+      ...withDefaultPort(),
+      probePort: probeWith([DEFAULT_PG_HOST_PORT]),
+      persistHostPort: (port) => void persisted.push(port),
+      run: docker.run,
+      log: (m) => logs.push(m),
+    });
+
+    assert.notEqual(result.postgres.hostPort, DEFAULT_PG_HOST_PORT);
+    assert.ok(
+      result.postgres.hostPort < 49152,
+      `避让落点 ${result.postgres.hostPort} 也得在动态端口区之外，否则只是把问题往后挪一次重启`,
+    );
+    assert.match(
+      result.postgres.connectionString,
+      new RegExp(`:${result.postgres.hostPort}/`),
+      '连接串必须跟着端口一起改',
+    );
+    assert.deepEqual(persisted, [result.postgres.hostPort], '要写回，否则下次启动又换一个');
+    assert.equal(docker.container?.hostPort, result.postgres.hostPort);
+    assert.match(logs.join('\n'), new RegExp(String(DEFAULT_PG_HOST_PORT)), '要说清原端口是哪个');
   });
 });
 
