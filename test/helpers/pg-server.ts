@@ -5,6 +5,15 @@ import net from 'node:net';
 export interface FakePgServer {
   url: string;
   port: number;
+  /**
+   * 直接查这个库（端到端用例偶尔需要读一个 REST 面**刻意不暴露**的东西）。
+   *
+   * 现有唯一的使用者是 15 号票的审批 CLI 端到端：审批桥挂在 Agent 自己那条
+   * `/mcp/<token>` 上，而 per-Agent 的 MCP token 是 Agent 的**身份凭据**
+   * （SPEC §1.3），没有任何 REST 端点会把它交出来——那是有意的分权，不该为了
+   * 测试方便就开一个口子。查库读它比开端点安全得多：它不改变产品的攻击面。
+   */
+  query: <T = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]>;
   stop: () => Promise<void>;
 }
 
@@ -43,6 +52,10 @@ export async function startFakePgServer(): Promise<FakePgServer> {
   return {
     port,
     url: `postgres://coagent:coagent@127.0.0.1:${port}/postgres`,
+    query: async <T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      const result = await db.query(sql, params as any[]);
+      return result.rows as T[];
+    },
     stop: async () => {
       await server.stop();
       await db.close();
