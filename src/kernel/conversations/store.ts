@@ -9,6 +9,17 @@ import { CoagentError } from '../../shared/errors.js';
  * 一段澄清对话完全可能同时牵出两个任务再挂到一个项目上，nullable 外键表达不了。
  *
  * 列名下划线 ↔ 字段名小驼峰的转换只在本文件做一次，与 event-log.ts / agents/store.ts 同款纪律。
+ *
+ * ## participants 与 agent_session_ids 自 24 号票起是**派生投影**
+ *
+ * 成员关系的权威是 `collaboration_space_members`（协作空间）。这两列是它向下同步
+ * 出来的底层 allowlist 与运行时会话，唯一的写者是
+ * {@link import('../spaces/service.js').CollaborationSpaceService} 的同步链。
+ *
+ * 所以本文件里**没有**"设置 participants"的公开入口，`create()` 也不再收
+ * participants 参数——{@link ConversationStore.replaceParticipants} 的刺眼命名与
+ * 这段注释是这条边界的全部执法手段。留一个反向编辑入口会立刻造出第二个权威，
+ * 正是 AgentTeams allowlist 漂移的根因（文档说一套、代码执行另一套，且不报错）。
  */
 
 /** SPEC §4：target_type: project|task|team|agent。 */
@@ -21,9 +32,18 @@ export interface ConversationRecord {
   /** open / closed */
   status: string;
   createdBy: string;
-  /** 这条线程上有谁：`human` / `agent:<id>`（SPEC §4） */
+  /**
+   * 这条线程上有谁：`human` / `agent:<id>`（SPEC §4）。
+   *
+   * **派生投影，不是权威**（24 号票）：权威是这条会话的协作空间的成员表。
+   * 读它是正当的（投递路径就读它），写它只有同步链一处。
+   */
   participants: string[];
-  /** Agent id → 它在 CLI 侧对应的会话存档 id（SPEC §2 约束 4 的续接依据） */
+  /**
+   * Agent id → 它在 CLI 侧对应的会话存档 id（SPEC §2 约束 4 的续接依据）。
+   *
+   * 同为派生投影：一个已经不在空间里的 Agent 不该还留着"这条线程用哪个会话"的指针。
+   */
   agentSessionIds: Record<string, string>;
   createdAt: string;
   updatedAt: string;
@@ -80,23 +100,77 @@ function toRecord(row: ConversationRow): ConversationRecord {
 export class ConversationStore {
   constructor(private readonly db: Queryable) {}
 
+  /**
+   * 建一条会话。
+   *
+   * **刻意不收 participants**（24 号票）：成员由协作空间写，写完由同步链投影到
+   * 这一列。收下这个参数就等于开了第二个权威——一个建会话时定的名单与一张成员表
+   * 并存，两者迟早不一致且不报错。
+   *
+   * 因此这个方法**只应由 `CollaborationSpaceService.createConversationSpace` 调用**：
+   * 会话与空间必须一起诞生，否则"建了会话忘了开空间"就是一种可能状态，
+   * 而它的症状是那条会话上谁都收不到消息。
+   */
   async create(input: {
     id: string;
     title: string;
     createdBy: string;
-    participants?: string[];
   }): Promise<ConversationRecord> {
     const { rows } = await this.db.query<ConversationRow>(
       `INSERT INTO conversations (id, title, created_by, participants)
-       VALUES ($1,$2,$3,$4::jsonb) RETURNING ${COLUMNS}`,
-      [
-        input.id,
-        input.title,
-        input.createdBy,
-        JSON.stringify(input.participants ?? [input.createdBy]),
-      ],
+       VALUES ($1,$2,$3,'[]'::jsonb) RETURNING ${COLUMNS}`,
+      [input.id, input.title, input.createdBy],
     );
     return toRecord(rows[0]!);
+  }
+
+  /**
+   * 用权威成员表覆盖派生的参与者名单。**唯一的写者是协作空间的同步链。**
+   *
+   * 整份覆盖而不是增删单个：投影就该是权威的镜像，做成"加一个/减一个"会让
+   * 投影与权威各自演化，而那正是要根除的漂移形态。
+   */
+  async replaceParticipants(conversationId: string, participants: readonly string[]): Promise<void> {
+    await this.db.query(
+      `UPDATE conversations SET participants = $2::jsonb, updated_at = now() WHERE id = $1`,
+      [conversationId, JSON.stringify([...participants])],
+    );
+  }
+
+  /**
+   * 把已经不是成员的 Agent 的会话存档指针删掉，返回被删掉的 Agent id。
+   *
+   * 返回值不是可有可无的调试信息：它会进 `space.projection.synced` 事件——
+   * 一个 Agent 被移出空间之后失去了续接这条线程的能力，那是一件事后必然会被
+   * 问到的事（"它为什么不记得上次聊到哪了"）。
+   */
+  async pruneAgentSessions(
+    conversationId: string,
+    keepAgentIds: readonly string[],
+  ): Promise<string[]> {
+    const current = await this.findById(conversationId);
+    if (current === null) return [];
+    const keep = new Set(keepAgentIds);
+    const pruned = Object.keys(current.agentSessionIds).filter((agentId) => !keep.has(agentId));
+    if (pruned.length === 0) return [];
+    const remaining: Record<string, string> = {};
+    for (const [agentId, sessionId] of Object.entries(current.agentSessionIds)) {
+      if (keep.has(agentId)) remaining[agentId] = sessionId;
+    }
+    await this.db.query(
+      `UPDATE conversations SET agent_session_ids = $2::jsonb, updated_at = now() WHERE id = $1`,
+      [conversationId, JSON.stringify(remaining)],
+    );
+    return pruned;
+  }
+
+  /**
+   * 物理删除。**仅供创建链条失败时回滚**——正常业务里会话只关闭、不消失。
+   * 起这个刺眼的名字就是为了让别处不敢随手调它。
+   */
+  async hardDeleteForRollback(id: string): Promise<void> {
+    await this.db.query('DELETE FROM conversation_links WHERE conversation_id = $1', [id]);
+    await this.db.query('DELETE FROM conversations WHERE id = $1', [id]);
   }
 
   /** 记下某个 Agent 在这条线程上用的 CLI 会话存档 id（SPEC §4 的 agent_session_ids）。 */

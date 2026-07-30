@@ -43,6 +43,8 @@ import {
 import { ProjectStore } from '../projects/store.js';
 import { PROJECT_EVENT_TYPES } from '../projects/events.js';
 import { isProjectOpenForWork } from '../projects/state-machine.js';
+import type { CollaborationSpaceService } from '../spaces/service.js';
+import { actorToMember, type SpaceMemberRef } from '../spaces/state-machine.js';
 import {
   CONVERSATION_EVENT_TYPES,
   NOTIFICATION_TASK_EVENT_TYPES,
@@ -88,6 +90,14 @@ export interface TaskServiceOptions {
   /** 任务目录根（SPEC §8.2），通常是 ~/.coagenthub/tasks */
   tasksRoot: string;
   agents: AgentDispatcher;
+  /**
+   * 协作空间领域服务（24 号票）。**必填**，与 tool-kit.ts 的 projectService 同款理由：
+   * 做成可选的话，忘了注入的后果是任务线程与人机频道悄悄没有成员表，
+   * 而症状只会在 21 号票的投递路径上表现为"这两位不可达"，不报任何错。
+   *
+   * 依赖方向是单向的：任务域调空间域开空间、同步空间状态；空间域压根不认识任务域。
+   */
+  spaces: CollaborationSpaceService;
   onLog?: (message: string) => void;
   onError?: (error: unknown) => void;
 }
@@ -307,23 +317,30 @@ export class TaskService {
     return this.inbox;
   }
 
+  /**
+   * 建一条会话。
+   *
+   * 自 24 号票起**由协作空间服务实现**：会话（线程）与空间（成员表）必须一起诞生，
+   * 否则"建了会话忘了开空间"就是一种可能状态，而它的症状是那条会话上谁都收不到消息。
+   * `participants` 参数保留（REST 的 `POST /api/conversations` 用它），
+   * 在这里转成成员单位——线上字段名不变，权威换了地方。
+   */
   private async doCreateConversation(input: {
     title: string;
     createdBy?: string;
     participants?: string[];
   }): Promise<ConversationRecord> {
     const createdBy = input.createdBy ?? ACTOR_HUMAN;
-    const conversation = await this.conversations.create({
-      id: newId('conversation'),
+    const members: SpaceMemberRef[] = (input.participants ?? [])
+      .filter((actor) => actor !== ACTOR_KERNEL)
+      .map((actor) => actorToMember(actor));
+    const { conversation } = await this.options.spaces.createConversationSpace({
       title: input.title,
       createdBy,
-      participants: input.participants ?? [createdBy],
-    });
-    await this.options.eventLog.append({
-      type: CONVERSATION_EVENT_TYPES.created,
-      actor: conversation.createdBy,
-      conversationId: conversation.id,
-      payload: { title: conversation.title, participants: conversation.participants },
+      // 人机频道与 `coagent do` 建的会话都是内核作为副作用开出来的，
+      // 审计上它们不是"人显式建的空间"——origin 必须如实。
+      origin: 'kernel',
+      members,
     });
     return conversation;
   }
@@ -350,6 +367,12 @@ export class TaskService {
     const conversation = await this.conversations.require(input.conversationId);
     const actor = input.actor ?? ACTOR_HUMAN;
     const isAgentSpeaking = agentIdOfActor(actor) !== null;
+
+    // 冻结的空间不再投递（24 号票第 10 条验收标准）。校验放在落库之前：
+    // 一条"记了账但谁都收不到"的消息与"对面还没回"在任何视图里长得一模一样，
+    // 而这一条恰恰是可以当场说清的（本项目红线：严禁静默失效）。
+    const space = await this.options.spaces.requireForSubject('conversation', conversation.id);
+    await this.options.spaces.assertDeliverable(space);
 
     const event = await this.options.eventLog.append({
       type: CONVERSATION_EVENT_TYPES.message,
@@ -647,6 +670,19 @@ export class TaskService {
           input.requiresHumanAcceptance ?? defaultRequiresHumanAcceptance(input.delegatedBy),
       });
       undo.push(() => this.tasks.hardDeleteForRollback(taskId));
+
+      // 1.5) 任务线程的协作空间（24 号票第 4 条）。成员 = 派单方 + 承接方，
+      // 由内核**写进成员表**，不是查询时按 delegated_by / assignee_agent_id 现算——
+      // 现算就意味着成员模型又多了一套，而"查询路径只有一条"这条性质一旦破了，
+      // 可达性判定立刻退回三段特判。
+      // 放在建目录之前：它是纯数据库动作，失败时要撤的东西最少。
+      const space = await this.options.spaces.openTaskThreadSpace({
+        taskId,
+        title: input.title,
+        delegatedBy: input.delegatedBy,
+        assigneeAgentId: assignee.id,
+      });
+      undo.push(() => this.options.spaces.hardDeleteSpaceForRollback(space.id));
 
       if (input.conversationId) {
         const conversationId = input.conversationId;
@@ -984,6 +1020,22 @@ export class TaskService {
         note: options.note ?? null,
       },
     });
+
+    // 任务收尾 → 冻结它的协作空间（24 号票第 10 条：冻结而非删除，历史可读、
+    // 不再投递）。同步失败**不回滚状态迁移**：任务确实已经完成了，为了一条成员表
+    // 的状态把它推回 submitted 毫无道理。但要如实记错——一个"任务完了、空间还活着"
+    // 的不一致会让 21 号票的可达性判定给出过期答案。
+    if (isTaskSettled(to)) {
+      await this.options.spaces
+        .syncSubjectStatus({
+          subjectType: 'task',
+          subjectId: task.id,
+          desired: 'frozen',
+          actor: ACTOR_KERNEL,
+          note: `任务已${to === 'completed' ? '验收关单' : '撤销'}，线程收尾`,
+        })
+        .catch((error) => this.options.onError?.(error));
+    }
     return updated;
   }
 

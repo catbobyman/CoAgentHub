@@ -8,6 +8,7 @@ import { EventLog } from '../../src/kernel/events/event-log.js';
 import { AgentStore } from '../../src/kernel/agents/store.js';
 import { TaskService } from '../../src/kernel/tasks/service.js';
 import { ProjectService } from '../../src/kernel/projects/service.js';
+import { CollaborationSpaceService } from '../../src/kernel/spaces/service.js';
 import type { AgentDispatcher, DispatchMessage } from '../../src/kernel/tasks/types.js';
 import type { AgentLifecyclePort } from '../../src/kernel/mcp/manager-tools.js';
 import { NOTIFICATION_EVENT_TYPES } from '../../src/kernel/agents/events.js';
@@ -27,6 +28,8 @@ export interface TaskTestEnv {
   taskService: TaskService;
   /** 项目领域服务（08 号票）。与 taskService 共用同一个 db 与事件日志。 */
   projectService: ProjectService;
+  /** 协作空间领域服务（24 号票）：成员关系的唯一权威写入口。 */
+  spaceService: CollaborationSpaceService;
   /**
    * Agent 生命周期端口（10 号票的 Manager 专属组）。
    *
@@ -82,11 +85,20 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     },
   };
 
+  // 协作空间服务是**真实现**：它没有任何外部副作用（不拉进程、不写盘），
+  // 而"成员关系到底写进去了没有"正是 24 号票要断言的东西，假掉它就等于不验。
+  const spaceService = new CollaborationSpaceService({
+    db: testDb.db,
+    eventLog,
+    agents: dispatcher,
+  });
+
   const taskService = new TaskService({
     db: testDb.db,
     eventLog,
     tasksRoot,
     agents: dispatcher,
+    spaces: spaceService,
   });
 
   const projectService = new ProjectService({
@@ -94,6 +106,7 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     eventLog,
     agents: dispatcher,
     tasks: taskService,
+    spaces: spaceService,
   });
 
   const lifecycleCalls: TaskTestEnv['lifecycleCalls'] = [];
@@ -137,6 +150,7 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     agentStore,
     taskService,
     projectService,
+    spaceService,
     lifecycle,
     lifecycleCalls,
     tasksRoot,

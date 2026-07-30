@@ -5,6 +5,11 @@ import { zhErrorMap } from '../../shared/zod-i18n.js';
 import { AGENT_STATES } from '../agents/types.js';
 import { EVENT_QUERY_MAX_LIMIT } from '../events/types.js';
 import { PROJECT_STATUSES } from '../projects/state-machine.js';
+import {
+  SPACE_KINDS,
+  SPACE_MEMBER_TYPES,
+  SPACE_STATUSES,
+} from '../spaces/state-machine.js';
 import { TASK_STATUSES } from '../tasks/state-machine.js';
 
 /**
@@ -493,6 +498,93 @@ export const completeProjectSchema = projectTransitionSchema.extend({
 export const setProjectLeaderSchema = z.strictObject({
   leaderAgentId: z.string().min(1).max(200).nullable(),
   actor: z.string().min(1).max(200).optional(),
+});
+
+// ---------------------------------------------------------------------------
+// 协作空间（24 号票）
+// ---------------------------------------------------------------------------
+
+/**
+ * 成员引用：`human` / `agent:<id 或名称>` / `team:<id 或名称>`。
+ *
+ * 校验只做形状（非空、有冒号或恰好是 human），语义解析在
+ * `spaces/state-machine.ts` 的 `parseMemberRef`——**同一份解析只写一处**，
+ * 因为 CLI、REST、MCP 三面都要认同一批写法，抄三份必然分叉。
+ */
+const memberRef = z.string().min(1).max(300);
+
+/**
+ * 建协作空间（人的编排入口）。
+ *
+ * **没有 kind 参数**，这是故意的：人显式建的空间恒为会话空间（一条线程 + 一张成员表）。
+ * 项目空间与任务线程空间由内核跟着项目/任务一起开——让人手工建一个"项目空间"
+ * 就等于允许出现没有项目的项目空间，那是第二个权威的开端。
+ *
+ * **没有 status 参数**：状态只能经状态机迁移（/freeze、/unfreeze）。
+ */
+export const createSpaceSchema = z.strictObject({
+  title: z.string().min(1).max(200),
+  actor: z.string().min(1).max(200).optional(),
+  /** 初始成员；不给则只有创建者。人无边界——可以跨项目、跨团队拉任何 Agent */
+  members: z.array(memberRef).max(200).optional(),
+});
+
+export const listSpacesQuerySchema = z.strictObject({
+  // 取值全集从状态机那张表来，不在这里手抄一份
+  kind: z.enum(SPACE_KINDS).optional(),
+  status: z.enum(SPACE_STATUSES).optional(),
+  /** 只列这个成员所在的空间，如 `member=agent:agt_1` */
+  member: memberRef.optional(),
+  /** keyset 游标：只返回 id 小于（desc）/ 大于（asc）它的行 */
+  afterId: correlationId.optional(),
+  order: z.enum(['asc', 'desc']).optional(),
+  limit: numericParam('limit')
+    .refine((n) => n >= 1 && n <= 1000, 'limit 需在 1-1000 之间')
+    .optional(),
+});
+
+/** 空间详情：成员是 keyset 分页的，所以这里只有页大小。 */
+export const spaceDetailQuerySchema = z.strictObject({
+  memberLimit: numericParam('memberLimit')
+    .refine((n) => n >= 1 && n <= 1000, 'memberLimit 需在 1-1000 之间')
+    .optional(),
+});
+
+/** 成员枚举：keyset 游标是主键的后两段。 */
+export const listSpaceMembersQuerySchema = z.strictObject({
+  afterType: z.enum(SPACE_MEMBER_TYPES).optional(),
+  afterId: z.string().min(1).max(200).optional(),
+  limit: numericParam('limit')
+    .refine((n) => n >= 1 && n <= 1000, 'limit 需在 1-1000 之间')
+    .optional(),
+});
+
+export const addSpaceMemberSchema = z.strictObject({
+  member: memberRef,
+  actor: z.string().min(1).max(200).optional(),
+  note: z.string().max(4000).nullish(),
+});
+
+export const removeSpaceMemberSchema = z.strictObject({
+  actor: z.string().min(1).max(200).optional(),
+  note: z.string().max(4000).nullish(),
+});
+
+/** 冻结 / 解冻。note 会进空间事件与它 subject 的线程。 */
+export const spaceTransitionSchema = z.strictObject({
+  note: z.string().max(20_000).nullish(),
+  actor: z.string().min(1).max(200).optional(),
+});
+
+/**
+ * 可达性查询（21 号票会在内核内部直接调服务，这条端点是给人和 GUI 排查用的）。
+ *
+ * 两个成员是不是共处同一个未冻结的空间。做成 REST 端点的理由是"消息为什么没送到"
+ * 会是最常问的问题之一，而让人自己去比对两份空间列表等于把判定逻辑复制到人的脑子里。
+ */
+export const reachabilityQuerySchema = z.strictObject({
+  from: memberRef,
+  to: memberRef,
 });
 
 /**

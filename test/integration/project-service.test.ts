@@ -2,6 +2,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
 import { PROJECT_EVENT_TYPES } from '../../src/kernel/projects/events.js';
+import { SPACE_EVENT_TYPES } from '../../src/kernel/spaces/events.js';
 import { CoagentError } from '../../src/shared/errors.js';
 
 /**
@@ -38,10 +39,17 @@ describe('Project 领域服务：创建与状态机 (SPEC §4)', () => {
     assert.equal(project.goal, '把结算从单体里拆出来');
     assert.equal(project.leaderAgentId, null, '项目不依赖 Leader 就能存在');
 
+    // 两条：项目诞生，紧跟着它的协作空间被开出来（24 号票）。
+    // 空间事件挂在 project_id 上，所以它出现在项目活动流里——那是有意的：
+    // "这个项目里有谁"是项目页要回答的问题之一。
     const events = await env.eventLog.query({ projectId: project.id });
-    assert.equal(events.length, 1);
-    assert.equal(events[0]!.type, PROJECT_EVENT_TYPES.created);
+    assert.deepEqual(
+      events.map((e) => e.type),
+      [PROJECT_EVENT_TYPES.created, SPACE_EVENT_TYPES.created],
+    );
     assert.equal(events[0]!.payload.name, '重构结算链路');
+    assert.equal(events[1]!.payload.kind, 'project');
+    assert.deepEqual(events[1]!.payload.members, ['human']);
   });
 
   it('状态机全程入库：启动 → 暂停 → 恢复 → 完成 → 归档', async () => {

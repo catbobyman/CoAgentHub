@@ -4,6 +4,7 @@ import { toCoagentError } from '../../shared/errors.js';
 import type { KernelEvent } from '../events/types.js';
 import { renderTaskBriefing } from '../prompts/dispatch.js';
 import type { ProjectService } from '../projects/service.js';
+import type { CollaborationSpaceService } from '../spaces/service.js';
 import type { TaskService } from '../tasks/service.js';
 import type { TaskRecord } from '../tasks/types.js';
 import type { AgentRecord } from '../agents/types.js';
@@ -29,6 +30,15 @@ export interface ToolContext {
    * 类型定义在 manager-tools.ts —— 它是这些工具的唯一使用者。
    */
   lifecycle: AgentLifecyclePort;
+  /**
+   * 协作空间领域服务（24 号票）。
+   *
+   * Worker 面用不到它（Worker 的工具面里没有任何编排工具，分权靠"没注册"），
+   * 但它仍然是 ToolContext 的**必填字段**，理由同 projectService：做成可选的话，
+   * 忘了注入的后果是派单方的工具列表悄悄少四个，而 Manager 只会表现为
+   * "不知道怎么组队"，不报任何错。
+   */
+  spaceService: CollaborationSpaceService;
   /**
    * 项目领域服务（08 号票）。
    *
