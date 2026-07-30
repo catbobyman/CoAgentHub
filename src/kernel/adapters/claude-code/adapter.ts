@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { CoagentError } from '../../../shared/errors.js';
+import { configFilePath } from '../../../shared/paths.js';
 import { createLineSplitter } from '../jsonl.js';
 import { resolveExecutable, spawnCli } from '../spawn.js';
 import { normalizeClaudeCodeLine } from './normalize.js';
@@ -63,8 +64,13 @@ export interface ClaudeCodeAdapterOptions {
   onLog?: (message: string) => void;
 }
 
-const INSTALL_HINT =
-  '请先安装并登录 Claude Code（https://code.claude.com），或在 ~/.coagenthub/config.json 的 agents.vendors.claudeCode.command 指定它的完整路径。';
+/**
+ * 安装提示。**函数而不是常量**（25 号票）：这句话里要出现配置文件的**真实**路径，
+ * 而 `COAGENTHUB_HOME` 可以把数据根挪走——模块加载时求值会把第一次读到的值冻死。
+ */
+const installHint = (): string =>
+  `请先安装并登录 Claude Code（https://code.claude.com），或在 ${configFilePath()} 的 ` +
+  'agents.vendors.claudeCode.command 指定它的完整路径。';
 
 /** 优雅终止的默认宽限：关 stdin 之后等多久才升级到信号。 */
 const DEFAULT_STOP_TIMEOUT_MS = 10_000;
@@ -414,7 +420,7 @@ export function createClaudeCodeAdapter(options: ClaudeCodeAdapterOptions): CliA
         return {
           available: false,
           version: null,
-          reason: `找不到可执行文件 "${command}"（Claude Code 未安装或不在 PATH 上）。${INSTALL_HINT}`,
+          reason: `找不到可执行文件 "${command}"（Claude Code 未安装或不在 PATH 上）。${installHint()}`,
         };
       }
       return new Promise((resolve) => {
@@ -466,7 +472,7 @@ export function createClaudeCodeAdapter(options: ClaudeCodeAdapterOptions): CliA
         args: [...commandArgs, ...invocation.args],
         cwd: spec.cwd,
         env: env as NodeJS.ProcessEnv,
-        installHint: INSTALL_HINT,
+        installHint: installHint(),
       });
 
       return new ClaudeCodeSession(spec, sink, invocation, child, sessionId);

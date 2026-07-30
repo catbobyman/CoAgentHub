@@ -13,9 +13,12 @@ import {
   DEFAULT_PORT,
   DEFAULT_PG_HOST_PORT,
   FALLBACK_PG_PASSWORD,
+  CONFIG_FILE_PROVENANCE,
+  describeConfigOverrides,
 } from '../../src/shared/config.js';
 import { DEFAULT_DYNAMIC_PORT_START } from '../../src/kernel/docker/host-port.js';
-import { resolveDataPaths } from '../../src/shared/paths.js';
+import { configFilePath, resolveDataPaths } from '../../src/shared/paths.js';
+import { windowsSandboxRefusal } from '../../src/kernel/adapters/codex/adapter.js';
 
 const HOME = path.resolve('/tmp/fakehome');
 const base = { home: HOME, env: {} as Record<string, string | undefined>, readFile: () => null };
@@ -368,5 +371,184 @@ describe('PG 数据卷策略 (SPEC §11: 数据卷 ~/.coagenthub/pgdata)', () =>
     assert.match(notice, /coagenthub-pgdata/);
     assert.match(notice, /docker volume inspect/, '要给用户一条能定位数据的命令');
     assert.match(notice, /权限/);
+  });
+});
+
+/**
+ * 25 号票：落盘配置要如实反映生效值。
+ *
+ * 判据只有一条，而且刻意写成**穷举式**而不是逐字段断言：把生成的 config.json 整个
+ * 读回来，逐项与 `loadConfig` 算出的生效值比对，并额外校验"落盘的每个字段都在这张
+ * 表里登记过"。这样将来有人往 `ensureConfigFile` 里加字段却忘了取生效值，本条测试
+ * 立刻失败——只按字段逐条写断言的话，新加的字段没人写断言，缺陷会静静地进来
+ * （本票要修的正是这种缺陷）。
+ */
+describe('落盘配置如实反映生效值（25 号票）', () => {
+  const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'coagenthub-test-cfg25-'));
+
+  /** 每一个会被落盘的字段，配上它在生效配置里的取值位置。 */
+  const writtenFields: Array<{
+    path: string;
+    key: string;
+    fromFile: (file: any) => unknown;
+    fromEffective: (cfg: ReturnType<typeof loadConfig>) => unknown;
+  }> = [
+    { path: 'host', key: 'host', fromFile: (f) => f.host, fromEffective: (c) => c.host },
+    { path: 'port', key: 'port', fromFile: (f) => f.port, fromEffective: (c) => c.port },
+    { path: 'logLevel', key: 'logLevel', fromFile: (f) => f.logLevel, fromEffective: (c) => c.logLevel },
+    { path: 'postgres.containerName', key: 'containerName', fromFile: (f) => f.postgres.containerName, fromEffective: (c) => c.postgres.containerName },
+    { path: 'postgres.image', key: 'image', fromFile: (f) => f.postgres.image, fromEffective: (c) => c.postgres.image },
+    { path: 'postgres.hostPort', key: 'hostPort', fromFile: (f) => f.postgres.hostPort, fromEffective: (c) => c.postgres.hostPort },
+    { path: 'postgres.user', key: 'user', fromFile: (f) => f.postgres.user, fromEffective: (c) => c.postgres.user },
+    { path: 'postgres.password', key: 'password', fromFile: (f) => f.postgres.password, fromEffective: (c) => c.postgres.password },
+    { path: 'postgres.database', key: 'database', fromFile: (f) => f.postgres.database, fromEffective: (c) => c.postgres.database },
+    { path: 'postgres.storage', key: 'storage', fromFile: (f) => f.postgres.storage, fromEffective: (c) => c.postgres.storage },
+  ];
+
+  it('带环境变量覆写做冷启动，落盘的每一项都等于生效值（不止 containerName）', () => {
+    const root = mkTmp();
+    const env: Record<string, string | undefined> = {
+      COAGENTHUB_HOME: root,
+      COAGENTHUB_HOST: '127.0.0.2',
+      COAGENTHUB_PORT: '17317',
+      COAGENTHUB_LOG_LEVEL: 'debug',
+      COAGENTHUB_PG_CONTAINER: 'coagenthub-test-pg-25',
+      COAGENTHUB_PG_IMAGE: 'postgres:16-alpine',
+      COAGENTHUB_PG_PORT: '15499',
+      COAGENTHUB_PG_USER: 'someone-else',
+      COAGENTHUB_PG_PASSWORD: 'env-supplied-secret',
+      COAGENTHUB_PG_DATABASE: 'otherdb',
+      COAGENTHUB_PG_STORAGE: 'volume',
+    };
+    const paths = resolveDataPaths({ home: root, env });
+    fs.mkdirSync(paths.root, { recursive: true });
+
+    ensureConfigFile(paths, { home: root, env });
+
+    const written = JSON.parse(fs.readFileSync(paths.configFile, 'utf8'));
+    const effective = loadConfig({ home: root, env });
+    for (const field of writtenFields) {
+      assert.equal(
+        String(field.fromFile(written)),
+        String(field.fromEffective(effective)),
+        `落盘的 ${field.path} 与生效值不一致——用户看到的配置与实际运行的不是一回事`,
+      );
+    }
+    // 落盘的每一项都必须在上面那张表里登记过，否则新增字段会漏掉保真校验
+    const declared = new Set(writtenFields.map((f) => f.key));
+    for (const key of Object.keys(written)) {
+      if (key.startsWith('$') || key === 'postgres') continue;
+      assert.ok(declared.has(key), `落盘字段 ${key} 没有登记进保真校验表`);
+    }
+    for (const key of Object.keys(written.postgres)) {
+      assert.ok(declared.has(key), `落盘字段 postgres.${key} 没有登记进保真校验表`);
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('没有环境变量时仍取默认值，且口令是随机生成的而非兜底常量', () => {
+    const root = mkTmp();
+    const env = { COAGENTHUB_HOME: root } as Record<string, string | undefined>;
+    const paths = resolveDataPaths({ home: root, env });
+    fs.mkdirSync(paths.root, { recursive: true });
+
+    ensureConfigFile(paths, { home: root, env });
+
+    const written = JSON.parse(fs.readFileSync(paths.configFile, 'utf8'));
+    assert.equal(written.postgres.containerName, 'coagenthub-postgres');
+    assert.equal(written.port, DEFAULT_PORT);
+    assert.equal(written.postgres.hostPort, DEFAULT_PG_HOST_PORT);
+    assert.notEqual(written.postgres.password, FALLBACK_PG_PASSWORD, '兜底口令全平台相同，绝不能落盘');
+    assert.ok(written.postgres.password.length >= 24);
+    // 落盘之后再读一遍：文件说的与运行时用的必须一致
+    const effective = loadConfig({ home: root, env });
+    assert.equal(effective.postgres.password, written.postgres.password);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('文件里带一句自述，说清"这是生成时的生效值、环境变量仍然优先"', () => {
+    const root = mkTmp();
+    const env = { COAGENTHUB_HOME: root } as Record<string, string | undefined>;
+    const paths = resolveDataPaths({ home: root, env });
+    fs.mkdirSync(paths.root, { recursive: true });
+    ensureConfigFile(paths, { home: root, env });
+    const written = JSON.parse(fs.readFileSync(paths.configFile, 'utf8'));
+    assert.equal(written.$comment, CONFIG_FILE_PROVENANCE);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+});
+
+/**
+ * 幂等的配置文件挡不住"生成之后环境变量又被改了"。这个残余窗口必须被说出来
+ * （25 号票第 5 条：不能让用户看到一个正在被无视的值）。
+ */
+describe('配置文件与生效值的差异要如实告知（25 号票）', () => {
+  const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'coagenthub-test-ovr-'));
+
+  it('环境变量把落盘值盖掉时，逐项报出"文件写的是 A、这次用的是 B"', () => {
+    const root = mkTmp();
+    const cold = { COAGENTHUB_HOME: root } as Record<string, string | undefined>;
+    const paths = resolveDataPaths({ home: root, env: cold });
+    fs.mkdirSync(paths.root, { recursive: true });
+    ensureConfigFile(paths, { home: root, env: cold });
+
+    // 第二次启动时多了两个环境变量
+    const hot = {
+      COAGENTHUB_HOME: root,
+      COAGENTHUB_PG_CONTAINER: 'coagenthub-test-other-pg',
+      COAGENTHUB_LOG_LEVEL: 'debug',
+    } as Record<string, string | undefined>;
+    const config = loadConfig({ home: root, env: hot });
+    const notices = describeConfigOverrides(config);
+
+    assert.deepEqual(notices.map((n) => n.field).sort(), ['logLevel', 'postgres.containerName']);
+    const container = notices.find((n) => n.field === 'postgres.containerName')!;
+    assert.equal(container.envVar, 'COAGENTHUB_PG_CONTAINER');
+    assert.equal(container.fileValue, 'coagenthub-postgres');
+    assert.equal(container.effectiveValue, 'coagenthub-test-other-pg');
+    assert.match(container.notice, /实际使用的是后者/);
+    assert.ok(container.notice.includes(paths.configFile), '要指出是哪个文件，不能写死 ~/.coagenthub');
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('没有覆写时一句话都不说（噪声会让真正的差异被忽略）', () => {
+    const root = mkTmp();
+    const env = { COAGENTHUB_HOME: root } as Record<string, string | undefined>;
+    const paths = resolveDataPaths({ home: root, env });
+    fs.mkdirSync(paths.root, { recursive: true });
+    ensureConfigFile(paths, { home: root, env });
+
+    assert.deepEqual(describeConfigOverrides(loadConfig({ home: root, env })), []);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('口令不进差异表——差异说明要印两个值，而印口令等于把它泄进日志与 daemon.json', () => {
+    const root = mkTmp();
+    const cold = { COAGENTHUB_HOME: root } as Record<string, string | undefined>;
+    const paths = resolveDataPaths({ home: root, env: cold });
+    fs.mkdirSync(paths.root, { recursive: true });
+    ensureConfigFile(paths, { home: root, env: cold });
+
+    const hot = { COAGENTHUB_HOME: root, COAGENTHUB_PG_PASSWORD: 'another-secret' } as Record<
+      string,
+      string | undefined
+    >;
+    assert.deepEqual(describeConfigOverrides(loadConfig({ home: root, env: hot })), []);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+});
+
+/** 错误文案里的配置文件路径必须是真实路径（25 号票顺带统一的那一条）。 */
+describe('错误文案引用真实配置文件路径（25 号票）', () => {
+  it('COAGENTHUB_HOME 改过之后，路径提示跟着改', () => {
+    const root = path.resolve('/tmp/coagenthub-test-home-override');
+    assert.equal(configFilePath({ COAGENTHUB_HOME: root }), path.join(root, 'config.json'));
+  });
+
+  it('Codex 的 Windows 沙箱拒绝文案不再硬编码 ~/.coagenthub', () => {
+    const refusal = windowsSandboxRefusal({ platform: 'win32', windowsSandbox: 'refuse-create' });
+    assert.ok(refusal !== null);
+    assert.ok(!refusal.includes('~/.coagenthub/config.json'), '硬编码路径在 COAGENTHUB_HOME 下就是假话');
+    assert.ok(refusal.includes(configFilePath()));
   });
 });

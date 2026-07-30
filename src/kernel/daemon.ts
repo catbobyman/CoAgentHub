@@ -1,6 +1,12 @@
 import path from 'node:path';
 import pg from 'pg';
-import { ensureConfigFile, persistPgHostPort, type KernelConfig, type PostgresConfig } from '../shared/config.js';
+import {
+  describeConfigOverrides,
+  ensureConfigFile,
+  persistPgHostPort,
+  type KernelConfig,
+  type PostgresConfig,
+} from '../shared/config.js';
 import { ensureDataDirs } from '../shared/paths.js';
 import { ensureKernelToken } from '../shared/kernel-token.js';
 import { createLogger, type Logger } from '../shared/logger.js';
@@ -12,6 +18,9 @@ import { ensurePostgres, postgresStatus } from './docker/postgres.js';
 import { createApiServer, type ApiServer } from './api/server.js';
 import { createAdapterRegistry } from './adapters/registry.js';
 import { AgentSupervisor } from './agents/supervisor.js';
+import { ApprovalService } from './approvals/service.js';
+import { createApprovalGate } from './approvals/gate.js';
+import { MCP_SERVER_NAME } from './mcp/config.js';
 import { AgentMonitor } from './agents/monitor.js';
 import { NOTIFICATION_EVENT_TYPES } from './agents/events.js';
 import { AgentStore } from './agents/store.js';
@@ -151,12 +160,24 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
   const logger = options.logger ?? createLogger({ level: config.logLevel });
 
   ensureDataDirs(config.paths);
-  ensureConfigFile(config.paths);
+  // 传 env 而不是让它退回 process.env：生成配置文件时要取的是**本次生效值**
+  // （25 号票），而"生效值"的定义就来自调用方给的这一份环境（daemon-entry
+  // 与测试给的可能不是 process.env）。两处用不同的 env 就会写出一份与运行时
+  // 不符的配置——正是本票在修的那一类。
+  ensureConfigFile(config.paths, { ...(options.env !== undefined ? { env: options.env } : {}) });
 
   let pgContainer: string | null = null;
   let pgStorage: { mode: 'bind' | 'volume'; source: string } | null = null;
   /** 本次启动里内核替用户做的决定，会写进 daemon.json 并由 CLI 转述 */
   const startupNotices: string[] = [];
+
+  // 配置文件严格幂等（口令必须长期稳定），所以"文件生成于第一次启动、而环境变量
+  // 之后被改了"这个窗口关不掉——只能如实说出来（25 号票第 5 条）。不说的话，
+  // 用户打开配置文件看到的是一个正在被无视的值，而排障时他会照着它去找。
+  for (const override of describeConfigOverrides(config)) {
+    logger.warn(override.notice);
+    startupNotices.push(override.notice);
+  }
 
   // 本地凭据（23 号票）。在最早期就位：REST 面没有它压根起不来（createApiServer
   // 的 auth 是必填），而它的生成不依赖数据库、Docker 或任何网络。
@@ -200,7 +221,12 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       // 原因由这里给——docker 那一层无从知道端口是从哪来的，猜一个说出来就是撒谎。
       ...(portPinnedByEnv
         ? { persistSkipNotice: '端口由环境变量 COAGENTHUB_PG_PORT 钉死，写回配置文件也会被它盖掉' }
-        : { persistHostPort: (port: number) => persistPgHostPort(config.paths, port) }),
+        : {
+            persistHostPort: (port: number) =>
+              persistPgHostPort(config.paths, port, {
+                ...(options.env !== undefined ? { env: options.env } : {}),
+              }),
+          }),
       log: (message) => logger.info(message),
     });
     postgres = result.postgres;
@@ -271,6 +297,34 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     let dynamicSources: DynamicFactSources | null = null;
     const agentStore = new AgentStore(db);
 
+    // 逐操作审批（15 号票；SPEC §2 约束 5）。**必须排在监督者之前**：
+    // 监督者拉进程时要问网关「这次传不传 --permission-prompt-tool」，而 MCP 工具面
+    // 问的是同一个对象——两边各判各的就会出现「传了旗标、工具没注册」的分叉，
+    // 实测形态是 CLI 第一次要审批时那步操作直接失败，且原因看起来与审批毫无关系。
+    const approvalService = new ApprovalService({
+      eventLog,
+      timeoutMs: config.agents.approvalTimeoutMs,
+      onLog: (message) => logger.info(message),
+      onError: (error) => logger.error('逐操作审批出错', error),
+    });
+    const approvalGate = createApprovalGate({
+      policy: config.agents.approvalMode,
+      service: approvalService,
+      // 能力矩阵取自适配器自己的声明，不在这里另抄一份「哪家支持审批」
+      capabilitiesOf: (vendor) => registry.get(vendor).capabilities,
+      // 静态档位与逐操作审批**相乘**才等于"到底有没有人在把关"：
+      // bypass 让 CLI 一次都不问，审批桥于是一次都不会被回调。
+      // 这条矛盾在 loadConfig 里已经启动即报错，这里再传一次是让两个执法点同源。
+      permissionMode: config.agents.permissionMode,
+      serverName: MCP_SERVER_NAME,
+    });
+    if (config.agents.approvalMode !== 'off') {
+      logger.info(
+        `逐操作审批已开启（agents.approvalMode = ${config.agents.approvalMode}，` +
+          `${Math.round(config.agents.approvalTimeoutMs / 60000)} 分钟无人处理按拒绝收口）。`,
+      );
+    }
+
     const supervisor = new AgentSupervisor({
       db,
       eventLog,
@@ -328,6 +382,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         }
         return buildDynamicContext(agent, dynamicSources);
       },
+      approvals: approvalGate,
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('Agent 监督者出错', error),
     });
@@ -464,6 +519,18 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         vendors: registry.vendors(),
         total: (await supervisor.list()).length,
       }),
+      /**
+       * 逐操作审批的当下状态（15 号票）。
+       *
+       * `pending` 必须报出来：每一条挂着的审批都**卡着一个 Agent 的一步操作**，
+       * 而那个 Agent 在任何视图里看起来只是"没动静"——与进程崩溃、与回合卡死
+       * 长得一模一样。`coagent status` 上有这个数字，人才知道该去看收件箱。
+       */
+      approvals: () => ({
+        mode: config.agents.approvalMode,
+        pending: approvalService.pendingCount(),
+        timeoutMs: config.agents.approvalTimeoutMs,
+      }),
       postgres: async () => ({
         container: pgContainer,
         url: externalPostgresUrl ? '(外部 PostgreSQL)' : postgres.displayUrl,
@@ -488,6 +555,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       teamService,
       agentStore,
       managerService,
+      approvalGate,
+      approvalService,
       statusProviders,
       onError: (error) => logger.error('API 内部错误', error),
       onStopRequest: async () => {
@@ -555,6 +624,10 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         await monitor.stop().catch((e) => logger.error('停止内核监控失败', e));
         // Agent 子进程必须在关连接池之前停干净：留下的 CLI 进程会变成孤儿，
         // 而且监督者还在往库里写事件——顺序反了停机会挂住。
+        // 挂着的审批要在停 Agent 之前收口：它们各自卡着一个在飞的 MCP 请求，
+        // 不答复的话那些请求会挂到 HTTP 超时，而 Agent 侧只看到一个含糊的网络错误——
+        // 它无从知道「这一步没被放行」。按拒绝答复则是一句它读得懂的话。
+        await approvalService.shutdown().catch((e) => logger.error('收口逐操作审批失败', e));
         await supervisor.stopAll().catch((e) => logger.error('停止 Agent 进程失败', e));
         await pool.end().catch((e) => logger.error('关闭数据库连接池失败', e));
         clearDaemonState(config.paths);

@@ -403,15 +403,66 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
   // -------------------------------------------------------------------------
 
   addScriptOptions(program.command('say'))
-    .description('给目标发一条消息（agent:<id 或名称> / conversation:<会话 id>）')
-    .argument('<目标>', '形如 agent:worker-1 或 conversation:cnv_007')
+    .description(
+      '给目标发一条消息（agent:<id 或名称> / task:<任务 id> / conversation:<会话 id>）',
+    )
+    .argument('<目标>', '形如 agent:worker-1 / task:tsk_042 / conversation:cnv_007')
     .argument('<消息>', '消息正文')
-    .option('--interrupt', '立即打断当前回合（默认排队，回合结束后注入）；仅对 agent 目标有效')
+    .option('--interrupt', '立即打断当前回合（默认排队，回合结束后注入）；agent 与 task 目标有效')
     .action(async (target: string, text: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const { client } = await connect(out, resolveAutoStart(command));
         const interrupt = Boolean(command.opts().interrupt);
+
+        /**
+         * 人往**任务线程**插话（15 号票；SPEC §7 人类介入原语之首）。
+         *
+         * 与 `say agent:` 的区别不是"少打一个字"：这条消息进任务线程，
+         * 线程上的**每一位**（派单方 + 承接方）都收得到。只对承接方说的话，
+         * 派单方会拿着旧的验收标准去验收，而它完全不知道标准变过。
+         *
+         * 21 号票的设计文档 §6.2 记着一条缺口：v1 没有任何 CLI/REST 能让人往任务
+         * 线程发消息，于是"人发起消息重开因果链"那条内核能力在产品面上没有落点。
+         * 这个分支就是那个落点。
+         */
+        if (target.startsWith('task:')) {
+          const taskId = target.slice('task:'.length);
+          const result = await client.post<{
+            taskId: string;
+            deliveredTo: string[];
+            undelivered: Array<{ agentId: string; reason: string }>;
+            interrupt: boolean;
+          }>(`/api/tasks/${encodeRef(taskId)}/messages`, {
+            text,
+            ...(interrupt ? { interrupt: true } : {}),
+          });
+          printResult(
+            result,
+            () => {
+              const lines: string[] = [];
+              lines.push(
+                result.deliveredTo.length === 0
+                  ? `消息已记进任务 ${result.taskId} 的线程，但这条线程上没有在线的 Agent 成员。`
+                  : `消息已投给任务 ${result.taskId} 线程上的 ${result.deliveredTo.length} 个 Agent` +
+                    `（${result.deliveredTo.join('、')}）。`,
+              );
+              if (result.interrupt) {
+                lines.push('已**打断**它们当前的回合——被打断的那一步没有做完，消息里已经如实告知。');
+              } else {
+                lines.push('按排队语义投递：正在跑回合的成员会在这一回合结束后收到（要立即打断加 --interrupt）。');
+              }
+              // 没投出去的必须逐条说：它与"投出去了还没回"在任何视图里长得一模一样
+              for (const failed of result.undelivered) {
+                lines.push(`⚠ ${failed.agentId} 没收到：${failed.reason}`);
+              }
+              lines.push(`看它们怎么回：coagent watch task:${result.taskId}`);
+              return lines.join('\n');
+            },
+            out,
+          );
+          return EXIT_OK;
+        }
 
         // 人机频道（SPEC §4）：说给会话，由内核转投给线程上的 Agent 参与者。
         // 与 `say agent:` 的区别不只是投给谁——会话消息会留在人机频道的时间流里，
@@ -420,7 +471,10 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
           if (interrupt) {
             throw new CoagentError(
               'invalid_request',
-              '--interrupt 只对 agent 目标有效。会话消息按平台的排队语义投递（SPEC §6）。',
+              '--interrupt 对会话目标无效：人机频道是"说了等回"的形态，' +
+                '打断一个正在组织回答的 Manager 没有意义。' +
+                '要打断某个正在干活的 Agent，用 `coagent say agent:<名称> "…" --interrupt`；' +
+                '要打断一件事上的所有人，用 `coagent say task:<任务 id> "…" --interrupt`。',
             );
           }
           const conversationId = target.slice('conversation:'.length);

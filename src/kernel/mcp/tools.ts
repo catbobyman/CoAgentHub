@@ -1,4 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { APPROVAL_MCP_TOOLS, registerApprovalTool } from './approval-tools.js';
 import { DELEGATOR_MCP_TOOLS, registerDelegatorTools } from './delegator-tools.js';
 import { LEADER_MCP_TOOLS, registerLeaderTools } from './leader-tools.js';
 import { MANAGER_MCP_TOOLS, registerManagerTools } from './manager-tools.js';
@@ -46,6 +47,7 @@ import type { ToolContext } from './tool-kit.js';
  * Leader 与 Manager 共享；本文件的角色划分不因此改变。
  */
 
+export { APPROVAL_MCP_TOOLS, registerApprovalTool } from './approval-tools.js';
 export { WORKER_MCP_TOOLS, ASSIGNEE_MCP_TOOLS, registerWorkerTools } from './worker-tools.js';
 export { DELEGATOR_MCP_TOOLS, registerDelegatorTools } from './delegator-tools.js';
 export { LEADER_MCP_TOOLS, registerLeaderTools } from './leader-tools.js';
@@ -76,6 +78,15 @@ export const MANAGER_ROLE_TOOLS = [
  *
  * 05→06 这一版尤其容易分叉：Leader 的形状从"Manager 的子集"变成了"另一种形状"
  * （多了承接方那一对），靠两个布尔集合判断已经表达不了它。
+ *
+ * ## 审批桥（15 号票）不按角色分，所以它不进这张表
+ *
+ * `approvalBridge` 打开时，工具面上会多出 {@link APPROVAL_MCP_TOOLS}。它**不属于
+ * 这张分权表**——表说的是"这个角色能对平台做什么"，而审批桥是 CLI 自己
+ * 在需要授权时回调的通道，是限制 Agent 的装置而不是它的职权（见 approval-tools.ts）。
+ * 它出不出现只取决于平台策略与这家 CLI 的能力，与 worker / leader / manager 无关，
+ * 所以刻意做成一个正交的开关（`toolsForRole` 的 options 参数、
+ * `registerToolsForRole` 里表分发之前的那一行）而不是往三份名单里各塞一遍。
  */
 const ROLE_TOOLING: ReadonlyMap<
   string,
@@ -99,11 +110,21 @@ function registerManagerRoleTools(server: McpServer, ctx: ToolContext): void {
 const FALLBACK_TOOLING = ROLE_TOOLING.get('worker')!;
 
 /** 某个角色能看到的工具全集。测试据此钉住分权边界（逐一断言，不抽查）。 */
-export function toolsForRole(role: string): readonly string[] {
-  return (ROLE_TOOLING.get(role) ?? FALLBACK_TOOLING).tools;
+export function toolsForRole(
+  role: string,
+  options: { approvalBridge?: boolean } = {},
+): readonly string[] {
+  const base = (ROLE_TOOLING.get(role) ?? FALLBACK_TOOLING).tools;
+  return options.approvalBridge === true ? [...base, ...APPROVAL_MCP_TOOLS] : base;
 }
 
-/** 按角色注册工具。与 {@link toolsForRole} 共用同一张表（分叉由测试兜住，见上）。 */
+/**
+ * 按角色注册工具。与 {@link toolsForRole} 共用同一张表（分叉由测试兜住，见上）。
+ *
+ * 审批桥的开关不在这里判——`ctx.approvals` 是不是 null 由 approvals/gate.ts 决定，
+ * 这里只照着它做（{@link registerApprovalTool} 收到 null 直接返回）。
+ */
 export function registerToolsForRole(server: McpServer, ctx: ToolContext): void {
+  registerApprovalTool(server, ctx);
   (ROLE_TOOLING.get(ctx.agent.role) ?? FALLBACK_TOOLING).register(server, ctx);
 }

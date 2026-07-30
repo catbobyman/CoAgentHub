@@ -270,8 +270,16 @@ export interface PermissionPolicy {
   allowedTools?: string[];
   disallowedTools?: string[];
   /**
-   * 逐操作审批工具（MCP 工具名）。仅当 capabilities.perOperationApproval 为 true 时有效；
-   * 适配器在不支持时必须**显式忽略并报告**，不许假装生效（15 号票接入）。
+   * 逐操作审批工具（MCP 工具名，形如 `mcp__coagenthub__approval_prompt`）。
+   *
+   * **只有 `capabilities.perOperationApproval === true` 的适配器才允许收到它。**
+   * 不支持的一家收到它必须**抛错**（15 号票裁决，见 codex/adapter.ts 的第二个
+   * 执法点）——早先的处置是"忽略并报告一条事件"，而那不够：一个以为自己开了
+   * 逐操作审批、实际跑在无审批状态下的 Worker，是本项目所有失败形态里代价最高的
+   * 一种，且唯一的告知是一条无人值守时没人会看的事件。
+   *
+   * 该不该给这个字段，判据只有一处：`kernel/adapters/approval.ts` 的
+   * `decideApprovalTool`。监督者与适配器两个执法点都只调它，谁都不许另写条件。
    */
   approvalTool?: string;
 }

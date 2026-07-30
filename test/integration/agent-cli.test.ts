@@ -210,11 +210,29 @@ ${created.stdout}`);
     assert.ok(!/at .*\.ts:\d+/.test(result.stderr), '不应打印堆栈');
   });
 
+  /**
+   * 15 号票起 `task:` 成了 `say` 的合法目标（人往任务线程插话），所以它不再是
+   * "写错了前缀"。这条用例改成钉住**仍然不支持**的那一类前缀。
+   *
+   * 换成 `project:`：项目上没有"对着它说话"的语义（项目活动流是投影，不是线程），
+   * 而人最可能顺手试的正是它。静默当成 Agent 名称的后果是一条投给不存在对象的消息，
+   * 而 CLI 会说"发出去了"。
+   */
   it('目标类型写错报用法错误，不静默当成名称', async () => {
     await runCli(['daemon', 'start']);
-    const result = await runCli(['say', 'task:tsk_1', 'hi']);
+    const result = await runCli(['say', 'project:prj_1', 'hi']);
     assert.equal(result.code, 2, '参数不合法应为退出码 2');
     assert.match(result.stdout + result.stderr, /只接受 agent 目标/);
+  });
+
+  /**
+   * 而 `task:` 现在是合法目标——写对了前缀、对象不存在，那是 not_found（退出码 3），
+   * 不是用法错误。两者必须分得开：脚本靠退出码区分"我命令敲错了"与"那个任务没了"。
+   */
+  it('task: 目标合法，对象不存在时报 not_found（退出码 3）而不是用法错误', async () => {
+    await runCli(['daemon', 'start']);
+    const result = await runCli(['say', 'task:tsk_nope', 'hi']);
+    assert.equal(result.code, 3, `实得退出码 ${result.code}：${result.stderr}`);
   });
 
   it('--json 时 stdout 是纯 JSON（进度提示不污染管道）', async () => {

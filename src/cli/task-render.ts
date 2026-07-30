@@ -6,6 +6,7 @@ import {
   TASK_EVENT_TYPES,
 } from '../kernel/tasks/events.js';
 import { INBOX_RESOLVED_EVENT_TYPE } from '../kernel/inbox/projection.js';
+import { APPROVAL_EVENT_TYPES } from '../kernel/approvals/service.js';
 import { agentIdOfActor } from '../kernel/events/types.js';
 
 /**
@@ -156,6 +157,11 @@ const INBOX_TYPE_LABEL: Record<string, string> = {
   [NOTIFICATION_TASK_EVENT_TYPES.blocked]: '任务阻塞',
   [NOTIFICATION_TASK_EVENT_TYPES.reviewUndeliverable]: '没人在验收',
   'notification.agent.failed': 'Agent 异常',
+  'notification.agent.human_requested': 'Agent 问你',
+  // 15 号票：这一条与别的待办有个硬差别——**有个操作正卡在那里等你**，
+  // 而且会超时。标签要能一眼看出这一点，否则它混在"待验收"里排队等着，
+  // 人不会知道自己每晚一分钟就多卡一分钟。
+  [APPROVAL_EVENT_TYPES.requested]: '等你审批（操作挂起中）',
 };
 
 export const inboxTypeLabel = (type: string): string => INBOX_TYPE_LABEL[type] ?? type;
@@ -219,7 +225,12 @@ export function renderTaskEventLine(event: KernelEvent): string | null {
         `${payload.summary ? ` —— ${clip(str(payload.summary), 200)}` : ''}`
       );
     case TASK_EVENT_TYPES.message:
-      return `${head} 线程消息：${clip(str(payload.text))}`;
+      // 人插话与 Agent 的进度播报必须一眼分辨（15 号票）：混成同一句"线程消息"的话，
+      // 人回看时分不清哪句是自己说的，而"是不是人下过指令"恰恰是排查跑偏时的第一个问题。
+      // 打断更要标出来——被打断的那一回合是半途停下的，读日志的人得知道那个断点在哪。
+      return payload.kind === 'human'
+        ? `${head} 你插话${payload.interrupt === true ? '（已打断当前回合）' : ''}：${clip(str(payload.text))}`
+        : `${head} 线程消息：${clip(str(payload.text))}`;
     case TASK_EVENT_TYPES.reviewRequested:
       return payload.delivered === false
         ? `${head} 验收请求投递失败（${str(payload.reason)}）——当前没人在验收这个任务`

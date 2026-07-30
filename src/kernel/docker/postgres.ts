@@ -18,6 +18,7 @@ import {
   type ResolvedPgStorage,
 } from '../../shared/config.js';
 import { CoagentError } from '../../shared/errors.js';
+import { configFilePath } from '../../shared/paths.js';
 
 /** PostgreSQL 官方镜像固定的数据目录。 */
 const CONTAINER_DATA_DIR = '/var/lib/postgresql/data';
@@ -689,7 +690,7 @@ function translateCreateFailure(
       `内核启动前已探测过这个端口，说明它是在探测之后、容器创建之前被占走或被系统保留的。\n` +
       `处理办法：\n` +
       `  1. 直接重试一次 \`coagent daemon start\`——内核会重新探测并自动避让；\n` +
-      `  2. 想固定用某个端口，就把它写进 ${configFile ?? '~/.coagenthub/config.json'} 的 \`postgres.hostPort\`；\n` +
+      `  2. 想固定用某个端口，就把它写进 ${configFile ?? configFilePath()} 的 \`postgres.hostPort\`；\n` +
       `  3. Windows 上：${WINDOWS_PORT_TROUBLESHOOTING}`,
     {
       details: { containerName: pg.containerName, hostPort: pg.hostPort, reason: 'pg_port_bind_failed' },
@@ -712,9 +713,9 @@ export function passwordMismatchError(pg: PostgresConfig): CoagentError {
   return new CoagentError(
     'precondition_failed',
     `PostgreSQL 容器 ${pg.containerName} 拒绝了当前口令。\n` +
-      `容器的口令在首次初始化时就固定在数据卷里了，而 ~/.coagenthub/config.json 里的口令与之不符` +
+      `容器的口令在首次初始化时就固定在数据卷里了，而 ${configFilePath()} 里的口令与之不符` +
       `（常见于配置文件被删除或重新生成过）。二选一：\n` +
-      `  1. 想保留库里已有数据：把容器初始化时用的口令填回 config.json 的 postgres.password；\n` +
+      `  1. 想保留库里已有数据：把容器初始化时用的口令填回该文件的 postgres.password；\n` +
       `  2. 数据可以不要：\`docker rm -f ${pg.containerName}\` 删掉容器，并清空数据目录后重新启动，` +
       `内核会用当前配置重新初始化。`,
     { details: { reason: 'pg_password_mismatch', containerName: pg.containerName } },

@@ -416,6 +416,25 @@ export const inboxRejectSchema = z.strictObject({
 });
 
 /**
+ * 人往任务线程插话（15 号票；SPEC §7 人类介入原语之首）。
+ *
+ * 与 {@link conversationMessageSchema} 分开而不是共用：这一条多一个 `interrupt`，
+ * 而人机频道那条**刻意没有**——会话是"说了等回"的形态，打断一个正在组织回答的
+ * Manager 没有意义。共用一个 schema 就等于让 `--interrupt` 在会话上被静默忽略。
+ */
+export const taskMessageSchema = z.strictObject({
+  text: z.string().min(1).max(200_000),
+  /**
+   * 立即打断收件人当前的回合（SPEC §6：人可打断，Agent 间永不互相打断）。
+   * 默认排队——回合结束后按"历史区 + 当前消息"注入。
+   */
+  interrupt: z.boolean().optional(),
+  /** 谁说的，默认 human。传 `agent:<id>` 会被内核拒绝：Agent 有自己的通道。 */
+  actor: z.string().min(1).max(200).optional(),
+  idempotencyKey: z.string().min(1).max(200).nullish(),
+});
+
+/**
  * 撤单（SPEC §7 的人类介入原语）。
  *
  * reason 必填：撤单是终态且不可恢复，事后只有这句话能解释"这活为什么没了"。

@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import { CoagentError } from './errors.js';
+// 只取判据函数。方向上 shared 不依赖 kernel，所以 ApprovalPolicy 这个**类型**定义在
+// 本文件、判据这段**逻辑**留在 adapters（那里才认识 AdapterCapabilities 与 PermissionPolicy）。
+// 判据只写一份是硬要求：配置层再抄一遍"哪些档位会架空审批"，两处迟早给出不同答案，
+// 而不一致的那一边会静静地放行。
+import { approvalModeConflict } from '../kernel/adapters/approval.js';
 import { resolveDataPaths, ensureDataDirs, type DataPaths } from './paths.js';
 
 /** 内核默认监听端口。改动会破坏已有 CLI/GUI 书签，只在 major 版本改。 */
@@ -40,6 +45,24 @@ export const DEFAULT_PG_VOLUME = 'coagenthub-pgdata';
 export const FALLBACK_PG_PASSWORD = 'coagenthub-bootstrap';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+/**
+ * 平台级的逐操作审批策略（15 号票；SPEC §2 约束 5）。
+ *
+ * 类型定在 shared 而不是 adapters，只为了守住依赖方向：判据函数在
+ * `kernel/adapters/approval.ts`（那里才认识 AdapterCapabilities），而配置层
+ * 不该反向依赖内核。三档的完整语义与取舍写在那个文件里，改之前先读它。
+ *
+ * - `off`（默认）：谁都不接逐操作审批，一律走静态策略 {@link AgentsConfig.permissionMode}。
+ * - `required`：所有 Agent 都必须逐操作审批；不支持的厂商**拒绝拉起**。
+ * - `where-supported`：支持的厂商开审批，不支持的显式降级并留下事件。
+ *
+ * 形状刻意与 `agents.vendors.codex.windowsSandbox` 对齐——那也是一个"某家 CLI
+ * 没有这个能力时怎么办"的开关，两处同形状，用户学一次就够。
+ */
+export type ApprovalPolicy = 'off' | 'required' | 'where-supported';
+
+export const APPROVAL_POLICIES: readonly ApprovalPolicy[] = ['off', 'required', 'where-supported'];
 /** PG 数据卷策略：auto 按平台自动决定，bind 用宿主目录，volume 用 Docker 具名卷。 */
 export type PgStorageMode = 'auto' | 'bind' | 'volume';
 
@@ -169,9 +192,40 @@ export interface AgentsConfig {
    *
    * 默认 accept-edits 而不是 bypass：Worker 要能自己写文件才干得成活，
    * 但"全放行"意味着任意 shell 命令无审批执行，不该是零配置默认值。
-   * 逐操作审批（仅 Claude Code 支持，SPEC §2 约束 5）由 15 号票接入。
+   *
+   * ## 与 {@link AgentsConfig.approvalMode} 是两个维度，别混
+   *
+   * 这一项说的是"文件编辑要不要我点头"（静态策略，三家 CLI 都有）；
+   * `approvalMode` 说的是"危险操作要不要**人**点头"（运行中回调，只有 Claude Code 有）。
+   *
+   * **实测（真 Claude Code，15 号票）**：`--permission-prompt-tool` 只在 CLI 本来就
+   * 要为某个工具求授权时才被回调。也就是说这一档设成 `bypass` 时，CLI 什么都不问，
+   * 逐操作审批**一次都不会触发**——两项配置合起来才决定"到底有没有人在把关"。
+   * 平台目前**不做**这条交叉校验（`approvalMode: required` + `permissionMode: bypass`
+   * 不报错），因为 bypass 是用户显式选的"我不要审批"，而 required 说的是"支持审批的
+   * 厂商都要接上桥"——两句话都成立，只是合起来没有实际拦截。这一点写进了协议层
+   * 提示词，也记在这里，别当成漏检。
    */
   permissionMode: 'default' | 'accept-edits' | 'plan' | 'bypass';
+  /**
+   * 逐操作审批策略（15 号票；SPEC §2 约束 5）。三档的语义、以及为什么默认关着，
+   * 见 kernel/adapters/approval.ts 的 {@link ApprovalPolicy}。
+   *
+   * 与 `permissionMode` 是**两个维度**，别把它们合成一个：前者说"文件编辑要不要
+   * 我点头"（静态策略，三家都有），后者说"危险操作要不要**人**点头"
+   * （运行中回调，只有 Claude Code 有）。合成一个的直接后果是 `bypass` 档会
+   * 顺手把人的审批也绕过去。
+   */
+  approvalMode: ApprovalPolicy;
+  /**
+   * 一条审批请求多久没人处理就按**拒绝**收口，默认 30 分钟。
+   *
+   * 必须有上限：没有超时的话，一次没人处理的审批会把那个 Agent 的这一步操作
+   * 永久挂住，而症状是"Worker 不动了"——与进程崩溃、与回合卡死长得一模一样。
+   * 到点按拒绝而不是放行：无人值守时把危险操作默认放行，正是逐操作审批要防的
+   * 那件事。0 = 不超时（不推荐，理由同上）。
+   */
+  approvalTimeoutMs: number;
   vendors: {
     claudeCode: VendorCliConfig;
     codex: CodexVendorConfig;
@@ -388,6 +442,33 @@ function loadAgentsConfig(
     'COAGENTHUB_CLAUDE_COMMAND_ARGS',
   );
 
+  const approvalMode = (env.COAGENTHUB_AGENT_APPROVAL_MODE ??
+    file.approvalMode ??
+    'off') as ApprovalPolicy;
+  if (!APPROVAL_POLICIES.includes(approvalMode)) {
+    throw new CoagentError(
+      'invalid_request',
+      `agents.approvalMode 只能是 ${APPROVAL_POLICIES.join(' / ')}，实得 "${approvalMode}"。` +
+        `（off = 不接逐操作审批；required = 所有 Agent 都要，不支持的厂商拒绝拉起；` +
+        `where-supported = 支持的开、不支持的显式降级。）`,
+      { details: { approvalMode } },
+    );
+  }
+
+  // 跨字段不变量：要了逐操作审批，就不能同时用一个会把它架空的静态档位。
+  //
+  // 与 loadLoopGuardConfig 里那条 `maxNoProgressMessages > maxChainDepth` 同款处置
+  // ——**启动即报错，不接受一份自相矛盾的配置**。原因是这条矛盾没有任何运行时症状：
+  // 用户配了"每步都要我点头"，收件箱里却永远是空的，而"没人给我发审批"与
+  // "Agent 今天没干危险的事"长得一模一样。判据不在这里现写，调 adapters/approval.ts
+  // 那一份——两个执法点（监督者、适配器）用的是同一个函数。
+  const conflict = approvalModeConflict({ policy: approvalMode, permissionMode });
+  if (conflict.refusal !== null) {
+    throw new CoagentError('invalid_request', conflict.refusal, {
+      details: { approvalMode, permissionMode },
+    });
+  }
+
   const windowsSandbox = (env.COAGENTHUB_CODEX_WINDOWS_SANDBOX ??
     codex.windowsSandbox ??
     'refuse-create') as CodexVendorConfig['windowsSandbox'];
@@ -433,6 +514,12 @@ function loadAgentsConfig(
     maxNudges: parseCount(env.COAGENTHUB_TASK_MAX_NUDGES ?? file.maxNudges, 2, 'agents.maxNudges'),
     ...loadLoopGuardConfig(file, env),
     permissionMode,
+    approvalMode,
+    approvalTimeoutMs: parseCount(
+      env.COAGENTHUB_AGENT_APPROVAL_TIMEOUT_MS ?? file.approvalTimeoutMs,
+      30 * 60_000,
+      'agents.approvalTimeoutMs',
+    ),
     vendors: {
       claudeCode: {
         command: env.COAGENTHUB_CLAUDE_COMMAND ?? claude.command ?? 'claude',
@@ -576,9 +663,15 @@ export function withPgHostPort(pg: PostgresConfig, hostPort: number): PostgresCo
  * **只动 postgres.hostPort 一个字段**：口令尤其不能碰（它在容器 initdb 时被烤进
  * 数据卷，改了就永远连不上已有容器，见 bootstrapConfig 的说明）。
  */
-export function persistPgHostPort(paths: DataPaths, hostPort: number): void {
+export function persistPgHostPort(
+  paths: DataPaths,
+  hostPort: number,
+  options: LoadConfigOptions = {},
+): void {
   fs.mkdirSync(paths.root, { recursive: true });
-  ensureConfigFile(paths);
+  // 透传 env：配置文件可能在这一步才被创建（避让发生在冷启动的第一秒），
+  // 而"生成时取生效值"这条纪律不能因为入口不同就失效（25 号票）。
+  ensureConfigFile(paths, options);
 
   const raw = readFileOrNull(paths.configFile);
   let file: Record<string, any> = {};
@@ -604,30 +697,87 @@ export function persistPgHostPort(paths: DataPaths, hostPort: number): void {
 }
 
 /**
+ * 生成配置文件时写进去的那句自述。
+ *
+ * JSON 没有注释，而"这份文件是怎么来的、还会不会被环境变量盖掉"必须让打开它的人
+ * 当场看见——25 号票的整张票就是在修"文件说的与实际跑的不是一回事"。
+ */
+export const CONFIG_FILE_PROVENANCE =
+  '本文件由 CoAgenthub 在首次启动时生成，各项取的是**当时的生效值**（含环境变量覆写），' +
+  '因此环境变量在首次启动时给的值会被固化在这里，之后不设那些变量也能复现同一套配置。' +
+  '运行时优先级仍然是：环境变量 > 本文件 > 内置默认；若你之后改了环境变量，' +
+  '启动日志会明确列出"本文件写的是 A、这次实际用的是 B"。';
+
+/**
  * 首次启动时生成 ~/.coagenthub/config.json。
  *
- * 关键点是 PG 口令：必须一次生成、长期稳定——容器初始化时把口令烤进了数据卷，
- * 之后每次连接都得用同一个。所以这里严格幂等，已存在就原样不动。
+ * ## 落盘一律取生效值（25 号票）
+ *
+ * 早先这里写的是一组**内置默认值常量**，与运行时实际使用的值毫无关系。于是拿
+ * `COAGENTHUB_PG_CONTAINER` 做冷启动时，容器按覆写值创建、而落盘那份写着
+ * `coagenthub-postgres`——用户打开配置文件看到的和平台实际在跑的不是一回事。
+ * 那不是 `containerName` 一项的问题：本文件生成的**十项全部**如此
+ * （host / port / logLevel / postgres 的 containerName·image·hostPort·user·
+ * password·database·storage），每一项在 {@link loadConfig} 里都有对应的环境变量。
+ *
+ * 修法不是把十条 `env.X ?? 默认` 再抄一遍——抄一遍就意味着将来加配置项时有两处要改，
+ * 而漏改的症状正是本票在修的那一种。所以这里**直接调 {@link loadConfig} 求生效值**
+ * （`readFile: () => null` 表示"当作配置文件还不存在"），优先级实现从此只有一份。
+ *
+ * ## 环境变量覆写"固化"进配置文件——这是显式选择，别改回去
+ *
+ * 票面允许"固化"与"不固化"两种语义，这里选**固化**，理由是不对称的失败代价：
+ *   - `postgres.password` 在容器 initdb 时被烤进数据卷、`containerName` 是那个容器的
+ *     身份。首次启动用环境变量覆写过它们之后，若落盘写的是默认值，**下一次不带环境
+ *     变量启动就会连不上（口令不符）或连到一个空的新容器（容器名不符）**——用户的
+ *     数据看起来"不见了"，而配置文件长得完全正常。
+ *   - 反过来"固化"的代价只是：临时性丢失（那次覆写变成了长期配置）。而它是**可见
+ *     且可改**的——值就明明白白写在文件里，删掉那一行即可回到默认。
+ * 一句话：固化会让人多改一行配置，不固化会让人丢数据。
+ *
+ * ## 只写"写了就必须准"的那些项
+ *
+ * 本函数刻意**不**把 `agents.*` 与 `postgres.volumeName` 写出来。缺字段不是撒谎
+ * ——它表示"这一项跟随内核默认值"，将来默认值变好了用户自动跟随；而写出来的每一项
+ * 都是一句断言，断言就必须等于生效值。新增落盘字段时请守住这条：
+ * **要么别写，要么写生效值。**
+ *
+ * ## 严格幂等
+ *
+ * 已存在就原样不动（口令一旦生成必须长期稳定）。因此"文件写于第一次启动、而环境
+ * 变量之后被改了"这个残余窗口由 {@link describeConfigOverrides} 在每次启动时报出来，
+ * 而不是靠反复重写文件——重写会把口令与用户的手工修改一起冲掉。
  */
-export function ensureConfigFile(paths: DataPaths): void {
+export function ensureConfigFile(paths: DataPaths, options: LoadConfigOptions = {}): void {
   if (fs.existsSync(paths.configFile)) return;
   fs.mkdirSync(paths.root, { recursive: true });
 
+  const env = options.env ?? process.env;
+  // 生效值的唯一来源：与运行时同一个 loadConfig，只是把配置文件当作还不存在。
+  // 这样"环境变量 > 配置文件 > 默认"这条优先级在全仓库只有一份实现。
+  const effective = loadConfig({ ...options, env, readFile: () => null });
+
   const initial = {
     $schema: 'https://coagenthub.dev/config.schema.json',
-    host: '127.0.0.1',
-    port: DEFAULT_PORT,
-    logLevel: 'info',
+    $comment: CONFIG_FILE_PROVENANCE,
+    host: effective.host,
+    port: effective.port,
+    logLevel: effective.logLevel,
     postgres: {
-      containerName: DEFAULT_PG_CONTAINER,
-      image: DEFAULT_PG_IMAGE,
-      hostPort: DEFAULT_PG_HOST_PORT,
-      user: 'coagent',
-      password: randomBytes(18).toString('base64url'),
-      database: 'coagenthub',
+      containerName: effective.postgres.containerName,
+      image: effective.postgres.image,
+      hostPort: effective.postgres.hostPort,
+      user: effective.postgres.user,
+      // 口令是唯一不能从 effective 里取的一项：配置文件不存在时 loadConfig 会退回
+      // FALLBACK_PG_PASSWORD（一个全平台相同的公开常量），把它落盘等于给每台机器
+      // 配同一个口令。没有环境变量覆写时必须现生成一个随机口令。
+      // 判据与 loadConfig 里那一行**逐字相同**（`env.X ?? …`），所以"设了空串"
+      // 这种边角情形两边也不会分叉。
+      password: env.COAGENTHUB_PG_PASSWORD ?? randomBytes(18).toString('base64url'),
+      database: effective.postgres.database,
       // auto: 各平台一律落 ~/.coagenthub/pgdata（见 resolvePgStorage）。
       // 可改为 "bind" / "volume" 强制。
-      storage: 'auto',
+      storage: effective.postgres.storage,
     },
   };
   // wx: 并发首次启动时只有一个赢家，另一个拿到 EEXIST 视为已就绪
@@ -636,6 +786,86 @@ export function ensureConfigFile(paths: DataPaths): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }
+}
+
+/** 一项"配置文件写着 A、这次实际用 B"的差异。 */
+export interface ConfigOverrideNotice {
+  /** 配置文件里的字段路径，如 `postgres.containerName` */
+  field: string;
+  /** 造成差异的环境变量名 */
+  envVar: string;
+  /** 配置文件里写的值 */
+  fileValue: string;
+  /** 这次实际生效的值 */
+  effectiveValue: string;
+  /** 给人看的一句话，直接进启动通知 */
+  notice: string;
+}
+
+/**
+ * 每一项落盘配置与本次生效值的对照表（25 号票的第二半）。
+ *
+ * {@link ensureConfigFile} 保证**生成那一刻**文件等于生效值，但文件严格幂等、
+ * 而环境变量是会变的：用户第二天加了个 `COAGENTHUB_PG_CONTAINER`，文件里那行就
+ * 立刻变成一句假话，且平台此前一声不吭。票面第 5 条要的正是"不能让他看到一个
+ * 正在被无视的值"——这里把差异如实报出来，由 daemon 打进启动通知（与 22 号票
+ * "端口自动避让必须写回并明确告知"同一条纪律）。
+ *
+ * 只比对**文件里真的写了**的字段：没写的项本来就没做任何断言，不构成"看到假值"。
+ */
+export function describeConfigOverrides(
+  config: KernelConfig,
+  options: { readFile?: (path: string) => string | null } = {},
+): ConfigOverrideNotice[] {
+  const read = options.readFile ?? readFileOrNull;
+  const raw = read(config.paths.configFile);
+  if (raw === null || raw.trim() === '') return [];
+  let file: Record<string, any>;
+  try {
+    file = JSON.parse(raw);
+  } catch {
+    // 解析失败自有 loadConfig 报错，这里不重复；本函数是纯粹的告知路径。
+    return [];
+  }
+  const pg = (file.postgres ?? {}) as Record<string, any>;
+
+  // 一张表，四列：字段路径 / 环境变量 / 文件里的值 / 生效值。
+  // 新增落盘字段时请同时加在这里——漏加的后果是那一项的覆写不再被告知。
+  const fields: Array<{ field: string; envVar: string; fileValue: unknown; effective: unknown }> = [
+    { field: 'host', envVar: 'COAGENTHUB_HOST', fileValue: file.host, effective: config.host },
+    { field: 'port', envVar: 'COAGENTHUB_PORT', fileValue: file.port, effective: config.port },
+    { field: 'logLevel', envVar: 'COAGENTHUB_LOG_LEVEL', fileValue: file.logLevel, effective: config.logLevel },
+    { field: 'postgres.containerName', envVar: 'COAGENTHUB_PG_CONTAINER', fileValue: pg.containerName, effective: config.postgres.containerName },
+    { field: 'postgres.image', envVar: 'COAGENTHUB_PG_IMAGE', fileValue: pg.image, effective: config.postgres.image },
+    { field: 'postgres.hostPort', envVar: 'COAGENTHUB_PG_PORT', fileValue: pg.hostPort, effective: config.postgres.hostPort },
+    { field: 'postgres.user', envVar: 'COAGENTHUB_PG_USER', fileValue: pg.user, effective: config.postgres.user },
+    { field: 'postgres.database', envVar: 'COAGENTHUB_PG_DATABASE', fileValue: pg.database, effective: config.postgres.database },
+    { field: 'postgres.storage', envVar: 'COAGENTHUB_PG_STORAGE', fileValue: pg.storage, effective: config.postgres.storage },
+    // 口令刻意**不进这张表**：差异说明要把两个值都印出来，而把口令印进启动日志
+    // 与 daemon.json 就是把它泄漏给每一个能读日志的人。口令不符另有专门的诊断
+    // （见 docker/postgres.ts 的 initdb 口令不符提示），那条不印明文。
+  ];
+
+  const notices: ConfigOverrideNotice[] = [];
+  for (const entry of fields) {
+    if (entry.fileValue === undefined || entry.fileValue === null) continue;
+    if (String(entry.fileValue) === String(entry.effective)) continue;
+    const fileValue = String(entry.fileValue);
+    const effectiveValue = String(entry.effective);
+    notices.push({
+      field: entry.field,
+      envVar: entry.envVar,
+      fileValue,
+      effectiveValue,
+      notice:
+        `配置文件 ${config.paths.configFile} 里 ${entry.field} 写的是 "${fileValue}"，` +
+        `但环境变量 ${entry.envVar} 把它覆写成了 "${effectiveValue}"，本次实际使用的是后者。` +
+        `要让配置文件重新说真话，把该字段改成 "${effectiveValue}"，或取消这个环境变量。`,
+    });
+  }
+  // 刻意不收 env 参数：比对的是"文件写的"与"这次生效的"，而生效值已经在 config 里
+  // 了——再收一份 env 只会制造"传进来的 env 与算出 config 的那份不是同一个"的机会。
+  return notices;
 }
 
 /**
@@ -654,7 +884,7 @@ export function bootstrapConfig(options: LoadConfigOptions = {}): KernelConfig {
   const paths = resolveDataPaths({ home, env });
 
   ensureDataDirs(paths);
-  ensureConfigFile(paths);
+  ensureConfigFile(paths, options);
 
   return loadConfig(options);
 }

@@ -94,6 +94,25 @@ export function resolveDataPaths(options: ResolveDataPathsOptions = {}): DataPat
   };
 }
 
+/**
+ * 主配置文件的**真实**路径，供错误文案引用（25 号票）。
+ *
+ * 存在的理由：`~/.coagenthub/config.json` 这串字面量此前被硬编码在若干条错误文案里
+ * （两家适配器的安装提示、Codex 的 Windows 沙箱拒绝文案、API 端口占用提示、
+ * docker 那两处的 `?? '~/.coagenthub/config.json'` 兜底）。`COAGENTHUB_HOME` 一改，
+ * 这些话就全是假的——而它们恰恰是"照着做就能修好"的操作指引，指错文件的代价是
+ * 用户改了一个根本没人读的文件，然后以为平台坏了。
+ *
+ * `docker/host-port.ts` 那边早就是把真实路径传进来的；本函数把另一半也统一过来，
+ * 从此**同一个仓库里不再并存两种做法**。
+ *
+ * 刻意做成函数而不是常量：`COAGENTHUB_HOME` 在测试与多 workspace 场景下是运行时
+ * 才确定的，模块加载时求值会把第一次读到的值冻死。
+ */
+export function configFilePath(env: Record<string, string | undefined> = process.env): string {
+  return resolveDataPaths({ env }).configFile;
+}
+
 /** 幂等地创建数据目录骨架。 */
 export function ensureDataDirs(paths: DataPaths): void {
   for (const dir of [

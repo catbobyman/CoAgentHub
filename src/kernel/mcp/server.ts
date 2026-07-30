@@ -11,6 +11,7 @@ import type { TeamAssetService } from '../teams/service.js';
 import { MCP_ROUTE_PREFIX, MCP_SERVER_NAME } from './config.js';
 import { registerToolsForRole } from './tools.js';
 import type { AgentLifecyclePort } from './manager-tools.js';
+import type { ApprovalGate } from '../approvals/gate.js';
 
 /**
  * 内核 MCP server（SPEC §10、§11：MCP server 与 REST/WS 同进程）。
@@ -42,6 +43,14 @@ export interface McpRoutesOptions {
   /** Manager 的 spawn_worker 按模板实例化 Worker 落在它上（05 号票） */
   teamService: TeamAssetService;
   agentStore: AgentStore;
+  /**
+   * 逐操作审批网关（15 号票）。给了才可能在工具面上挂审批桥。
+   *
+   * 不给 = 平台没有逐操作审批这回事。这与 `approvalMode: 'off'` 的效果相同，
+   * 而且**不会造成"传了旗标却没有工具"的分叉**——监督者问的是同一个网关对象，
+   * 网关不在时它同样不会给 CLI 传 `--permission-prompt-tool`（见 approvals/gate.ts）。
+   */
+  approvals?: ApprovalGate;
   onError?: (error: unknown) => void;
 }
 
@@ -82,6 +91,10 @@ async function handleMcpRequest(
     spaceService: options.spaceService,
     lifecycle: options.lifecycle,
     teams: options.teamService,
+    // 审批桥挂不挂由网关判（判据与监督者传不传旗标的那一处是同一个函数）。
+    // `?? null` 只表达"平台没装审批这回事"，不是一个可以忘的默认值——
+    // 忘了装的后果与 approvalMode: 'off' 完全相同，而监督者也不会传旗标。
+    approvals: options.approvals?.portFor(agent.vendor) ?? null,
   });
 
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
