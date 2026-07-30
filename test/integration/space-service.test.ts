@@ -473,6 +473,53 @@ describe('可达性：一条规则替掉三段特判（21 号票的入口）', (
   });
 });
 
+describe('名称是便利别名：查询与移除也要收敛成规范 id（运行时观察抓到的回归）', () => {
+  it('用名称问可达性给出与用 id 相同的答案，而不是静默答"不可达"', async () => {
+    const alice = await env.createAgent({ name: 'alice' });
+    const bob = await env.createAgent({ name: 'bob' });
+    await env.spaceService.createConversationSpace({
+      title: '小队',
+      createdBy: 'human',
+      members: [
+        { type: 'agent', id: alice.id },
+        { type: 'agent', id: bob.id },
+      ],
+    });
+    const byName = await env.spaceService.reachabilityBetween({
+      from: { type: 'agent', id: 'alice' },
+      to: { type: 'agent', id: 'bob' },
+    });
+    assert.ok(byName.reachable, '名称必须解析成 id 再查，否则答案是静默错误的');
+  });
+
+  it('问一个不存在的 Agent 可不可达，回答是"没这个人"而不是"不可达"', async () => {
+    const alice = await env.createAgent({ name: 'alice' });
+    await assert.rejects(
+      env.spaceService.reachabilityBetween({
+        from: { type: 'agent', id: alice.id },
+        to: { type: 'agent', id: 'agt_nope' },
+      }),
+      (error: unknown) => (error as CoagentError).code === 'agent_not_found',
+    );
+  });
+
+  it('用名称移除成员真的移除，而不是"本来就不在"的静默空操作', async () => {
+    const alice = await env.createAgent({ name: 'alice' });
+    const { space } = await env.spaceService.createConversationSpace({
+      title: '小队',
+      createdBy: 'human',
+      members: [{ type: 'agent', id: alice.id }],
+    });
+    const result = await env.spaceService.removeMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: 'alice' },
+      actor: 'human',
+    });
+    assert.equal(result.removed, true);
+    assert.equal(result.memberCount, 1);
+  });
+});
+
 describe('成员身份 ≠ 派活能力（票上第 9 条：要有测试锁死这条）', () => {
   it('派活压根不看空间成员：不共处任何空间也能派单', async () => {
     const manager = await env.createAgent({ name: 'mgr', role: 'manager' });

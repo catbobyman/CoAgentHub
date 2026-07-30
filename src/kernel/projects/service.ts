@@ -298,8 +298,18 @@ export class ProjectService {
     }
   }
 
-  /** 创建链条失败时的补偿：把项目行删掉。删不掉只记日志，别把原始错误盖住。 */
+  /**
+   * 创建链条失败时的补偿：把项目行连同它的协作空间一起删掉。
+   * 删不掉只记日志，别把原始错误盖住。
+   *
+   * 空间必须一起撤：项目行没了、空间还在，就是一个锚定在空气上的孤儿——
+   * 它的成员"看得见"一个不存在的项目，而 requireBySubject 会把它当成
+   * 数据不一致炸出来，指向错误的根因。
+   */
   private async rollbackProject(projectId: string): Promise<void> {
+    await this.options.spaces
+      .hardDeleteSpaceForSubjectRollback('project', projectId)
+      .catch((cleanupError) => this.options.onError?.(cleanupError));
     await this.projects
       .hardDeleteForRollback(projectId)
       .catch((cleanupError) => this.options.onError?.(cleanupError));

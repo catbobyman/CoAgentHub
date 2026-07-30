@@ -110,6 +110,7 @@ Workspace（数据顶级，单例）
 │   └── Conversation Links
 ├── Standalone Tasks    无项目归属的独立任务
 ├── Conversations       一等线程对象
+├── Collaboration Spaces 协作空间：成员关系的一等对象（票 024）
 ├── Teams               文件目录资产（§9）
 ├── Repositories        注册的 git 仓库（资源，非容器）
 └── Inbox Projection    待处理事件投影（非真相源）
@@ -118,7 +119,13 @@ Workspace（数据顶级，单例）
 要点：
 
 - **Project 与 Leader/DAG 解耦**：无 DAG 的项目合法；换/删 Leader 项目仍在；状态机 `draft → active → paused → completed → archived`（入库）。可直接创建，也可由 Conversation/Task 升格；两个入口共用同一领域服务（`createProject` / `promoteToProject`），GUI、CLI、MCP 三面不得各自维护创建逻辑。
-- **Conversation 一等对象**：`id / workspace_id / participants / messages / agent_session_ids / status`；经 **conversation_links 关联表**（`target_type: project|task|team|agent`）连接，不用 nullable 外键；可独立、可物化为 Task、可升格为 Project。
+- **Conversation 一等对象**：`id / workspace_id / participants / messages / agent_session_ids / status`；经 **conversation_links 关联表**（`target_type: project|task|team|agent`）连接，不用 nullable 外键；可独立、可物化为 Task、可升格为 Project。自票 024 起 `participants` 与 `agent_session_ids` 是协作空间成员表的**派生投影**，唯一写者是内核同步链。
+- **Collaboration Space 一等对象**（票 024）：`id / title / kind: conversation|project|task_thread / origin: kernel|human|agent / status: active|frozen / subject`。**"谁能看见谁、谁能跟谁通信"的唯一权威**——成员表（`collaboration_space_members`，成员单位 human|agent|team，team 档结构已备、实现待票 005）替代了此前三套互不一致的推导（conversations.participants / tasks 两列 / agent.project_id 反查）。要点：
+  - **单一权威，单向同步**：产品层成员关系是权威，底层 room / allowlist / 运行时会话都是派生投影，**没有反向编辑入口**；内核维护的空间（任务线程）被手工改成员时**报错**，不静默接受。
+  - **两套编排入口，区别在边界来源**：人无边界（可跨项目拉任何 Agent，这是项目初衷）；Agent 限于其已有职权与可达范围（只能拉共处过空间的 Agent），且分权靠工具"没注册"——Worker 的工具面里不出现编排工具。
+  - **成员身份只授予可见性与通信能力，不代表任务指派**；实际工作仍经 `delegate_task` 建立。
+  - **任务线程也是一个空间**（成员 = 派单方 + 承接方，内核写表）；任务收尾、项目暂停/收工/归档时空间**冻结**（非删除）：不再投递、历史可读。
+  - 空间没有自己的消息流：每个空间锚定一个 subject（会话/项目/任务），线程即 subject 的事件投影，events 表不加列。
 - **Inbox 是投影**：聚合待审批、request_human、Worker 阻塞、任务验收、运行失败、预算告警、@mention；处理后条目 resolved，原始记录保留。
 - **新建工作流**：先建 Conversation → 与 Manager 澄清 → 开始执行时物化 Task → 多阶段/多团队/长周期再升格 Project。随便聊两句不自动生成 Project。
 - **仓库是资源不是容器**："Claude Code 式 repo 为顶级"已明确否决（与跨仓库团队、非编码团队、团队资产、全局 Manager 四项决策冲突）。
@@ -133,7 +140,8 @@ Workspace（数据顶级，单例）
 - **Leader**：团队内拆解（维护 plan.md）、派 Worker、验收 Worker 结果。不越级：有事经消息走 Manager。
 - **Worker**：接单执行提交。Manager 不越级调度 Team Worker。
 - **验收链默认全自动**：Leader 对照 spec 验 Worker，Manager 验团队产出，你收最终报告；任务/项目可标"**需人工验收**"，此时关单前必须你放行（进 Inbox）。
-- **人是最高协调者**：经 GUI/CLI 拥有绕过 Manager 的直接确定性控制面（§12、§13）。
+- **可达关系按协作空间判定**（票 024）：两个参与者能否互相投递消息，唯一判据是**是否共处同一个未冻结的协作空间**——不再按任务两端点 / 同项目 / 会话参与者三套规则分别推导。判定函数 `decideReachability` 由空间域暴露，消息投递（票 021）直接调用。
+- **人是最高协调者**：经 GUI/CLI 拥有绕过 Manager 的直接确定性控制面（§12、§13），包括自行组建协作空间（`coagent space`）——人组队可跨项目、跨团队，无边界。
 
 ---
 
@@ -299,6 +307,7 @@ Agent 操作平台的唯一状态通道。三层分权：
 | Task / Conversation / 团队频道 | A 时间流：派单/计划/工具调用/审批/提交/验收嵌入同一时间线；顶部固定任务元信息 + [暂停][改派][取消]；底部排队式 composer（插话默认排队、可立即打断） |
 | Inbox / 审批 / 告警 | C 分屏：事件列表 + 详情 + 动作条，逐条批处理 |
 | Agent / Repository | 普通资源详情页 |
+| Collaboration Space | 资源详情页（票 024）：成员清单（含**每个成员是谁加进来的**）、来源（内核/人/Agent）、状态；会话空间可就地增删成员与冻结/解冻，任务线程与项目空间只读（成员与状态由内核跟随 subject 维护）。空间的消息流不在此页——点它锚定的对象进 A 时间流 |
 
 理由：纯工作台难表达长对话、工具调用、审批上下文、Diff、连续日志；分屏不适合项目主页（与左树重复导航）。**B 看全局、A 做具体工作、C 批量处理异常和审批。**
 
@@ -325,6 +334,7 @@ coagent say <type:id> "..." [--interrupt]
 # 确定性控制平面
 coagent task list|show|create|assign|reassign|pause|resume|cancel|retry
 coagent project list|show|create|pause|resume|archive
+coagent space list|show|create|add|remove|freeze|unfreeze|reach
 coagent team list|show|create|add|remove
 coagent agent list|show|create|sleep|wake|logs
 coagent daemon status|start|stop|restart|logs

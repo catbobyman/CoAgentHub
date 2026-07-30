@@ -34,6 +34,7 @@ import { createApiClient, type KernelStatus } from './api-client.js';
 import { formatDuration, formatFields, type Field } from './format.js';
 import { registerAgentCommands } from './agent-commands.js';
 import { registerProjectCommands } from './project-commands.js';
+import { registerSpaceCommands } from './space-commands.js';
 import { registerTaskCommands } from './task-commands.js';
 import { taskStatusLabel } from './task-render.js';
 import { projectStatusLabel } from './project-render.js';
@@ -423,6 +424,7 @@ export function buildProgram(): Command {
   registerStatusCommand(program);
   registerAgentCommands(program, { connect: connectToKernel });
   registerProjectCommands(program, { connect: connectToKernel });
+  registerSpaceCommands(program, { connect: connectToKernel });
   registerTaskCommands(program, { connect: connectToKernel });
 
   /**

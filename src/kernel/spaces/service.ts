@@ -222,8 +222,15 @@ export class CollaborationSpaceService {
     from: SpaceMemberRef;
     to: SpaceMemberRef;
   }): Promise<Reachability> {
-    const sharedSpaces = await this.spaces.sharedSpaces(input.from, input.to);
-    return decideReachability({ from: input.from, to: input.to, sharedSpaces });
+    // 先把引用收敛成规范 id（名称也收，SPEC §13）。不收敛的话，`agent:alice` 会拿
+    // 名字去查一张存 id 的成员表——查不到，然后**答一句错的**"你们不共处任何空间"。
+    // 运行时观察抓到过这条：比报错更糟的是静默的错误答案。
+    // 收敛失败（Agent 不存在）就抛 agent_not_found：问一个不存在的人可不可达，
+    // 正确的回答是"没这个人"，不是"不可达"。
+    const from = await this.resolveMemberForQuery(input.from);
+    const to = await this.resolveMemberForQuery(input.to);
+    const sharedSpaces = await this.spaces.sharedSpaces(from, to);
+    return decideReachability({ from, to, sharedSpaces });
   }
 
   /** actor 形态的便利重载：`agent:agt_1` / `human`。 */
@@ -434,6 +441,20 @@ export class CollaborationSpaceService {
     return this.spaces.hardDeleteForRollback(spaceId);
   }
 
+  /**
+   * 按 subject 回滚空间。**仅供项目域的创建链条失败时补偿**：项目行被删掉时，
+   * 它的空间若留下来就是一个锚定在空气上的孤儿——requireBySubject 会把它当成
+   * 数据不一致炸出来，而那个报错指向的是错误的根因。
+   * subject 没有空间时是空操作（空间那一步可能还没走到）。
+   */
+  async hardDeleteSpaceForSubjectRollback(
+    subjectType: SpaceSubjectType,
+    subjectId: string,
+  ): Promise<void> {
+    const space = await this.spaces.findBySubject(subjectType, subjectId);
+    if (space !== null) await this.spaces.hardDeleteForRollback(space.id);
+  }
+
   // -------------------------------------------------------------------------
   // 成员增删（人与 Agent 两套编排入口写同一张表）
   // -------------------------------------------------------------------------
@@ -557,7 +578,9 @@ export class CollaborationSpaceService {
     return this.withSpaceLock(space.id, async () => {
       const fresh = await this.spaces.require(space.id);
       await this.assertMayEditMembers(fresh, input.actor, '增删成员');
-      const member = input.member;
+      // 移除也要收敛名称 → 规范 id：`remove … agent:alice` 若拿名字去删一张存 id 的表，
+      // 会静默变成"本来就不在里面"的空操作（运行时观察抓到过）。
+      const member = await this.resolveMemberForQuery(input.member);
 
       const removed = await this.spaces.removeMember(fresh.id, member);
       const memberCount = await this.spaces.countMembers(fresh.id);
@@ -812,7 +835,14 @@ export class CollaborationSpaceService {
     if (space.subjectType !== 'conversation') return;
     // 取**全部**成员，不是一页——投影写半份名单等于静默地把人踢出去
     const members = await this.spaces.allMembers(space.id);
-    const participants = members.map(formatMemberRef);
+    // 投影顺序刻意定死：human 在前、然后 agent、最后 team（各按 id）。
+    // participants 此前的事实顺序是"创建者（人）在前"，既有测试与渲染都见过它；
+    // 让派生投影的顺序跟着成员表主键走，等于把一处无语义的实现细节当成了行为变更。
+    const rank: Record<string, number> = { human: 0, agent: 1, team: 2 };
+    const ordered = [...members].sort(
+      (a, b) => (rank[a.type] ?? 9) - (rank[b.type] ?? 9) || a.id.localeCompare(b.id),
+    );
+    const participants = ordered.map(formatMemberRef);
     const agentIds = members.filter((m) => m.type === 'agent').map((m) => m.id);
     await this.conversations.replaceParticipants(space.subjectId, participants);
     // 运行时会话同样是派生的：一个已经不在空间里的 Agent 还留着"这条线程用哪个
@@ -871,6 +901,19 @@ export class CollaborationSpaceService {
     }
     const agent = await this.options.agents.get(member.id);
     return { type: 'agent', id: agent.id };
+  }
+
+  /**
+   * 查询/移除路径的引用收敛：agent 名称 → 规范 id；human 收敛成规范值。
+   *
+   * 与 {@link validateMember} 的差别只有 team 档：这里**不拒绝** team——
+   * 可达性查询与移除动作对一个（将来由 05 号票写入的）team 成员必须能工作，
+   * 拒绝会让那种成员一旦存在就既查不了也删不掉。写入侧（addMember）仍然走
+   * validateMember，team 在那里被显式声明为"尚未实现"。
+   */
+  private async resolveMemberForQuery(member: SpaceMemberRef): Promise<SpaceMemberRef> {
+    if (member.type === 'team') return member;
+    return this.validateMember(member);
   }
 
   /** 初始成员：创建者恒在其中，逐个校验，去重。 */
