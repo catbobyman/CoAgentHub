@@ -96,6 +96,61 @@ function conversationBriefing(conversation: ConversationRecord): string[] {
   ];
 }
 
+/** 开场消息里"可派的人"名单上的一个人。 */
+export interface ClarifyCandidate {
+  name: string;
+  state?: string | undefined;
+  /** 团队归属；null = 独立 Worker，由 Manager 直接派 */
+  teamId?: string | null | undefined;
+}
+
+const candidateLabel = (who: ClarifyCandidate): string =>
+  `${who.name}${who.teamId ? `（团队 ${who.teamId}）` : ''}` +
+  `${who.state && who.state !== 'active' ? `[${who.state}]` : ''}`;
+
+/**
+ * 可派的人。**Leader 必须单独列出来，这不是排版问题**（06 号票）：
+ *
+ * 早先这里只列 `role: worker` 的 Agent，于是一个三层 Workspace 里，Manager 收到的
+ * 是"当前可派的 Worker：core-dev1、core-dev2"，而队里那个 Leader 它压根不知道存在。
+ * 提示词里写着"不越级、有 Leader 的团队把活派给 Leader"，眼前的名单却只有 Worker。
+ *
+ * **推导**（不是实测）：名单与规矩打架时，模型多半跟眼前这份具体的名单，而不是
+ * 上文那条抽象的规矩。本分支没有接真实模型验证过这一点——三层演示跑的是假 CLI。
+ * 但即使这条推导错了，"名单里根本没有 Leader"也已经让它无从遵守规矩：
+ * 它不知道那个 Leader 存在，也就谈不上派给它。所以这个修法不依赖那条推导成立。
+ */
+function candidateBlock(leaders: ClarifyCandidate[], workers: ClarifyCandidate[]): string[] {
+  if (leaders.length === 0 && workers.length === 0) {
+    // 没人可派时不要让它去调 request_human 之外的东西试错；那一档由 Manager
+    // 自己的协议层教（它有 request_human），这里只把事实说清楚。
+    return ['当前 Workspace 还没有可用的执行者，派不出去。用 send_message 把这件事告诉人，让他先建人。'];
+  }
+  const teamsWithLeader = new Set(
+    leaders.map((leader) => leader.teamId).filter((id): id is string => Boolean(id)),
+  );
+  const managed = workers.filter((w) => w.teamId !== null && w.teamId !== undefined && teamsWithLeader.has(w.teamId));
+  const direct = workers.filter((w) => !managed.includes(w));
+  return [
+    ...(leaders.length > 0
+      ? [
+          `当前可派的 Team Leader：${leaders.map(candidateLabel).join('、')}`,
+          '**有 Leader 的团队，整块活派给 Leader**——由它在团队内部拆解、派 Worker、逐个验收，' +
+            '再把团队总产出交回给你验收。你不要直接指挥它队里的 Worker。',
+        ]
+      : []),
+    ...(direct.length > 0
+      ? [`当前可直接派的 Worker：${direct.map(candidateLabel).join('、')}`]
+      : []),
+    ...(managed.length > 0
+      ? [
+          `以下 Worker 归有 Leader 的团队管，**请经它们的 Leader**，不要直接派：` +
+            `${managed.map(candidateLabel).join('、')}`,
+        ]
+      : []),
+  ];
+}
+
 /**
  * 人机频道的开场（SPEC §4、§14：先建 Conversation → 与 Manager 澄清 → 开始执行时才物化 Task）。
  *
@@ -105,9 +160,15 @@ function conversationBriefing(conversation: ConversationRecord): string[] {
 export function renderClarifyMessage(
   conversation: ConversationRecord,
   request: string,
-  options: { workers?: Array<{ name: string; state?: string | undefined }>; hint?: string | null } = {},
+  options: {
+    workers?: ClarifyCandidate[];
+    /** 可派的 Team Leader（06 号票）。空数组 = 这个 Workspace 还没有三层结构 */
+    leaders?: ClarifyCandidate[];
+    hint?: string | null;
+  } = {},
 ): string {
   const workers = options.workers ?? [];
+  const leaders = options.leaders ?? [];
   return [
     `【人机频道】${conversation.title}`,
     '',
@@ -117,17 +178,17 @@ export function renderClarifyMessage(
     '',
     request.trim(),
     '',
-    // 没有 Worker 时不要让它去调 request_human —— 那个工具还没实现（10 号票），
-    // 指向一个不存在的工具会让它白烧一轮额度试错
-    workers.length === 0
-      ? '当前 Workspace 还没有可用的 Worker，派不出去。用 send_message 把这件事告诉人，让他先建 Worker。'
-      : `当前可派的 Worker：${workers.map((w) => `${w.name}${w.state && w.state !== 'active' ? `（${w.state}）` : ''}`).join('、')}`,
+    ...candidateBlock(leaders, workers),
     ...(options.hint ? ['', options.hint] : []),
     '',
     '接下来按平台协议做一件事，二选一：',
     '1. 需求还不够清楚 → 调 send_message（带 conversationId）把问题问回人机频道，然后停下等回答。',
     '   **不要自己替人拍板需求。**',
-    `2. 需求已经清楚、可以开工 → 调 delegate_task（带 conversationId: ${conversation.id}）物化任务并派给 Worker。`,
+    // **不要在这里写"派给 Worker"**：它紧跟在上面那张名单后面，而名单可能刚说完
+    // "有 Leader 的团队整块活派给 Leader"。两句话打架时模型跟的是最后这一句——
+    // 那正是本票要根除的形态（06 号票，见 candidateBlock 的说明）。
+    `2. 需求已经清楚、可以开工 → 调 delegate_task（带 conversationId: ${conversation.id}）物化任务，` +
+      '派给**上面名单里的**执行者（有 Leader 的团队派给 Leader）。',
     '   任务在这一刻才被创建；在此之前聊多少轮都不会产生任务。',
   ].join('\n');
 }

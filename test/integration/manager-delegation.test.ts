@@ -7,7 +7,10 @@ import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
 import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
 import {
+  ASSIGNEE_MCP_TOOLS,
   DELEGATOR_MCP_TOOLS,
+  LEADER_MCP_TOOLS,
+  MANAGER_ROLE_TOOLS,
   SPACE_MCP_TOOLS,
   WORKER_MCP_TOOLS,
   toolsForRole,
@@ -135,9 +138,11 @@ describe('MCP 工具面的三层分权 (SPEC §10)', () => {
       [...DELEGATOR_MCP_TOOLS, ...SPACE_MCP_TOOLS, ...MANAGER_MCP_TOOLS].sort() as string[],
     );
 
-    // 派单方不执行任务：给了 ack/submit 就等于允许它自己接自己的单
-    for (const forbidden of ['ack_task', 'submit_task']) {
-      assert.ok(!names.includes(forbidden), `派单方不该看到 ${forbidden}`);
+    // **Manager** 不执行任务：给了 ack/submit 就等于允许它自己接自己派的单。
+    // 注意这条只对 Manager 成立，对 Leader 不成立——Leader 对上是承接方
+    // （Manager 派给它的那个任务要由它交上去），见下面的三层判决表。
+    for (const forbidden of ASSIGNEE_MCP_TOOLS) {
+      assert.ok(!names.includes(forbidden), `Manager 不该看到 ${forbidden}`);
     }
     // 规格点名的派单方工具一个都不能少
     for (const required of ['delegate_task', 'accept_result', 'request_revision', 'cancel_task', 'list_tasks', 'read_thread']) {
@@ -157,14 +162,76 @@ describe('MCP 工具面的三层分权 (SPEC §10)', () => {
   });
 
   it('角色 → 工具集是一张明表；认不出的角色按最小权限当 Worker', () => {
-    assert.deepEqual(toolsForRole('manager'), [
-      ...DELEGATOR_MCP_TOOLS,
-      ...SPACE_MCP_TOOLS,
-      ...MANAGER_MCP_TOOLS,
-    ]);
-    assert.deepEqual(toolsForRole('leader'), [...DELEGATOR_MCP_TOOLS, ...SPACE_MCP_TOOLS]);
+    assert.deepEqual(toolsForRole('manager'), MANAGER_ROLE_TOOLS);
+    assert.deepEqual(toolsForRole('leader'), LEADER_MCP_TOOLS);
     assert.deepEqual(toolsForRole('worker'), WORKER_MCP_TOOLS);
     assert.deepEqual(toolsForRole('未来某个新角色'), WORKER_MCP_TOOLS);
+  });
+
+  /**
+   * 三层**全量判决表**（06 号票）：每个角色 × 全部工具的笛卡尔积逐格断言，
+   * 不抽查。锁的是不变量而不是样本——今后任何票给任一层加工具时，
+   * 渗透到别层会在这里当场红，而不是等运行时发现 Worker 多了个 delegate_task。
+   *
+   * 三层是**三种形状，不是一条包含链**：Manager ⊅ Leader（Leader 有 ack/submit），
+   * Leader ⊅ Worker（Worker 有 get_task / send_message 的 Worker 版）。
+   */
+  it('三层判决表：每个角色 × 每个工具逐格断言（不是抽查）', () => {
+    const expected: Record<string, readonly string[]> = {
+      manager: MANAGER_ROLE_TOOLS,
+      leader: LEADER_MCP_TOOLS,
+      worker: WORKER_MCP_TOOLS,
+      // 未知角色落最小权限那一档，与 worker 同表
+      未来某个新角色: WORKER_MCP_TOOLS,
+    };
+    const universe = [
+      ...new Set([
+        ...DELEGATOR_MCP_TOOLS,
+        ...SPACE_MCP_TOOLS,
+        ...MANAGER_MCP_TOOLS,
+        ...ASSIGNEE_MCP_TOOLS,
+        ...WORKER_MCP_TOOLS,
+      ]),
+    ].sort();
+
+    // 全集本身要有意义：少于这个规模说明某一组被整个漏掉了
+    assert.ok(universe.length >= 18, `工具全集只有 ${universe.length} 个，像是漏了一整组`);
+
+    for (const [role, allowed] of Object.entries(expected)) {
+      const granted = new Set(toolsForRole(role));
+      // 声明的清单里不许有重复项（拼装顺序出错时最容易冒出来的形态）
+      assert.equal(granted.size, toolsForRole(role).length, `${role} 的工具清单里有重复项`);
+      for (const tool of universe) {
+        assert.equal(
+          granted.has(tool),
+          allowed.includes(tool),
+          `判决表不符：角色 ${role} ${allowed.includes(tool) ? '应当' : '不应当'}拥有 ${tool}`,
+        );
+      }
+    }
+
+    // 三种形状的关键差异各钉一格，读者不必自己比对三张表
+    assert.ok(!toolsForRole('manager').includes('ack_task'), 'Manager 不接单');
+    assert.ok(toolsForRole('leader').includes('ack_task'), 'Leader 对上是承接方，要接单');
+    assert.ok(toolsForRole('leader').includes('submit_task'), 'Leader 要把团队总产出交上去');
+    assert.ok(!toolsForRole('leader').includes('spawn_worker'), 'Leader 不能自己起进程');
+    assert.ok(!toolsForRole('worker').includes('delegate_task'), 'Worker 不派单');
+    assert.ok(!toolsForRole('worker').includes('create_space'), 'Worker 不编排空间');
+  });
+
+  it('声明的清单与真的注册上去的工具，三层逐层对得上', async () => {
+    // 清单与注册分叉的症状只在运行时出现（"列表里说有、实际没注册"），
+    // 所以这一条必须打真的 MCP 端点问它 listTools，而不是再读一遍常量。
+    const leader = await env.createAgent({ name: 'lead-1', role: 'leader' });
+    const cases: Array<[string, string]> = [
+      [manager.token, 'manager'],
+      [leader.token, 'leader'],
+      [worker.token, 'worker'],
+    ];
+    for (const [token, role] of cases) {
+      const live = (await (await connect(token)).listTools()).tools.map((t) => t.name).sort();
+      assert.deepEqual(live, [...toolsForRole(role)].sort(), `${role} 的注册与清单对不上`);
+    }
   });
 
   it('Manager 专属组只给 Manager，Leader 一个都看不到（SPEC §10 的表）', async () => {

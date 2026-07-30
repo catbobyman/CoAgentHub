@@ -1,4 +1,6 @@
 import { CoagentError } from '../../shared/errors.js';
+// 措辞唯一实现（起 Leader 的三条路共用同一句话，见 agents/types.ts 的说明）
+import { teamLeaderConflict } from '../agents/types.js';
 import type { AgentRecord, CreateAgentInput, ListAgentsFilter } from '../agents/types.js';
 import type { EventLog } from '../events/event-log.js';
 import { ACTOR_HUMAN } from '../events/types.js';
@@ -43,6 +45,14 @@ import type {
 export interface TeamAgentPort {
   create(input: CreateAgentInput): Promise<AgentRecord>;
   list(filter: ListAgentsFilter): Promise<AgentRecord[]>;
+  /**
+   * 这个团队里**活着的** Leader（SPEC §5：一个团队一个 Leader）。
+   *
+   * 单独一个方法而不是让团队域拿 `list` 的结果自己过滤，是因为"什么算活着"
+   * 必须与迁移 009 那条唯一索引的 WHERE 子句同源。写在两处的话，团队域这一侧
+   * 与数据库那一侧对"error 态算不算活着"迟早有不同看法，而症状只在运行时出现。
+   */
+  liveLeaders(teamId: string): Promise<AgentRecord[]>;
 }
 
 export interface TeamServiceOptions {
@@ -414,28 +424,31 @@ export class TeamAssetService implements TeamAssetLookup {
   /**
    * 按模板实例化一个成员。
    *
-   * ## 为什么 leader 档在这里被显式拒绝
+   * ## leader 档在 06 号票解锁
    *
-   * 平台协议层（SPEC §9.2 第一层）按角色出厂，而 `leader` 那一份属于 06 号票，
-   * 现在还不存在。放行的后果不是"功能弱一点"，而是**起出一个没有平台协议的
-   * 派单方**：它拿得到 delegate_task / accept_result（工具面按角色注册，leader
-   * 那一档已经在了），却没被告知任务目录归谁、什么结果不许 accept、不越级是什么
-   * 意思。症状会是"Leader 把 Worker 自评 BLOCKED 的活验收通过了"，而人只会觉得
-   * 模型不行。能力必须可声明为"没有"——所以这里报错并指向 06 号票。
+   * 05 号票在这里显式拒绝过 `leader`，理由是平台协议层（SPEC §9.2 第一层）按角色
+   * 出厂而那一份还不存在——放行等于起出一个拿着派单/验收工具、却没被告知
+   * "任务目录归谁、哪些结果不许 accept、不越级是什么意思"的派单方。
+   * 06 号票补上了 `LEADER_PROTOCOL_PROMPT`，那个前提消失了，所以这里放行。
+   *
+   * **Agent 那一侧仍然只有"按模板"这一条路**：Manager 的 `spawn_worker` 手写身份
+   * 分支写死了 `role: 'worker'`，所以一个 Leader 必然带着团队资产里那份身份提示词
+   * 出生——它是团队的组织结构，该跟团队一起被人看见、被 git 管起来。
+   *
+   * **人那一侧不受此限**：`POST /api/agents { role: "leader", teamId }` 与
+   * `coagent agent create --role leader` 不经本服务，人可以手写身份起一个 Leader。
+   * 这是 SPEC §5 的"人是最高协调者、拥有绕过 Manager 的直接确定性控制面"，不是漏。
+   *
+   * ## 一个团队只能有一个活着的 Leader，执法在数据库
+   *
+   * 真正的执法者是迁移 009 的唯一索引（`role='leader' AND state<>'disabled'`），
+   * 因为起 Leader 有三条互不相交的路，其中"把停用的重新启用"这一条最阴——
+   * 见那条迁移的注释。这里先查一次只为把冲突翻译成人话，与 Manager 单例同款；
+   * 措辞复用 {@link teamLeaderConflict}，于是三条路上说的是同一句话。
    */
   async instantiate(request: InstantiateRequest): Promise<InstantiateResult> {
     const { team, member } = await this.requireMember(request.team, request.member);
-    if (member.role === 'leader') {
-      throw new CoagentError(
-        'precondition_failed',
-        `成员 "${member.name}" 在团队「${team.name}」里的角色是 leader，而 Leader 的平台协议层还没出厂（06 号票）。` +
-          '现在把它起出来，会得到一个拿着派单/验收工具、却没被告知平台纪律的派单方——' +
-          '它不知道任务目录归谁、哪些结果不许 accept、不越级是什么意思。' +
-          `请先实例化 worker 成员（${team.members.filter((m) => m.role === 'worker').map((m) => m.name).join('、') || '这个团队暂时没有 worker 成员'}），` +
-          '团队内的拆解与验收暂由你自己承担。',
-        { details: { team: team.name, member: member.name, role: member.role, blockedBy: 'ticket-06' } },
-      );
-    }
+    if (member.role === 'leader') await this.assertNoLiveLeader(team);
 
     const agentName = (request.name ?? defaultAgentName(team.name, member.name)).trim();
     const agent = await this.options.agents.create({
@@ -474,6 +487,18 @@ export class TeamAssetService implements TeamAssetLookup {
       `已按模板实例化：团队 ${team.name} 的 ${member.name} → Agent ${agent.name}（${agent.id}）`,
     );
     return { agent, team, member };
+  }
+
+  /**
+   * 起 Leader 之前的**友好前置检查**。真正的执法者是迁移 009 的唯一索引。
+   *
+   * 判据不在这里重写一遍，而是走 {@link TeamAgentPort.liveLeaders}——它与索引的
+   * WHERE 子句逐字同源。在这里手写一遍 `role === 'leader' && state !== 'disabled'`
+   * 的话，两处迟早分叉，而分叉的症状是"这里查得到、索引却拦不住"（或反过来）。
+   */
+  private async assertNoLiveLeader(team: TeamAsset): Promise<void> {
+    const live = await this.options.agents.liveLeaders(team.name);
+    if (live.length > 0) throw teamLeaderConflict(team.name, live);
   }
 }
 

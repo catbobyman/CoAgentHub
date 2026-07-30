@@ -59,12 +59,18 @@ export function resolveAgentRef(raw: string): string {
 }
 
 /**
- * `coagent watch` 支持的目标类型。19 号票补 team 时加在这里。
+ * `coagent watch` 支持的目标类型。
  *
  * `project` 由 08 号票加入：项目活动流本来就是同一条事件流按 project_id 的投影
  * （SPEC §7），少了它人就只能一个任务一个任务地旁听，看不到项目全貌。
+ *
+ * `team` 由 06 号票加入，同款理由——SPEC §7 的会话组织是"人机频道 / **每团队频道** /
+ * 任务线程"三条，而团队频道恰恰是三层协调唯一能一眼看全的视图：Manager 派给
+ * Leader、Leader 派给两个 Worker、逐个验收、总产出交回，全部带着同一个 team_id。
+ * 内核侧本来就齐了（事件带 team_id、`GET /api/events?teamId=`、WS 过滤器都在），
+ * 缺的只是人的入口——缺着的症状是"平台说有团队频道，人却没有任何办法看它"。
  */
-const WATCHABLE = ['agent', 'task', 'conversation', 'project'] as const;
+const WATCHABLE = ['agent', 'task', 'conversation', 'project', 'team'] as const;
 type WatchableType = (typeof WATCHABLE)[number];
 
 /**
@@ -128,6 +134,17 @@ async function describeWatchTarget(
         `/api/projects/${encodeRef(target.id)}`,
       );
       return { filter: { projectId: project.id }, label: `project:${project.id}（${project.name}）` };
+    }
+    case 'team': {
+      // 团队频道 = 同一条事件流按 team_id 的投影（SPEC §7）。**过滤值是团队名**，
+      // 不是某个 tem_ 前缀的 id：团队是文件资产，目录名就是它的主键，
+      // events.team_id 与 tasks.team_id 存的一直都是这个名字。
+      // 先打一次 REST 是为了"团队不存在时立刻报 not_found"，而不是让人对着一条
+      // 永远不来事件的流干等——与另外四档同一条纪律。
+      const team = await client.get<{ name: string; title: string }>(
+        `/api/teams/${encodeRef(target.id)}`,
+      );
+      return { filter: { teamId: team.name }, label: `team:${team.name}（${team.title}）` };
     }
   }
 }
@@ -438,7 +455,10 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
 
   addScriptOptions(program.command('watch'))
     .description('实时旁听目标的事件流（Ctrl-C 结束）')
-    .argument('<目标>', '形如 agent:worker-1 / task:tsk_042 / conversation:cnv_007')
+    .argument(
+      '<目标>',
+      '形如 agent:worker-1 / task:tsk_042 / conversation:cnv_007 / project:prj_003 / team:core-team',
+    )
     .option('--since <游标>', '从该 seq 之后补投历史；给 0 则从头看起')
     .option('--jsonl', '每行一个 JSON 事件（脚本协议）')
     .option('--max-events <条数>', '收满这么多条就退出，便于脚本化')

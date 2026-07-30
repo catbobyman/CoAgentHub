@@ -134,7 +134,7 @@ describe('Manager 按模板实例化 Worker', () => {
     assert.equal(events[0]!.payload.promptFile, 'prompts/dev.md');
   });
 
-  it('leader 成员被拒绝，并说清为什么（06 号票还没出厂 Leader 的平台协议层）', async () => {
+  it('Manager 可以按模板实例化 Leader（06 号票解锁 05 号票留的那道闸门）', async () => {
     const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
     const client = await connect(manager.token);
 
@@ -142,14 +142,41 @@ describe('Manager 按模板实例化 Worker', () => {
       name: 'spawn_worker',
       arguments: { team: 'coding', member: 'lead' },
     });
-    assert.ok(isError(result), '本该拒绝');
-    const text = textOf(result);
-    assert.match(text, /leader/);
-    // 理由要说到点子上：不是"功能没做"，是"会起出一个没有平台协议的派单方"
-    assert.match(text, /平台协议层/);
-    assert.match(text, /accept/);
-    // 还要告诉它现在能做什么
-    assert.match(text, /dev/);
+    assert.ok(!isError(result), textOf(result));
+    const agent = await env.agentStore.resolve('coding-lead');
+    assert.equal(agent.role, 'leader', 'Leader 的角色必须照模板落成 leader');
+    assert.equal(agent.teamId, 'coding');
+    // 身份来自团队资产。手写身份起 Leader 的路依然不存在——spawn_worker 的
+    // 手写分支写死 role: 'worker'，下面那条测试守着它。
+    assert.match(textOf(result), /coding-lead/);
+  });
+
+  it('手写身份那条路起不出 Leader：没有 team/member 就一律是 worker', async () => {
+    const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
+    const client = await connect(manager.token);
+    const result = await client.callTool({
+      name: 'spawn_worker',
+      arguments: { name: '临时统筹', prompt: '你是团队的统筹' },
+    });
+    assert.ok(!isError(result), textOf(result));
+    assert.equal(
+      (await env.agentStore.resolve('临时统筹')).role,
+      'worker',
+      'Leader 是团队的组织结构，只能从模板来——手写身份不该能造出一个 Leader',
+    );
+  });
+
+  it('同一个 leader 成员位起第二个实例被挡住（SPEC §5：一个团队一个 Leader）', async () => {
+    const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
+    const client = await connect(manager.token);
+    await client.callTool({ name: 'spawn_worker', arguments: { team: 'coding', member: 'lead' } });
+
+    const second = await client.callTool({
+      name: 'spawn_worker',
+      arguments: { team: 'coding', member: 'lead', name: 'coding-lead-2' },
+    });
+    assert.ok(isError(second), '第二个 Leader 本该被挡住');
+    assert.match(textOf(second), /plan\.md/);
   });
 
   it('team 与 member 只给一个 → 报错，不静默退化成手写模式', async () => {

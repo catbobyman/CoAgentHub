@@ -37,6 +37,19 @@ import {
 /** Worker 能看到的工具全集。测试据此钉住"派单方工具没漏给 Worker"。 */
 export const WORKER_MCP_TOOLS = ['get_task', 'ack_task', 'send_message', 'submit_task'] as const;
 
+/**
+ * **承接方那一对**：接单与交付（SPEC §10 的 Worker 行）。
+ *
+ * 单独提出来是 06 号票的需要：Leader 对下是派单方、**对上是承接方**——
+ * Manager 派给它的那个任务，它得 `ack_task` 认领、做完 `submit_task` 交上去，
+ * Manager 才可能验收团队总产出（`accept_result` 的状态机入口只有 `submitted`）。
+ * 少了这一对，那个父任务在结构上永远走不到验收，只能被撤单。
+ *
+ * 抄第二份到 leader-tools.ts 的话，"提交时内核校验 result.md"这类规矩会在两处
+ * 慢慢分叉，而症状是某一类 Agent 的提交行为与另一类不一样、且没有任何报错。
+ */
+export const ASSIGNEE_MCP_TOOLS = ['ack_task', 'submit_task'] as const;
+
 export type WorkerToolContext = ToolContext;
 
 /** Worker 手上"还没干完"的任务状态。 */
@@ -85,35 +98,7 @@ export function registerWorkerTools(server: McpServer, ctx: WorkerToolContext): 
       guard(async () => ok(describeTaskForTool(ctx, await resolveTask(ctx, taskId)))),
   );
 
-  server.registerTool(
-    'ack_task',
-    {
-      title: '接单',
-      description:
-        '认领一个派给你的任务，把它从「待接单」推进到「进行中」。' +
-        '没 ack 就干活的话，平台会认为这活还没人接。',
-      inputSchema: {
-        taskId: taskIdArg,
-        note: z.string().max(2000).optional().describe('给派单方的一句话，可省'),
-        idempotencyKey: idempotencyArg,
-      },
-    },
-    async ({ taskId, note, idempotencyKey }) =>
-      guard(async () => {
-        const task = await resolveTask(ctx, taskId);
-        const updated = await ctx.taskService.ack({
-          taskId: task.id,
-          actor: actorForAgent(ctx.agent.id),
-          agentId: ctx.agent.id,
-          note: note ?? null,
-          idempotencyKey: idempotencyKey ?? null,
-        });
-        return ok(
-          `已接单：${updated.id}（状态 ${updated.status}）。\n` +
-            `下一步：读 ${taskDirLayout(updated.dir).spec}，写 ${taskDirLayout(updated.dir).plan}。`,
-        );
-      }),
-  );
+  registerAssigneeTools(server, ctx);
 
   server.registerTool(
     'send_message',
@@ -168,6 +153,52 @@ export function registerWorkerTools(server: McpServer, ctx: WorkerToolContext): 
           idempotencyKey: idempotencyKey ?? null,
         });
         return ok(`消息已发到任务 ${task.id} 的线程。${describeMessageDelivery(delivery)}`);
+      }),
+  );
+}
+
+/**
+ * 承接方那一对（{@link ASSIGNEE_MCP_TOOLS}）的**唯一实现**。
+ *
+ * Worker 面直接叠它；Leader 面（06 号票）也叠它——Leader 对上是承接方，
+ * Manager 派给它的那个任务同样要认领、要交付。两处共用这一份，
+ * 于是"提交时内核校验 result.md"这类规矩只有一处可改。
+ *
+ * ## taskId 仍然可省，即使 Leader 手上同时有一堆它派出去的子任务
+ *
+ * 因为 {@link resolveTask} 只在**派给自己**的任务里解析（`assigneeAgentId`），
+ * 它派出去的子任务的承接方是 Worker，压根不在候选集里。所以对 Leader 来说
+ * "我名下唯一那个未完成任务"恰好就是 Manager 派给它的那一个，
+ * 解析不唯一时照旧明确报错、绝不挑一个糊弄过去。
+ */
+export function registerAssigneeTools(server: McpServer, ctx: WorkerToolContext): void {
+  server.registerTool(
+    'ack_task',
+    {
+      title: '接单',
+      description:
+        '认领一个派给你的任务，把它从「待接单」推进到「进行中」。' +
+        '没 ack 就干活的话，平台会认为这活还没人接。',
+      inputSchema: {
+        taskId: taskIdArg,
+        note: z.string().max(2000).optional().describe('给派单方的一句话，可省'),
+        idempotencyKey: idempotencyArg,
+      },
+    },
+    async ({ taskId, note, idempotencyKey }) =>
+      guard(async () => {
+        const task = await resolveTask(ctx, taskId);
+        const updated = await ctx.taskService.ack({
+          taskId: task.id,
+          actor: actorForAgent(ctx.agent.id),
+          agentId: ctx.agent.id,
+          note: note ?? null,
+          idempotencyKey: idempotencyKey ?? null,
+        });
+        return ok(
+          `已接单：${updated.id}（状态 ${updated.status}）。\n` +
+            `下一步：读 ${taskDirLayout(updated.dir).spec}，写 ${taskDirLayout(updated.dir).plan}。`,
+        );
       }),
   );
 

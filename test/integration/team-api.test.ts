@@ -278,14 +278,105 @@ describe('按模板实例化（人这一侧）', () => {
     assert.equal(digger.instances[0].name, 'research-digger');
   });
 
-  it('leader 成员 → 412，理由指向 06 号票', async () => {
-    const refused = await call('POST', '/api/teams/research/instantiate', {
+  it('leader 成员在 06 号票解锁：起得出来，角色落成 leader', async () => {
+    // 05 号票在这里拒绝过 leader（理由是平台协议层还没出厂）。06 号票补上
+    // LEADER_PROTOCOL_PROMPT 之后那个前提消失，这条路必须真的通——
+    // 拒绝留着的话，三层里最中间那一层永远起不出来。
+    const created = await call('POST', '/api/teams/research/instantiate', {
       member: 'lead',
       cwd: env.tasksRoot,
     });
-    assert.equal(refused.status, 412);
-    assert.match(refused.body.error.message, /平台协议层/);
-    assert.equal(refused.body.error.details.blockedBy, 'ticket-06');
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.equal(created.body.agent.name, 'research-lead');
+    assert.equal(created.body.agent.role, 'leader');
+    assert.equal((await env.agentStore.resolve('research-lead')).teamId, 'research');
+  });
+
+  it('第二个活着的 Leader → 409，并说清怎么换人（SPEC §5：一个团队一个 Leader）', async () => {
+    await call('POST', '/api/teams/research/instantiate', { member: 'lead', cwd: env.tasksRoot });
+    // 换个 Agent 名绕过唯一名约束，正是这道闸门要挡的那条路
+    const second = await call('POST', '/api/teams/research/instantiate', {
+      member: 'lead',
+      name: 'research-lead-2',
+      cwd: env.tasksRoot,
+    });
+    assert.equal(second.status, 409, JSON.stringify(second.body));
+    assert.match(second.body.error.message, /plan\.md/);
+    assert.match(second.body.error.message, /agent disable/);
+    assert.equal(second.body.error.details.liveLeaders.length, 1);
+  });
+
+  it('停用现有 Leader 之后可以换人——闸门是"防重复"不是"锁死"', async () => {
+    await call('POST', '/api/teams/research/instantiate', { member: 'lead', cwd: env.tasksRoot });
+    const existing = await env.agentStore.resolve('research-lead');
+    assert.ok(
+      await env.agentStore.transitionState(existing.id, [existing.state], 'disabled'),
+      '停用应当成功',
+    );
+    const replacement = await call('POST', '/api/teams/research/instantiate', {
+      member: 'lead',
+      name: 'research-lead-2',
+      cwd: env.tasksRoot,
+    });
+    assert.equal(replacement.status, 201, JSON.stringify(replacement.body));
+  });
+
+  /**
+   * 起 Leader 有三条互不相交的路，三条都得受同一条不变量约束（迁移 009 的唯一索引）。
+   * 只守住"按模板实例化"那一条的话，另外两条会安静地造出第二个活着的 Leader。
+   */
+  it('人的直接控制面（POST /api/agents 带 role: leader）也受同一条闸门约束', async () => {
+    await call('POST', '/api/teams/research/instantiate', { member: 'lead', cwd: env.tasksRoot });
+    // 这条路根本不经团队服务：它连模板都不看，直接建一个 Agent 记录
+    await assert.rejects(
+      () =>
+        env.agentStore.create({
+          name: '临时统筹',
+          vendor: 'claude-code',
+          cwd: env.tasksRoot,
+          role: 'leader',
+          teamId: 'research',
+          sessionId: 'sess-x',
+        }),
+      /只能有一个 Leader/,
+    );
+  });
+
+  it('把停用的 Leader 重新启用也被挡住——这条路是错误信息自己教出来的', async () => {
+    // 序列：disable L1 → 起 L2 → **enable L1**。前两步正是冲突信息里写的建议，
+    // 第三步走完就是两个活着的 Leader，而它们会各维护一份 plan.md。
+    await call('POST', '/api/teams/research/instantiate', { member: 'lead', cwd: env.tasksRoot });
+    const first = await env.agentStore.resolve('research-lead');
+    await env.agentStore.transitionState(first.id, [first.state], 'disabled');
+    await call('POST', '/api/teams/research/instantiate', {
+      member: 'lead',
+      name: 'research-lead-2',
+      cwd: env.tasksRoot,
+    });
+
+    await assert.rejects(
+      () => env.agentStore.transitionState(first.id, ['disabled'], 'sleeping'),
+      // 报的必须是人话，不是一句 duplicate key value violates unique constraint
+      (error: Error) => /只能有一个 Leader/.test(error.message) && /research-lead-2/.test(error.message),
+    );
+    // 反向确认：把新的那个也停掉，老的就能启用回来（闸门仍然不是锁死）
+    const second = await env.agentStore.resolve('research-lead-2');
+    await env.agentStore.transitionState(second.id, [second.state], 'disabled');
+    assert.ok(await env.agentStore.transitionState(first.id, ['disabled'], 'sleeping'));
+  });
+
+  it('不属于任何团队的 leader 角色 Agent 互不冲突（约束只管团队内部）', async () => {
+    for (const name of ['独立统筹一', '独立统筹二']) {
+      await env.agentStore.create({
+        name,
+        vendor: 'claude-code',
+        cwd: env.tasksRoot,
+        role: 'leader',
+        teamId: null,
+        sessionId: `sess-${name}`,
+      });
+    }
+    assert.equal((await env.agentStore.list({ role: 'leader' })).length, 2);
   });
 
   it('对不上任何成员位的团队 Agent 会出现在 unmatchedInstances 里，不被藏起来', async () => {

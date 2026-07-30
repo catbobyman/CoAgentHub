@@ -31,17 +31,19 @@
  *   mcpStatus       'connected' | 'failed'
  *   worker          真的走一遍 Worker 的内核 MCP 工具面（见下）
  *   manager         真的走一遍 Manager 的内核 MCP 工具面（见下）
+ *   leader          真的走一遍 Leader 的内核 MCP 工具面（06 号票，见 runLeaderFlow）
+ *   leaderStateFile Leader 跨回合记住"Manager 派给我的那个任务是哪个"
  *
  * `worker.peerAsk` / `worker.replyTo`（21 号票，见 runWorkerFlow）：让两个假
  * Worker 真的用 kind: request 互相唤醒一次，验"Worker 提问 → 对方回答 →
  * Worker 收到回答继续干活"这条端到端链路，不止是平台单侧各自的模拟。
  *
- * ## 一份配置，两种角色
+ * ## 一份配置，三种角色
  *
- * Manager 与 Worker 是同一个 CoAgenthub 守护进程拉起来的两个进程，共享同一份
- * COAGENT_FAKE_BEHAVIOR。所以这个假 CLI **从内核注入的平台协议层提示词里认出
- * 自己是谁**（`CoAgenthub 平台协议（Manager）` / `（Worker）`）——这同时也顺带
- * 验证了"协议层真的按角色注入了"，注入错了假 CLI 会当场演错角色。
+ * Manager / Leader / Worker 是同一个 CoAgenthub 守护进程拉起来的几个进程，共享
+ * 同一份 COAGENT_FAKE_BEHAVIOR。所以这个假 CLI **从内核注入的平台协议层提示词里
+ * 认出自己是谁**（`CoAgenthub 平台协议（Manager）` / `（Team Leader）` / `（Worker）`）
+ * ——这同时也顺带验证了"协议层真的按角色注入了"，注入错了假 CLI 会当场演错角色。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -137,7 +139,9 @@ function bumpTurn() {
 function detectRole() {
   if (!promptFile || !fs.existsSync(promptFile)) return 'worker';
   const prompt = fs.readFileSync(promptFile, 'utf8');
-  return /平台协议（Manager）/.test(prompt) ? 'manager' : 'worker';
+  if (/平台协议（Manager）/.test(prompt)) return 'manager';
+  if (/平台协议（Team Leader）/.test(prompt)) return 'leader';
+  return 'worker';
 }
 
 /** 连上内核工具面，返回一个 callTool 的薄封装。 */
@@ -244,6 +248,179 @@ async function runManagerFlow(text) {
           : {}),
       });
       emit(assistantText(`[manager] delegate_task → ${delegated.isError ? delegated.text : '成功'}`));
+      return;
+    }
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+/**
+ * ## leader 行为：把 06 号票的三层验收链走通
+ *
+ * 与 manager / worker 同款理由：本机 `claude` 未登录，真 Leader 端到端跑不通。
+ * 这个假 Leader 按内核投给它的消息类型分派，全部经**真的** MCP 工具面动作，
+ * 演的正是 Leader 的**双重身份**——对上 ack/submit，对下 delegate/accept。
+ *
+ * 行为配置 `leader`：
+ *   subtasks   [{ title, spec, assignee }]，收到派单后拆成这些子任务
+ *   review     'accept'（默认）| 'revise'（第一个子任务先打回一次）
+ *   summary    交回 Manager 时写进自己 result.md 的摘要
+ *
+ * ## 它怎么知道"该收尾了"
+ *
+ * 每验收完一个子任务就 `list_tasks`（scope 默认就是"我派出去的"）数一遍还剩几个
+ * 没收尾。数到 0 才写自己的 result.md 并 submit_task。**刻意不靠计数器**——
+ * 计数器在进程被重启之后就归零了，而 Leader 是常驻进程但会休眠。
+ */
+const leaderState = { taskId: null, dir: null, resultPath: null, revised: false };
+
+function readLeaderState() {
+  if (leaderState.taskId !== null) return leaderState;
+  if (!behavior.leaderStateFile) return leaderState;
+  try {
+    Object.assign(leaderState, JSON.parse(fs.readFileSync(behavior.leaderStateFile, 'utf8')));
+  } catch {
+    /* 还没写过 */
+  }
+  return leaderState;
+}
+
+function writeLeaderState() {
+  if (!behavior.leaderStateFile) return;
+  fs.writeFileSync(behavior.leaderStateFile, JSON.stringify(leaderState), 'utf8');
+}
+
+/**
+ * 把一次注入切成一条条以【…】开头的段。
+ *
+ * 一个回合里到达的多条消息会被内核合成"历史区 + 当前消息"一个包（见
+ * prompts/injection.ts），而 Leader 天然会撞上这一档：两个 Worker 几乎同时提交，
+ * 两条【待你验收】就并进同一个包里。只认包里的最后一条的话，另一个子任务会
+ * 永远停在 submitted——那正是这条链上最难查的失败形态。
+ */
+function messageSegments(text) {
+  const segments = [];
+  let current = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^【[^】]+】/.test(line)) {
+      current = [line];
+      segments.push(current);
+    } else if (current !== null) {
+      current.push(line);
+    }
+  }
+  return segments.map((lines) => lines.join('\n'));
+}
+
+async function runLeaderFlow(text) {
+  for (const segment of messageSegments(text)) await runLeaderSegment(segment);
+}
+
+async function runLeaderSegment(text) {
+  const config = behavior.leader ?? {};
+  const { client, call } = await connectKernelTools('fake-claude-leader');
+  try {
+    // ---- 对上：Manager 派给我的整块活 ----
+    if (/^【派单】/.test(text)) {
+      const taskId = /任务 id：(tsk_[A-Za-z0-9]+)/.exec(text)?.[1] ?? null;
+      if (taskId === null) return;
+      const acked = await call('ack_task', { taskId });
+      emit(assistantText(`[leader] ack_task → ${acked.isError ? acked.text : '成功'}`));
+
+      const planPath = /你的计划：(.+)/.exec(text)?.[1]?.trim() ?? null;
+      leaderState.taskId = taskId;
+      leaderState.dir = /任务目录：(.+)/.exec(text)?.[1]?.trim() ?? null;
+      leaderState.resultPath = /你的结果：(.+)/.exec(text)?.[1]?.trim() ?? null;
+      writeLeaderState();
+
+      // plan.md 归 Leader（SPEC §8.5）：写在**自己那个**任务目录里
+      const subtasks = config.subtasks ?? [];
+      if (planPath) {
+        fs.writeFileSync(
+          planPath,
+          [
+            '# 执行计划',
+            '',
+            ...subtasks.map(
+              (sub, index) => `- [ ] node-${index + 1} ${sub.title}　assigned_to: ${sub.assignee}`,
+            ),
+            '',
+          ].join('\n'),
+          'utf8',
+        );
+      }
+
+      for (const sub of subtasks) {
+        const delegated = await call('delegate_task', {
+          title: sub.title,
+          spec: sub.spec,
+          assignee: sub.assignee,
+        });
+        emit(
+          assistantText(
+            `[leader] delegate_task(${sub.assignee}) → ${delegated.isError ? delegated.text : '成功'}`,
+          ),
+        );
+      }
+      return;
+    }
+
+    // ---- 对下：某个 Worker 交上来了，我来验收 ----
+    if (/^【待你验收】/.test(text)) {
+      const taskId = /任务 id：(tsk_[A-Za-z0-9]+)/.exec(text)?.[1] ?? null;
+      if (taskId === null) return;
+      const detail = await call('get_task', { taskId });
+      emit(assistantText(`[leader] get_task → ${detail.isError ? '失败' : '成功'}`));
+
+      if (config.review === 'revise' && !leaderState.revised) {
+        leaderState.revised = true;
+        writeLeaderState();
+        const revised = await call('request_revision', {
+          taskId,
+          reason: 'spec 要求带一个示例，你的产出里没有，请补上。',
+        });
+        emit(assistantText(`[leader] request_revision → ${revised.isError ? revised.text : '成功'}`));
+        return;
+      }
+
+      const accepted = await call('accept_result', { taskId, note: '对照 spec.md 核对无误。' });
+      emit(assistantText(`[leader] accept_result → ${accepted.isError ? accepted.text : '成功'}`));
+
+      // 还剩几个子任务没收尾？数到 0 才轮到"把团队总产出交上去"这一步。
+      //
+      // **显式给一个大 limit 并核对没被截断**：拿一页默认列表去"数还剩几个"正是
+      // 本项目栽过四次的形态（list_tasks 默认 limit 50）。截断之后这个数会静静地
+      // 停住，而症状是团队总产出提前交上去、或者永远不交，两种都不报错。
+      const listed = await call('list_tasks', { limit: 200 });
+      const total = Number(/共 (\d+) 个任务/.exec(listed.text)?.[1] ?? '0');
+      if (total >= 200) throw new Error(`子任务超过一页（${total}），这个计数不可信`);
+      const open = (listed.text.match(/\[(assigned|in_progress|revision|blocked|submitted)\]/g) ?? [])
+        .length;
+      emit(assistantText(`[leader] 共 ${total} 个子任务，还剩 ${open} 个没收尾`));
+      if (open > 0) return;
+
+      const state = readLeaderState();
+      if (state.resultPath) {
+        fs.writeFileSync(
+          state.resultPath,
+          [
+            '# 结果',
+            '',
+            '状态：SUCCESS',
+            '',
+            '## 摘要',
+            '',
+            config.summary ?? '团队的两个子任务均已验收通过。',
+            '',
+          ].join('\n'),
+          'utf8',
+        );
+      }
+      const submitted = await call('submit_task', { taskId: state.taskId });
+      emit(
+        assistantText(`[leader] submit_task(团队总产出) → ${submitted.isError ? submitted.text : '成功'}`),
+      );
       return;
     }
   } finally {
@@ -432,11 +609,12 @@ async function handleUserMessage(text) {
     uuid: randomUUID(),
   });
 
-  if (mcpConfigFile && (behavior.worker || behavior.manager)) {
+  if (mcpConfigFile && (behavior.worker || behavior.manager || behavior.leader)) {
     // 角色由内核注入的协议层决定，不由配置决定——注入错了要能当场暴露
     const role = detectRole();
     try {
       if (role === 'manager' && behavior.manager) await runManagerFlow(text);
+      else if (role === 'leader' && behavior.leader) await runLeaderFlow(text);
       else if (role === 'worker' && behavior.worker) await runWorkerFlow(text);
     } catch (error) {
       emit(assistantText(`[${role}] 流程异常：${error?.message ?? error}`));

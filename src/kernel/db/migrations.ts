@@ -546,4 +546,35 @@ ALTER TABLE tasks ADD COLUMN no_progress_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN chain_peer_key TEXT;
 `,
   },
+  {
+    version: '009_team_leader_singleton',
+    sql: `
+-- 一个团队只有一个活着的 Leader（SPEC §5；06 号票）。
+--
+-- ## 为什么必须放在数据库，而不是只在团队服务里判一下
+--
+-- 因为"起一个 Leader"有三条互不相交的路：按模板实例化（TeamAssetService.instantiate，
+-- Manager 的 spawn_worker 与 REST /instantiate 都走它）、人的直接控制面
+-- （POST /api/agents 带 role: leader，SPEC §5 允许人绕过 Manager）、以及
+-- **把一个停用的 Leader 重新启用**（AgentSupervisor.enable）。
+--
+-- 最后那条是最阴的：服务层的闸门在报错时会告诉人"先 disable 现有的那个，再起新的"，
+-- 于是 disable L1 → 起 L2 → enable L1 这个序列**由错误信息本身教出来**，
+-- 走完就是两个活着的 Leader。它们各维护一份 plan.md、各自派单各自验收，
+-- 在团队频道上只表现为"有人在重复干活"，没有任何报错。
+-- 服务层的"先查再改"在并发下也必然有窗口——与 Manager 单例同款理由（004 迁移）。
+--
+-- ## 判据的三个条件各自为什么在
+--
+-- - \`role = 'leader'\`：Worker 一个团队可以有很多个。
+-- - \`state <> 'disabled'\`：停用正是"换人"的第一步，把停用的算进来这道闸门就从
+--   "防重复"变成"锁死"，人连换 Leader 都做不到。**error 算活着**——那是个还在册、
+--   待人排障的 Leader，多起一个只会让两份 plan.md 同时存在，根因一点没解决。
+-- - \`team_id IS NOT NULL\`：不属于任何团队的 leader 角色 Agent（人直接建的临时统筹、
+--   项目的 leader_agent_id）互不冲突，NULL 在唯一索引里本来也不相等，写出来是为了
+--   让"这条约束只管团队内部"一眼可见。
+CREATE UNIQUE INDEX agents_team_leader_uidx ON agents (team_id)
+  WHERE role = 'leader' AND state <> 'disabled' AND team_id IS NOT NULL;
+`,
+  },
 ];
