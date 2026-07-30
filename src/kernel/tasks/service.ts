@@ -1422,13 +1422,22 @@ export class TaskService {
       deliver: false,
     });
 
-    // 可派的人是 Manager 做判断的必要上下文：它不该靠猜，也不该为此多调一轮工具
-    const workers = await this.options.agents.list({ role: 'worker' });
+    // 可派的人是 Manager 做判断的必要上下文：它不该靠猜，也不该为此多调一轮工具。
+    //
+    // **Leader 必须一起查出来**（06 号票）：只查 role: worker 的话，一个三层
+    // Workspace 里 Manager 收到的名单只有 Worker，而它的协议层同时写着
+    // "有 Leader 的团队把活派给 Leader"——名单与规矩打架时，模型跟的是眼前的名单。
+    // 那等于平台自己在教它越级。
+    const usable = <T extends { state?: string | undefined }>(list: T[]): T[] =>
+      list.filter((a) => a.state !== 'disabled' && a.state !== 'error');
+    const [workers, leaders] = await Promise.all([
+      this.options.agents.list({ role: 'worker' }),
+      this.options.agents.list({ role: 'leader' }),
+    ]);
     await this.deliverToConversationAgent(conversation, manager.id, {
       text: renderClarifyMessage(conversation, input.request, {
-        workers: workers
-          .filter((w) => w.state !== 'disabled' && w.state !== 'error')
-          .map((w) => ({ name: w.name, state: w.state })),
+        workers: usable(workers).map((w) => ({ name: w.name, state: w.state, teamId: w.teamId })),
+        leaders: usable(leaders).map((l) => ({ name: l.name, state: l.state, teamId: l.teamId })),
         // 人的显式要求要原样带到派单那一刻，否则 `--project` / `--review human`
         // 在 manager 模式下就是"接受了但没生效"的参数
         ...(() => {

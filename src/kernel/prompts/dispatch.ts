@@ -102,12 +102,68 @@ function conversationBriefing(conversation: ConversationRecord): string[] {
  * **这条消息刻意不带任务 id，因为此刻还没有任务。** 这是 04 号票最核心的行为改变：
  * 人说一句话不再等于生成一个任务，Manager 得先弄清楚要做什么。
  */
+export interface ClarifyCandidate {
+  name: string;
+  state?: string | undefined;
+  /** 团队归属；null = 独立 Worker，由 Manager 直接派 */
+  teamId?: string | null | undefined;
+}
+
+const candidateLabel = (who: ClarifyCandidate): string =>
+  `${who.name}${who.teamId ? `（团队 ${who.teamId}）` : ''}` +
+  `${who.state && who.state !== 'active' ? `[${who.state}]` : ''}`;
+
+/**
+ * 可派的人。**Leader 必须单独列出来，这不是排版问题**（06 号票）：
+ *
+ * 早先这里只列 `role: worker` 的 Agent，于是一个三层 Workspace 里，Manager 收到的
+ * 是"当前可派的 Worker：core-dev1、core-dev2"，而队里那个 Leader 它压根不知道存在。
+ * 提示词里写着"不越级、有 Leader 的团队把活派给 Leader"，眼前的名单却只有 Worker
+ * ——这等于平台自己在教它越级。名单必须与规矩一致，否则规矩不可能被遵守。
+ */
+function candidateBlock(leaders: ClarifyCandidate[], workers: ClarifyCandidate[]): string[] {
+  if (leaders.length === 0 && workers.length === 0) {
+    // 没人可派时不要让它去调 request_human 之外的东西试错；那一档由 Manager
+    // 自己的协议层教（它有 request_human），这里只把事实说清楚。
+    return ['当前 Workspace 还没有可用的执行者，派不出去。用 send_message 把这件事告诉人，让他先建人。'];
+  }
+  const teamsWithLeader = new Set(
+    leaders.map((leader) => leader.teamId).filter((id): id is string => Boolean(id)),
+  );
+  const managed = workers.filter((w) => w.teamId !== null && w.teamId !== undefined && teamsWithLeader.has(w.teamId));
+  const direct = workers.filter((w) => !managed.includes(w));
+  return [
+    ...(leaders.length > 0
+      ? [
+          `当前可派的 Team Leader：${leaders.map(candidateLabel).join('、')}`,
+          '**有 Leader 的团队，整块活派给 Leader**——由它在团队内部拆解、派 Worker、逐个验收，' +
+            '再把团队总产出交回给你验收。你不要直接指挥它队里的 Worker。',
+        ]
+      : []),
+    ...(direct.length > 0
+      ? [`当前可直接派的 Worker：${direct.map(candidateLabel).join('、')}`]
+      : []),
+    ...(managed.length > 0
+      ? [
+          `以下 Worker 归有 Leader 的团队管，**请经它们的 Leader**，不要直接派：` +
+            `${managed.map(candidateLabel).join('、')}`,
+        ]
+      : []),
+  ];
+}
+
 export function renderClarifyMessage(
   conversation: ConversationRecord,
   request: string,
-  options: { workers?: Array<{ name: string; state?: string | undefined }>; hint?: string | null } = {},
+  options: {
+    workers?: ClarifyCandidate[];
+    /** 可派的 Team Leader（06 号票）。空数组 = 这个 Workspace 还没有三层结构 */
+    leaders?: ClarifyCandidate[];
+    hint?: string | null;
+  } = {},
 ): string {
   const workers = options.workers ?? [];
+  const leaders = options.leaders ?? [];
   return [
     `【人机频道】${conversation.title}`,
     '',
@@ -117,11 +173,7 @@ export function renderClarifyMessage(
     '',
     request.trim(),
     '',
-    // 没有 Worker 时不要让它去调 request_human —— 那个工具还没实现（10 号票），
-    // 指向一个不存在的工具会让它白烧一轮额度试错
-    workers.length === 0
-      ? '当前 Workspace 还没有可用的 Worker，派不出去。用 send_message 把这件事告诉人，让他先建 Worker。'
-      : `当前可派的 Worker：${workers.map((w) => `${w.name}${w.state && w.state !== 'active' ? `（${w.state}）` : ''}`).join('、')}`,
+    ...candidateBlock(leaders, workers),
     ...(options.hint ? ['', options.hint] : []),
     '',
     '接下来按平台协议做一件事，二选一：',
