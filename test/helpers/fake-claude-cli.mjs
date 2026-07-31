@@ -650,8 +650,11 @@ async function handleUserMessage(text) {
   // 让回合"跑一会儿"。用于验 SPEC §6 的排队语义：回合中到达的消息不该打断它，
   // 而该在 result 之后合成一个「历史区 + 当前消息」的包注入。
   // 没有这一档的话假 CLI 快到无法制造"回合中"这个窗口，那条语义就测不到。
-  if (behavior.turnDelayMs) {
-    await new Promise((r) => setTimeout(r, behavior.turnDelayMs));
+  const turnDelayMs =
+    behavior.turnDelayMsByTurn?.[String(turn)] ??
+    behavior.turnDelayMs;
+  if (turnDelayMs) {
+    await new Promise((r) => setTimeout(r, turnDelayMs));
   }
 
   if (behavior.emitRateLimit === 'exhausted') {

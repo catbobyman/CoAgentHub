@@ -77,7 +77,17 @@ export function watchEvents(options: WatchOptions): Promise<void> {
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
     if (options.timeoutMs !== undefined) {
-      timer = setTimeout(() => finish(), options.timeoutMs);
+      timer = setTimeout(
+        () =>
+          finish(
+            new CoagentError(
+              'timeout',
+              `等待事件流超时（${options.timeoutMs} 毫秒）`,
+              { details: { timeoutMs: options.timeoutMs, filter: options.filter } },
+            ),
+          ),
+        options.timeoutMs,
+      );
     }
 
     socket.on('open', () => {

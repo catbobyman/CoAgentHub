@@ -36,6 +36,9 @@ import {
   renderReportToHumanMessage,
   renderRequestMessage,
   renderReviewRequestMessage,
+  renderPauseMessage,
+  renderReassignedAwayMessage,
+  renderResumeMessage,
   renderRevisionMessage,
   renderUnblockMessage,
 } from '../prompts/dispatch.js';
@@ -50,8 +53,9 @@ import { ProjectStore } from '../projects/store.js';
 import { PROJECT_EVENT_TYPES } from '../projects/events.js';
 import { isProjectOpenForWork } from '../projects/state-machine.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
+import { SPACE_EVENT_TYPES } from '../spaces/events.js';
 import type { TeamAssetLookup } from '../teams/types.js';
-import { actorToMember, type SpaceMemberRef } from '../spaces/state-machine.js';
+import { actorToMember, formatMemberRef, type SpaceMemberRef } from '../spaces/state-machine.js';
 import {
   CONVERSATION_EVENT_TYPES,
   NOTIFICATION_TASK_EVENT_TYPES,
@@ -71,11 +75,16 @@ import {
   type TaskStatus,
   type TaskTrigger,
 } from './state-machine.js';
-import { TaskStore, type TransitionPatch } from './store.js';
+import {
+  TaskStore,
+  type TaskCompensationSnapshot,
+  type TransitionPatch,
+} from './store.js';
 import {
   ESCALATE_REASONS,
   REQUEST_TYPES,
   type AgentDispatcher,
+  type DispatchMessage,
   type EscalateReason,
   type ListTasksFilter,
   type MessageDeliveryOutcome,
@@ -166,6 +175,26 @@ export interface DelegateTaskInput {
   idempotencyKey?: string | null;
 }
 
+/** 只建立任务现场；执行者稍后通过 {@link TaskService.assign} 指定。 */
+export interface CreateTaskRequest {
+  title: string;
+  spec: string;
+  /** 创建者/派单方：human / agent:<id> */
+  delegatedBy: string;
+  teamId?: string | null;
+  projectId?: string | null;
+  requiresHumanAcceptance?: boolean;
+  conversationId?: string | null;
+}
+
+export interface AssignTaskRequest {
+  taskId: string;
+  assignee: string;
+  actor: string;
+  note?: string | null;
+  idempotencyKey?: string | null;
+}
+
 /** 验收方：派单方是 Agent 时就是它自己（SPEC §5 验收链）。 */
 export interface TaskReviewer {
   agentId: string;
@@ -225,6 +254,76 @@ interface TransitionRequest {
 
 const clip = (text: string, limit: number): string =>
   text.length <= limit ? text : `${text.slice(0, limit)}…`;
+
+const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+function sagaCompensationError(input: {
+  taskId: string;
+  action: '指派' | '改派';
+  primary: unknown;
+  compensation: unknown;
+  retainedAuthority: string;
+}): CoagentError {
+  const primary = errorMessage(input.primary);
+  const compensation = errorMessage(input.compensation);
+  return new CoagentError(
+    'internal',
+    `任务 ${input.taskId}${input.action}失败，且协作空间反向补偿也失败：` +
+      `原始失败：${primary}；补偿失败：${compensation}。` +
+      `为避免任务记录与线程成员各退一半，已保留${input.retainedAuthority}作为最终权威。`,
+    {
+      details: {
+        taskId: input.taskId,
+        action: input.action,
+        primaryError: primary,
+        compensationError: compensation,
+        retainedAuthority: input.retainedAuthority,
+      },
+      cause: input.compensation,
+    },
+  );
+}
+
+async function runCompensations(
+  undo: ReadonlyArray<() => Promise<void>>,
+  onError?: (error: unknown) => void,
+): Promise<string[]> {
+  const cleanupErrors: string[] = [];
+  for (const step of [...undo].reverse()) {
+    try {
+      await step();
+    } catch (error) {
+      cleanupErrors.push(errorMessage(error));
+      onError?.(error);
+    }
+  }
+  return cleanupErrors;
+}
+
+function materializationCompensationError(input: {
+  taskId: string;
+  action: '创建' | '派单';
+  primary: unknown;
+  cleanupErrors: readonly string[];
+}): CoagentError {
+  const primary = errorMessage(input.primary);
+  return new CoagentError(
+    'internal',
+    `任务 ${input.taskId}${input.action}失败，且未能完全回滚：原始失败：${primary}；` +
+      `清理失败：${input.cleanupErrors.join('；')}`,
+    {
+      details: {
+        taskId: input.taskId,
+        action: input.action,
+        primaryError: primary,
+        cleanupErrors: [...input.cleanupErrors],
+        rolledBack: false,
+      },
+      cause: input.primary,
+    },
+  );
+}
 
 /**
  * 关单前要不要人放行的默认值（SPEC §5）。
@@ -312,6 +411,96 @@ export class TaskService {
     return this.tasks.list(filter);
   }
 
+  /**
+   * MCP Agent 的派单层级门禁。Human REST 不调用它，仍保留最高协调者的直派能力。
+   */
+  async assertAgentMayDelegateTo(input: {
+    delegatorAgentId: string;
+    assignee: string;
+    teamId?: string | null;
+  }): Promise<void> {
+    const [delegator, assignee] = await Promise.all([
+      this.options.agents.get(input.delegatorAgentId),
+      this.options.agents.get(input.assignee),
+    ]);
+
+    if (
+      input.teamId !== null &&
+      input.teamId !== undefined &&
+      input.teamId !== assignee.teamId
+    ) {
+      throw new CoagentError(
+        'conflict',
+        `显式团队归属 ${input.teamId} 与执行者 ${assignee.name} 的团队 ` +
+          `${assignee.teamId ?? '（独立）'} 不一致。`,
+        {
+          details: {
+            delegatorAgentId: delegator.id,
+            assigneeAgentId: assignee.id,
+            assigneeTeamId: assignee.teamId,
+            requestedTeamId: input.teamId,
+          },
+        },
+      );
+    }
+
+    if (delegator.role === 'manager') {
+      if (assignee.role === 'leader') return;
+      if (assignee.role === 'worker') {
+        if (input.teamId !== null && input.teamId !== undefined) {
+          throw new CoagentError(
+            'conflict',
+            `任务显式归属团队 ${input.teamId}，Manager 不能借独立 Worker ${assignee.name} ` +
+              '绕过该团队的 Leader；请把整块工作派给该团队 Leader。',
+            {
+              details: {
+                delegatorAgentId: delegator.id,
+                assigneeAgentId: assignee.id,
+                requestedTeamId: input.teamId,
+              },
+            },
+          );
+        }
+        if (assignee.teamId === null) return;
+        throw new CoagentError(
+          'conflict',
+          `Manager 不能越级把任务直接派给团队 ${assignee.teamId} 的 Worker ${assignee.name}；` +
+            '请把整块工作派给该团队的 Leader。',
+          {
+            details: {
+              delegatorAgentId: delegator.id,
+              assigneeAgentId: assignee.id,
+              teamId: assignee.teamId,
+            },
+          },
+        );
+      }
+    }
+
+    if (delegator.role === 'leader') {
+      if (assignee.role === 'worker' && assignee.teamId === delegator.teamId) return;
+      throw new CoagentError(
+        'conflict',
+        `Leader ${delegator.name} 只能给本团队 Worker 派单；${assignee.name} 不在它的 Worker 指挥范围内。`,
+        {
+          details: {
+            delegatorAgentId: delegator.id,
+            delegatorTeamId: delegator.teamId,
+            assigneeAgentId: assignee.id,
+            assigneeRole: assignee.role ?? null,
+            assigneeTeamId: assignee.teamId,
+          },
+        },
+      );
+    }
+
+    throw new CoagentError(
+      'conflict',
+      `Agent ${delegator.name} 的角色 ${delegator.role ?? 'unknown'} 不能使用 delegate_task 派单。`,
+      { details: { delegatorAgentId: delegator.id, role: delegator.role ?? null } },
+    );
+  }
+
   readSpec(task: TaskRecord): string {
     return readSpec(task.dir);
   }
@@ -345,14 +534,86 @@ export class TaskService {
   readThread(filter: {
     taskId?: string;
     conversationId?: string;
+    since?: number;
     limit?: number;
   }): Promise<KernelEvent[]> {
     return this.options.eventLog.query({
       ...(filter.taskId !== undefined ? { taskId: filter.taskId } : {}),
       ...(filter.conversationId !== undefined ? { conversationId: filter.conversationId } : {}),
+      ...(filter.since !== undefined ? { since: filter.since } : {}),
       limit: filter.limit ?? 100,
       order: 'asc',
     });
+  }
+
+  /** MCP 读取线程前的成员门禁；成员关系只从协作空间权威表读取。 */
+  async assertThreadReadableByAgent(input: {
+    agentId: string;
+    taskId?: string;
+    conversationId?: string;
+  }): Promise<void> {
+    const subjectType = input.taskId !== undefined ? 'task' : 'conversation';
+    const subjectId = input.taskId ?? input.conversationId;
+    if (subjectId === undefined) {
+      throw new CoagentError('invalid_request', '读取线程时必须给 taskId 或 conversationId。');
+    }
+
+    const target = await this.options.spaces.requireForSubject(subjectType, subjectId);
+    let afterId: string | undefined;
+    for (;;) {
+      const spaces = await this.options.spaces.spacesForMember(
+        { type: 'agent', id: input.agentId },
+        {
+          limit: 1_000,
+          ...(afterId !== undefined ? { afterId } : {}),
+        },
+      );
+      if (spaces.some((space) => space.id === target.id)) return;
+      if (spaces.length < 1_000) break;
+      afterId = spaces.at(-1)!.id;
+    }
+
+    const historicalIdentities = new Set(
+      (await this.options.spaces.identitiesForMember({ type: 'agent', id: input.agentId })).map(
+        formatMemberRef,
+      ),
+    );
+    let since = 0;
+    for (;;) {
+      const events = await this.options.eventLog.query({
+        ...(subjectType === 'task' ? { taskId: subjectId } : { conversationId: subjectId }),
+        types: [
+          SPACE_EVENT_TYPES.created,
+          SPACE_EVENT_TYPES.memberAdded,
+          SPACE_EVENT_TYPES.memberRemoved,
+        ],
+        since,
+        limit: 1_000,
+        order: 'asc',
+      });
+      const wasMember = events.some((event) => {
+        if (event.type === SPACE_EVENT_TYPES.created) {
+          const members = event.payload.members;
+          return (
+            Array.isArray(members) &&
+            members.some(
+              (member) => typeof member === 'string' && historicalIdentities.has(member),
+            )
+          );
+        }
+        const member = event.payload.member;
+        return typeof member === 'string' && historicalIdentities.has(member);
+      });
+      if (wasMember) return;
+      if (events.length < 1_000) break;
+      since = events.at(-1)!.seq;
+    }
+
+    throw new CoagentError(
+      'conflict',
+      `你不是协作空间「${target.title}」的成员，不能读取这条线程。`,
+      { details: { agentId: input.agentId, spaceId: target.id, subjectType, subjectId } },
+    );
   }
 
   inboxProjection(): InboxProjection {
@@ -879,6 +1140,28 @@ export class TaskService {
   }
 
   /**
+   * 一个任务可能后来又被挂进别的会话，但唤醒链必须始终回到最初物化它的根会话。
+   * ConversationStore 已按 link.created_at、conversation_id 稳定排序，因此只取第一条。
+   */
+  private async rootConversationIdForTask(taskId: string): Promise<string | null> {
+    const [conversationId] = await this.conversations.linkedConversations('task', taskId);
+    return conversationId ?? null;
+  }
+
+  /** TaskService 内所有会唤醒 Agent 的任务消息都必须携带同一条根会话 lineage。 */
+  private async sendTaskAgent(
+    agentId: string,
+    taskId: string,
+    message: Omit<DispatchMessage, 'taskId' | 'conversationId'>,
+  ): Promise<unknown> {
+    return this.options.agents.send(agentId, {
+      ...message,
+      taskId,
+      conversationId: await this.rootConversationIdForTask(taskId),
+    });
+  }
+
+  /**
    * `request` / `escalate` 共用的最后一步：过防循环三段式，过了就真的投递。
    *
    * 计数**先自增再判断**——即使这一次因为熔断没投给原定收件人，这次尝试本身
@@ -943,10 +1226,9 @@ export class TaskService {
     try {
       // actor 是真实发件人，不是内核——收件人的事件流里应看到"是谁在跟它说话"，
       // 而不是把每一条 request/escalate 都记成内核说的话。
-      await this.options.agents.send(input.recipientAgentId, {
+      await this.sendTaskAgent(input.recipientAgentId, task.id, {
         text: input.text,
         actor: actorForAgent(input.senderAgentId),
-        taskId: task.id,
       });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -1067,8 +1349,228 @@ export class TaskService {
   }
 
   // -------------------------------------------------------------------------
-  // delegate：原子化四步（SPEC §10）
+  // create / assign / delegate：任务建立与派发（SPEC §10）
   // -------------------------------------------------------------------------
+
+  /**
+   * 建立尚未指派的任务现场。
+   *
+   * 它与 {@link delegate} 刻意分开：create 不解析/唤醒 Agent，也不发送派单消息；
+   * 成功边界只有任务记录、目录骨架与 task_thread 空间。
+   */
+  async create(input: CreateTaskRequest): Promise<TaskRecord> {
+    if (input.conversationId) await this.conversations.require(input.conversationId);
+    const effectiveProjectId =
+      input.projectId === null || input.projectId === undefined
+        ? null
+        : (await this.requireProjectOpenForWork(input.projectId)).id;
+    const effectiveTeamId =
+      input.teamId === null || input.teamId === undefined
+        ? null
+        : await this.options.teams.requireTeamName(input.teamId);
+
+    const taskId = newId('task');
+    const dir = path.join(this.options.tasksRoot, taskId);
+    const undo: Array<() => Promise<void>> = [];
+    let task: TaskRecord | null = null;
+
+    try {
+      task = await this.tasks.create({
+        id: taskId,
+        title: input.title,
+        status: 'unassigned',
+        dir,
+        delegatedBy: input.delegatedBy,
+        assigneeAgentId: null,
+        teamId: effectiveTeamId,
+        projectId: effectiveProjectId,
+        requiresHumanAcceptance:
+          input.requiresHumanAcceptance ?? defaultRequiresHumanAcceptance(input.delegatedBy),
+      });
+      undo.push(() => this.tasks.hardDeleteForRollback(taskId));
+
+      const space = await this.options.spaces.openTaskThreadSpace({
+        taskId,
+        title: input.title,
+        delegatedBy: input.delegatedBy,
+        assigneeAgentId: null,
+      });
+      undo.push(() => this.options.spaces.hardDeleteSpaceForRollback(space.id));
+
+      if (input.conversationId) {
+        const conversationId = input.conversationId;
+        await this.conversations.link(conversationId, 'task', taskId);
+        undo.push(() => this.conversations.unlink(conversationId, 'task', taskId));
+        await this.options.eventLog.append({
+          type: CONVERSATION_EVENT_TYPES.taskMaterialized,
+          actor: input.delegatedBy,
+          conversationId,
+          taskId,
+          teamId: task.teamId,
+          projectId: task.projectId,
+          payload: { taskId, title: task.title },
+        });
+      }
+
+      createTaskDirectory(dir, {
+        taskId,
+        title: input.title,
+        spec: input.spec,
+        delegatedBy: input.delegatedBy,
+      });
+      undo.push(async () => removeTaskDirectory(dir));
+
+      await this.options.eventLog.append({
+        type: TASK_EVENT_TYPES.created,
+        actor: input.delegatedBy,
+        taskId,
+        teamId: task.teamId,
+        projectId: task.projectId,
+        ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+        payload: {
+          title: task.title,
+          status: task.status,
+          dir: task.dir,
+          requiresHumanAcceptance: task.requiresHumanAcceptance,
+          specPreview: clip(input.spec.trim(), 500),
+        },
+      });
+      this.options.onLog?.(`任务 ${taskId} 已建立，等待指派`);
+      return task;
+    } catch (error) {
+      const cleanupErrors = await runCompensations(undo, this.options.onError);
+      await this.options.eventLog
+        .append({
+          type: TASK_EVENT_TYPES.createFailed,
+          actor: input.delegatedBy,
+          payload: {
+            taskId,
+            title: input.title,
+            reason: error instanceof Error ? error.message : String(error),
+            rolledBack: cleanupErrors.length === 0,
+            cleanupErrors,
+          },
+        })
+        .catch((logError) => this.options.onError?.(logError));
+      if (cleanupErrors.length > 0) {
+        throw materializationCompensationError({
+          taskId,
+          action: '创建',
+          primary: error,
+          cleanupErrors,
+        });
+      }
+      throw error;
+    }
+  }
+
+  /** 把一个未指派任务交给唯一执行者；成员同步或投递失败会补偿回未指派。 */
+  assign(request: AssignTaskRequest): Promise<TaskRecord> {
+    return this.withTaskLock(request.taskId, () =>
+      this.idempotent(
+        'assign_task',
+        {
+          callerId: request.actor,
+          subjectId: request.taskId,
+          key: request.idempotencyKey ?? null,
+        },
+        async () => {
+          const task = await this.tasks.require(request.taskId);
+          const assignee = await this.options.agents.get(request.assignee);
+          this.assertExecutableAssignee(assignee);
+          const note = request.note ?? `指派给 ${assignee.name}`;
+          const rollbackSnapshot = await this.tasks.snapshotForCompensation(task.id);
+          const assigned = await this.applyTransition(task, 'assign_task', {
+            actor: request.actor,
+            note,
+            patch: { assigneeAgentId: assignee.id },
+          });
+
+          let memberAdded = false;
+          try {
+            memberAdded = await this.options.spaces.attachTaskAssignee({
+              taskId: task.id,
+              agentId: assignee.id,
+              reason: note,
+            });
+            const dispatchText = renderDispatchMessage(assigned, { note });
+            await this.options.eventLog.append({
+              type: TASK_EVENT_TYPES.delegated,
+              actor: request.actor,
+              taskId: assigned.id,
+              agentId: assignee.id,
+              teamId: assigned.teamId,
+              projectId: assigned.projectId,
+              payload: {
+                assigneeAgentId: assignee.id,
+                assigneeName: assignee.name,
+                dir: assigned.dir,
+                note,
+                message: dispatchText,
+              },
+            });
+            await this.sendTaskAgent(assignee.id, assigned.id, {
+              text: dispatchText,
+              actor: request.actor,
+            });
+            this.options.onLog?.(`任务 ${assigned.id} 已指派给 ${assignee.name}`);
+            return assigned;
+          } catch (error) {
+            if (memberAdded) {
+              try {
+                await this.options.spaces.detachTaskAssigneeForRollback({
+                  taskId: task.id,
+                  agentId: assignee.id,
+                  reason: '指派失败，恢复为未指派',
+                });
+              } catch (rollbackError) {
+                throw sagaCompensationError({
+                  taskId: task.id,
+                  action: '指派',
+                  primary: error,
+                  compensation: rollbackError,
+                  retainedAuthority: `assigned / ${assignee.id}`,
+                });
+              }
+            }
+            await this.rollbackAssign(assigned, rollbackSnapshot, error);
+            throw error;
+          }
+        },
+      ),
+    );
+  }
+
+  private async rollbackAssign(
+    current: TaskRecord,
+    snapshot: TaskCompensationSnapshot,
+    cause: unknown,
+  ): Promise<void> {
+    const reason = errorMessage(cause);
+    const reverted = await this.tasks.restoreCompensationSnapshot(snapshot, current);
+    if (reverted === null) {
+      throw new CoagentError('internal', `任务 ${current.id} 指派失败后无法恢复指派前的完整记录`, {
+        details: {
+          taskId: current.id,
+          expected: 'assigned',
+          restoredStatus: snapshot.record.status,
+        },
+        cause,
+      });
+    }
+    await this.options.eventLog.append({
+      type: TASK_EVENT_TYPES.assignRolledBack,
+      actor: ACTOR_KERNEL,
+      taskId: reverted.id,
+      teamId: reverted.teamId,
+      projectId: reverted.projectId,
+      payload: {
+        failedAssigneeAgentId: current.assigneeAgentId,
+        restoredStatus: reverted.status,
+        reason,
+      },
+    });
+  }
 
   /**
    * 派单。**四步要么全成、要么全不成**（SPEC §10）：
@@ -1140,6 +1642,7 @@ export class TaskService {
     // 前置校验放在建任何东西之前：派单目标不存在是最常见的失败，
     // 让它在"什么都还没建"的时候失败，回滚就完全不必发生。
     const assignee = await this.options.agents.get(input.assignee);
+    this.assertExecutableAssignee(assignee);
     if (input.conversationId) await this.conversations.require(input.conversationId);
     // 校验的是**生效的**那个项目引用（显式参数优先，其次是执行者自己的归属），
     // 而不是只校验显式参数：落库的是哪个就该校验哪个。
@@ -1169,6 +1672,7 @@ export class TaskService {
       task = await this.tasks.create({
         id: taskId,
         title: input.title,
+        status: 'assigned',
         dir,
         delegatedBy: input.delegatedBy,
         assigneeAgentId: assignee.id,
@@ -1256,19 +1760,15 @@ export class TaskService {
       });
 
       // 4) 投递/唤醒 Worker —— 这一步才是"通知"，前三步只是"创建"
-      await this.options.agents.send(assignee.id, {
+      await this.sendTaskAgent(assignee.id, taskId, {
         text: dispatchText,
         actor: input.delegatedBy,
-        taskId,
-        conversationId: input.conversationId ?? null,
       });
 
       this.options.onLog?.(`任务 ${taskId} 已派给 ${assignee.name}`);
       return task;
     } catch (error) {
-      for (const step of undo.reverse()) {
-        await step().catch((cleanupError) => this.options.onError?.(cleanupError));
-      }
+      const cleanupErrors = await runCompensations(undo, this.options.onError);
       await this.options.eventLog
         .append({
           type: TASK_EVENT_TYPES.delegateFailed,
@@ -1280,10 +1780,19 @@ export class TaskService {
             assigneeAgentId: assignee.id,
             assigneeName: assignee.name,
             reason: error instanceof Error ? error.message : String(error),
-            rolledBack: true,
+            rolledBack: cleanupErrors.length === 0,
+            cleanupErrors,
           },
         })
         .catch((logError) => this.options.onError?.(logError));
+      if (cleanupErrors.length > 0) {
+        throw materializationCompensationError({
+          taskId,
+          action: '派单',
+          primary: error,
+          cleanupErrors,
+        });
+      }
       throw error;
     }
   }
@@ -1313,10 +1822,32 @@ export class TaskService {
     actor?: string;
     /** 绕过 Manager 直接派单（SPEC §12：人的直接控制面） */
     direct?: boolean;
+    /** Manager 工作台专用前置条件：缺失时失败，不允许静默退化为直派。 */
+    requireManager?: boolean;
   }): Promise<StartWorkResult> {
     const actor = input.actor ?? ACTOR_HUMAN;
     const title = (input.title?.trim() || deriveTitle(input.request)).slice(0, 200);
     const manager = input.direct === true ? null : await this.findManager();
+
+    const managerUnavailable =
+      manager === null ||
+      (manager.state !== undefined && !wakesOnMessage(manager.state as AgentState));
+    if (input.requireManager === true && managerUnavailable) {
+      throw new CoagentError(
+        'precondition_failed',
+        manager === null
+          ? '当前 Workspace 没有 Manager；请运行 `coagent manager init` 后重试。'
+          : `Manager「${manager.name}」当前状态为 ${manager.state}，不能接收消息；请先恢复它再重试。`,
+        {
+          details: {
+            requireManager: true,
+            ...(manager === null
+              ? { reason: 'manager_missing' }
+              : { reason: 'manager_unavailable', managerId: manager.id, state: manager.state }),
+          },
+        },
+      );
+    }
 
     if (manager !== null && !input.assignee) {
       // 人的显式指定一律**当场校验、原样带到派单那一刻**（下面的 hint），
@@ -1516,6 +2047,7 @@ export class TaskService {
     options: { actor: string; note?: string | null; patch?: TransitionPatch; agentId?: string | null },
   ): Promise<TaskRecord> {
     const to: TaskStatus = assertTransition(task.status, trigger);
+    const snapshot = await this.tasks.snapshotForCompensation(task.id);
     const updated = await this.tasks.transition(task.id, task.status, to, {
       ...(options.patch ?? {}),
       note: options.note ?? null,
@@ -1529,36 +2061,137 @@ export class TaskService {
       );
     }
 
-    await this.options.eventLog.append({
-      type: TASK_EVENT_TYPES.statusChanged,
-      actor: options.actor,
-      taskId: task.id,
-      teamId: updated.teamId,
-      projectId: updated.projectId,
-      ...(options.agentId ? { agentId: options.agentId } : {}),
-      payload: {
-        from: task.status,
-        to,
-        trigger,
-        label: transitionLabel(trigger),
-        note: options.note ?? null,
-      },
-    });
+    try {
+      await this.options.eventLog.append({
+        type: TASK_EVENT_TYPES.statusChanged,
+        actor: options.actor,
+        taskId: task.id,
+        teamId: updated.teamId,
+        projectId: updated.projectId,
+        ...(options.agentId ? { agentId: options.agentId } : {}),
+        payload: {
+          from: task.status,
+          to,
+          trigger,
+          label: transitionLabel(trigger),
+          note: options.note ?? null,
+        },
+      });
+    } catch (eventError) {
+      try {
+        const restored = await this.tasks.restoreCompensationSnapshot(snapshot, updated);
+        if (restored === null) {
+          throw new Error('任务行已被再次修改，条件恢复未命中');
+        }
+      } catch (rollbackError) {
+        throw new CoagentError(
+          'internal',
+          `任务 ${task.id} 的 ${trigger} 状态事件写入失败，且旧记录补偿也失败：` +
+            `${errorMessage(eventError)}；补偿：${errorMessage(rollbackError)}`,
+          {
+            details: {
+              taskId: task.id,
+              trigger,
+              eventError: errorMessage(eventError),
+              compensationError: errorMessage(rollbackError),
+            },
+            cause: rollbackError,
+          },
+        );
+      }
+      throw eventError;
+    }
 
-    // 任务收尾 → 冻结它的协作空间（24 号票第 10 条：冻结而非删除，历史可读、
-    // 不再投递）。同步失败**不回滚状态迁移**：任务确实已经完成了，为了一条成员表
-    // 的状态把它推回 submitted 毫无道理。但要如实记错——一个"任务完了、空间还活着"
-    // 的不一致会让 21 号票的可达性判定给出过期答案。
-    if (isTaskSettled(to)) {
-      await this.options.spaces
-        .syncSubjectStatus({
+    // 任务暂停/收尾 → 冻结线程；从暂停恢复 → 解冻。空间状态是任务状态的派生投影，
+    // 所以所有入口都在这一处同步，CLI/REST 不各写一遍。
+    const desiredSpaceStatus =
+      to === 'paused' || isTaskSettled(to)
+        ? 'frozen'
+        : task.status === 'paused' && to === 'assigned'
+          ? 'active'
+          : null;
+    if (desiredSpaceStatus !== null) {
+      try {
+        await this.options.spaces.syncSubjectStatus({
           subjectType: 'task',
           subjectId: task.id,
-          desired: 'frozen',
+          desired: desiredSpaceStatus,
           actor: ACTOR_KERNEL,
-          note: `任务已${to === 'completed' ? '验收关单' : '撤销'}，线程收尾`,
-        })
-        .catch((error) => this.options.onError?.(error));
+          note:
+            to === 'paused'
+              ? '任务暂停，线程冻结'
+              : desiredSpaceStatus === 'active'
+                ? '任务恢复，线程重新开放'
+                : `任务已${to === 'completed' ? '验收关单' : '撤销'}，线程收尾`,
+        });
+      } catch (spaceError) {
+        // 空间自身的反向补偿也失败时，空间仍是新状态。此时任务也必须
+        // 保留新状态，否则会把原本一致的两个权威各退一半。仍向调用方报错，
+        // 因为空间状态事件没有持久化，不能把这当成完整成功。
+        if (
+          spaceError instanceof CoagentError &&
+          spaceError.details?.spaceCompensationFailed === true
+        ) {
+          throw spaceError;
+        }
+
+        let restored: TaskRecord | null;
+        try {
+          restored = await this.tasks.restoreCompensationSnapshot(snapshot, updated);
+          if (restored === null) throw new Error('任务行已被再次修改，条件恢复未命中');
+        } catch (taskCompensationError) {
+          throw new CoagentError(
+            'internal',
+            `任务 ${task.id} 的 ${trigger} 线程空间同步失败，且任务快照补偿也失败：` +
+              `${errorMessage(spaceError)}；补偿：${errorMessage(taskCompensationError)}`,
+            {
+              details: {
+                taskId: task.id,
+                trigger,
+                spaceError: errorMessage(spaceError),
+                compensationError: errorMessage(taskCompensationError),
+              },
+              cause: taskCompensationError,
+            },
+          );
+        }
+
+        try {
+          await this.options.eventLog.append({
+            type: TASK_EVENT_TYPES.statusSpaceSyncRolledBack,
+            actor: ACTOR_KERNEL,
+            taskId: restored.id,
+            teamId: restored.teamId,
+            projectId: restored.projectId,
+            ...(restored.assigneeAgentId ? { agentId: restored.assigneeAgentId } : {}),
+            payload: {
+              attemptedTrigger: trigger,
+              attemptedStatus: updated.status,
+              restoredStatus: restored.status,
+              reason: errorMessage(spaceError),
+            },
+          });
+        } catch (auditError) {
+          this.options.onError?.(auditError);
+          throw new CoagentError(
+            'internal',
+            `任务 ${task.id} 的 ${trigger} 线程空间同步失败，任务已恢复，` +
+              `但补偿审计事件写入也失败：${errorMessage(spaceError)}；` +
+              `审计：${errorMessage(auditError)}`,
+            {
+              details: {
+                taskId: task.id,
+                trigger,
+                spaceError: errorMessage(spaceError),
+                auditError: errorMessage(auditError),
+                restoredStatus: restored.status,
+              },
+              cause: auditError,
+            },
+          );
+        }
+        throw spaceError;
+      }
     }
     return updated;
   }
@@ -1577,6 +2210,38 @@ export class TaskService {
       'conflict',
       `任务 ${task.id} 的执行者不是你，不能${action}。它派给了 ${task.assigneeAgentId ?? '（无）'}。`,
       { details: { taskId: task.id, assigneeAgentId: task.assigneeAgentId, callerAgentId: agentId } },
+    );
+  }
+
+  /** Manager 只编排、不执行；把任务派给它会生成一个没有 ack/submit 能力的死单。 */
+  private assertExecutableAssignee(agent: TaskAgentRef): void {
+    if (agent.role !== 'manager') return;
+    throw new CoagentError(
+      'invalid_request',
+      `Manager「${agent.name}」不能承接任务：Manager 的工具面没有 ack_task / submit_task。` +
+        '请改派给 Leader 或 Worker。',
+      { details: { agentId: agent.id, role: agent.role } },
+    );
+  }
+
+  /** Agent 只能处置自己派出的任务；没有 agentId 的人类入口保留最高协调权。 */
+  private assertDelegator(
+    task: TaskRecord,
+    agentId: string | null | undefined,
+    action: string,
+  ): void {
+    if (!agentId) return;
+    if (agentIdOfActor(task.delegatedBy) === agentId) return;
+    throw new CoagentError(
+      'conflict',
+      `任务 ${task.id} 的派单方不是你，不能${action}。它由 ${task.delegatedBy} 派出。`,
+      {
+        details: {
+          taskId: task.id,
+          delegatedBy: task.delegatedBy,
+          callerAgentId: agentId,
+        },
+      },
     );
   }
 
@@ -1744,12 +2409,11 @@ export class TaskService {
   ): Promise<TaskReviewer | null> {
     try {
       const reviewer = await this.options.agents.get(reviewerId);
-      await this.options.agents.send(reviewerId, {
+      await this.sendTaskAgent(reviewerId, task.id, {
         text: renderReviewRequestMessage(task, parsed, {
           requiresHumanAcceptance: task.requiresHumanAcceptance,
         }),
         actor: ACTOR_KERNEL,
-        taskId: task.id,
       });
       await this.options.eventLog.append({
         type: TASK_EVENT_TYPES.reviewRequested,
@@ -1810,6 +2474,7 @@ export class TaskService {
     return this.withTaskLock(request.taskId, () =>
       this.idempotent('accept_result', TaskService.scopeOf(request), async () => {
         const task = await this.tasks.require(request.taskId);
+        this.assertDelegator(task, request.agentId, '验收');
         return this.doAccept(task, {
           actor: request.actor,
           note: request.note ?? null,
@@ -1983,6 +2648,7 @@ export class TaskService {
     return this.withTaskLock(request.taskId, () =>
       this.idempotent('cancel_task', TaskService.scopeOf(request), async () => {
         const task = await this.tasks.require(request.taskId);
+        this.assertDelegator(task, request.agentId, '撤单');
         const cancelled = await this.applyTransition(task, 'cancel_task', {
           actor: request.actor,
           note: request.reason,
@@ -1993,10 +2659,9 @@ export class TaskService {
         let notified = false;
         if (cancelled.assigneeAgentId !== null) {
           try {
-            await this.options.agents.send(cancelled.assigneeAgentId, {
+            await this.sendTaskAgent(cancelled.assigneeAgentId, cancelled.id, {
               text: renderCancelMessage(cancelled, request.reason),
               actor: request.actor,
-              taskId: cancelled.id,
             });
             notified = true;
           } catch (error) {
@@ -2024,6 +2689,380 @@ export class TaskService {
   }
 
   /**
+   * 普通暂停：先冻结任务现场，再把协作式停手通知送给 Worker，但不硬杀
+   * Agent 级进程。通知投不出去时会恢复任务与线程快照并报错，不返回一个
+   * 实际上没有协作停下来的“成功”。`notifyAssignee: false` 仅供 emergency：
+   * 那条路由 Supervisor 的硬中断提供停手确定性，不发协作通知。
+   *
+   * 同一个 Agent 可能同时名下有多个任务，而 Supervisor 当前只知道“这个 Agent
+   * 正在一回合”，不知道回合属于哪个 task。这里硬杀会误伤别的任务；需要立即
+   * 物理停止时走 emergency-stop，由 Supervisor 的唯一中断判据执法。
+   */
+  pause(request: TransitionRequest & { notifyAssignee?: boolean }): Promise<TaskRecord> {
+    return this.withTaskLock(request.taskId, () =>
+      this.idempotent('pause_task', TaskService.scopeOf(request), async () => {
+        const task = await this.tasks.require(request.taskId);
+        const rollbackSnapshot = await this.tasks.snapshotForCompensation(task.id);
+        const paused = await this.applyTransition(task, 'pause_task', {
+          actor: request.actor,
+          note: request.note ?? null,
+          ...(request.agentId ? { agentId: request.agentId } : {}),
+        });
+        let notified = false;
+        if (request.notifyAssignee !== false && paused.assigneeAgentId !== null) {
+          try {
+            await this.sendTaskAgent(paused.assigneeAgentId, paused.id, {
+              text: renderPauseMessage(paused, request.note ?? null),
+              actor: request.actor,
+            });
+            notified = true;
+          } catch (error) {
+            await this.rollbackPauseAfterNotificationFailure(paused, rollbackSnapshot, error);
+            throw error;
+          }
+        }
+        await this.options.eventLog.append({
+          type: TASK_EVENT_TYPES.paused,
+          actor: request.actor,
+          taskId: paused.id,
+          teamId: paused.teamId,
+          projectId: paused.projectId,
+          ...(paused.assigneeAgentId ? { agentId: paused.assigneeAgentId } : {}),
+          payload: {
+            note: request.note ?? null,
+            assigneeAgentId: paused.assigneeAgentId,
+            notified,
+          },
+        });
+        return paused;
+      }),
+    );
+  }
+
+  private async rollbackPauseAfterNotificationFailure(
+    paused: TaskRecord,
+    snapshot: TaskCompensationSnapshot,
+    cause: unknown,
+  ): Promise<void> {
+    try {
+      await this.options.spaces.syncSubjectStatus({
+        subjectType: 'task',
+        subjectId: paused.id,
+        desired: 'active',
+        actor: ACTOR_KERNEL,
+        note: '协作式暂停通知失败，线程恢复开放',
+      });
+    } catch (spaceRollbackError) {
+      // 解冻行已落库、事件补偿却失败时，空间已是 active。尝试也把
+      // 任务恢复为旧快照，优先保住两个权威的当前一致性。
+      if (
+        spaceRollbackError instanceof CoagentError &&
+        spaceRollbackError.details?.spaceCompensationFailed === true &&
+        spaceRollbackError.details?.retainedSpaceStatus === 'active'
+      ) {
+        const restored = await this.tasks.restoreCompensationSnapshot(snapshot, paused);
+        if (restored !== null) {
+          throw new CoagentError(
+            'internal',
+            `任务 ${paused.id} 的暂停通知失败，状态已恢复，` +
+              `但线程解冻审计失败：${errorMessage(cause)}；${errorMessage(spaceRollbackError)}`,
+            {
+              details: {
+                taskId: paused.id,
+                notificationError: errorMessage(cause),
+                spaceRollbackError: errorMessage(spaceRollbackError),
+                restoredStatus: restored.status,
+              },
+              cause: spaceRollbackError,
+            },
+          );
+        }
+      }
+      throw new CoagentError(
+        'internal',
+        `任务 ${paused.id} 的暂停通知失败，且无法将线程恢复为 active：` +
+          `${errorMessage(cause)}；补偿：${errorMessage(spaceRollbackError)}`,
+        {
+          details: {
+            taskId: paused.id,
+            notificationError: errorMessage(cause),
+            spaceRollbackError: errorMessage(spaceRollbackError),
+            retainedAuthority: 'paused / frozen',
+          },
+          cause: spaceRollbackError,
+        },
+      );
+    }
+
+    let restored: TaskRecord;
+    try {
+      const result = await this.tasks.restoreCompensationSnapshot(snapshot, paused);
+      if (result === null) throw new Error('任务行已被再次修改，条件恢复未命中');
+      restored = result;
+    } catch (taskRollbackError) {
+      // 空间已先解冻；任务却因并发写入不能回滚时，尽量重新冻结，
+      // 把空间重新对齐到仍然是 paused 的任务权威。
+      let realignError: unknown = null;
+      try {
+        await this.options.spaces.syncSubjectStatus({
+          subjectType: 'task',
+          subjectId: paused.id,
+          desired: 'frozen',
+          actor: ACTOR_KERNEL,
+          note: '暂停补偿遇到并发修改，线程重新对齐任务状态',
+        });
+      } catch (error) {
+        realignError = error;
+      }
+      throw new CoagentError(
+        'internal',
+        `任务 ${paused.id} 的暂停通知失败，且任务快照补偿失败：` +
+          `${errorMessage(cause)}；补偿：${errorMessage(taskRollbackError)}` +
+          (realignError === null ? '' : `；线程重新对齐也失败：${errorMessage(realignError)}`),
+        {
+          details: {
+            taskId: paused.id,
+            notificationError: errorMessage(cause),
+            taskRollbackError: errorMessage(taskRollbackError),
+            ...(realignError === null ? {} : { realignError: errorMessage(realignError) }),
+          },
+          cause: taskRollbackError,
+        },
+      );
+    }
+
+    await this.options.eventLog.append({
+      type: TASK_EVENT_TYPES.pauseRolledBack,
+      actor: ACTOR_KERNEL,
+      taskId: restored.id,
+      teamId: restored.teamId,
+      projectId: restored.projectId,
+      ...(restored.assigneeAgentId ? { agentId: restored.assigneeAgentId } : {}),
+      payload: {
+        attemptedStatus: paused.status,
+        restoredStatus: restored.status,
+        reason: errorMessage(cause),
+      },
+    });
+  }
+
+  /**
+   * 恢复：paused → assigned，重新投递完整任务现场，Worker 必须重新 ack。
+   *
+   * “创建/迁移成功但没人收到”不能留在 assigned；投递失败时经同一状态机补偿回
+   * paused，并留下两条状态事件，让时间流如实显示恢复尝试与回滚。
+   */
+  resume(request: TransitionRequest): Promise<TaskRecord> {
+    return this.withTaskLock(request.taskId, () =>
+      this.idempotent('resume_task', TaskService.scopeOf(request), async () => {
+        const task = await this.tasks.require(request.taskId);
+        const assigned = await this.applyTransition(task, 'resume_task', {
+          actor: request.actor,
+          note: request.note ?? null,
+          ...(request.agentId ? { agentId: request.agentId } : {}),
+        });
+        if (assigned.assigneeAgentId === null) {
+          await this.applyTransition(assigned, 'pause_task', {
+            actor: ACTOR_KERNEL,
+            note: '恢复失败：任务没有执行者，已回滚为暂停',
+          });
+          throw new CoagentError('precondition_failed', `任务 ${assigned.id} 没有执行者，无法恢复`, {
+            details: { taskId: assigned.id },
+          });
+        }
+        try {
+          await this.sendTaskAgent(assigned.assigneeAgentId, assigned.id, {
+            text: renderResumeMessage(assigned, request.note ?? null),
+            actor: request.actor,
+          });
+          return assigned;
+        } catch (error) {
+          await this.applyTransition(assigned, 'pause_task', {
+            actor: ACTOR_KERNEL,
+            note: '恢复投递失败，已回滚为暂停',
+          });
+          throw error;
+        }
+      }),
+    );
+  }
+
+  /**
+   * 改派：任务目录与验收归属不变，只替换唯一执行者。
+   *
+   * active/blocked 任务都回到 assigned 让新人重新 ack；paused 仍保持 paused，
+   * 不借“换人”偷偷恢复。任务线程成员与投递任一步失败都会补偿回原执行者/原状态。
+   */
+  reassign(
+    request: TransitionRequest & { assignee: string },
+  ): Promise<TaskRecord> {
+    return this.withTaskLock(request.taskId, () =>
+      this.idempotent('reassign_task', TaskService.scopeOf(request), async () => {
+        const task = await this.tasks.require(request.taskId);
+        const nextAssignee = await this.options.agents.get(request.assignee);
+        this.assertExecutableAssignee(nextAssignee);
+        if (task.assigneeAgentId === null) {
+          throw new CoagentError('precondition_failed', `任务 ${task.id} 当前没有执行者，不能按改派处理`, {
+            details: { taskId: task.id },
+          });
+        }
+        if (task.assigneeAgentId === nextAssignee.id) {
+          throw new CoagentError('conflict', `任务 ${task.id} 已经派给 ${nextAssignee.name}，无需重复改派。`, {
+            details: { taskId: task.id, assigneeAgentId: nextAssignee.id },
+          });
+        }
+        if (task.delegatedBy === actorForAgent(nextAssignee.id)) {
+          throw new CoagentError('conflict', `派单方 ${nextAssignee.name} 不能把同一个任务改派给自己。`, {
+            details: { taskId: task.id, delegatedBy: task.delegatedBy, assigneeAgentId: nextAssignee.id },
+          });
+        }
+
+        const previousAssigneeId = task.assigneeAgentId;
+        const note = request.note ?? `改派给 ${nextAssignee.name}`;
+        const rollbackSnapshot = await this.tasks.snapshotForCompensation(task.id);
+        const reassigned = await this.applyTransition(task, 'reassign_task', {
+          actor: request.actor,
+          note,
+          ...(request.agentId ? { agentId: request.agentId } : {}),
+          patch: { assigneeAgentId: nextAssignee.id },
+        });
+
+        let spaceReplaced = false;
+        let previousAssigneeNotified = false;
+        try {
+          await this.options.spaces.replaceTaskAssignee({
+            taskId: task.id,
+            previousAgentId: previousAssigneeId,
+            nextAgentId: nextAssignee.id,
+            reason: note,
+          });
+          spaceReplaced = true;
+
+          if (task.status !== 'paused') {
+            // 先让旧执行者确认停手，再把现场交给新人。反过来排序时，
+            // 旧人通知失败已经无法阻止新人开工，会造成两人同时改一个任务目录。
+            await this.sendTaskAgent(previousAssigneeId, reassigned.id, {
+              text: renderReassignedAwayMessage(reassigned, nextAssignee.name, note),
+              actor: request.actor,
+            });
+            previousAssigneeNotified = true;
+
+            await this.sendTaskAgent(nextAssignee.id, reassigned.id, {
+              text: renderDispatchMessage(reassigned, {
+                note: `这是一次改派，请接手既有任务目录。${note}`,
+              }),
+              actor: request.actor,
+            });
+          }
+        } catch (error) {
+          if (spaceReplaced) {
+            try {
+              await this.options.spaces.replaceTaskAssignee({
+                taskId: task.id,
+                previousAgentId: nextAssignee.id,
+                nextAgentId: previousAssigneeId,
+                reason: '改派失败，恢复原执行者',
+              });
+            } catch (rollbackError) {
+              throw sagaCompensationError({
+                taskId: task.id,
+                action: '改派',
+                primary: error,
+                compensation: rollbackError,
+                retainedAuthority: `${reassigned.status} / ${nextAssignee.id}`,
+              });
+            }
+          }
+          const restored = await this.rollbackReassign(reassigned, rollbackSnapshot, error);
+          if (previousAssigneeNotified && restored.assigneeAgentId !== null) {
+            try {
+              await this.sendTaskAgent(restored.assigneeAgentId, restored.id, {
+                text: renderDispatchMessage(restored, {
+                  note: `改派未完成，你仍是当前执行者，请继续原任务。${note}`,
+                }),
+                actor: ACTOR_KERNEL,
+              });
+            } catch (restoreNoticeError) {
+              throw new CoagentError(
+                'internal',
+                `任务 ${task.id} 改派失败并已恢复原执行者，但恢复通知投递失败：` +
+                  `${errorMessage(error)}；恢复通知：${errorMessage(restoreNoticeError)}`,
+                {
+                  details: {
+                    taskId: task.id,
+                    primaryError: errorMessage(error),
+                    restoreNoticeError: errorMessage(restoreNoticeError),
+                    retainedAuthority: `${restored.status} / ${restored.assigneeAgentId}`,
+                  },
+                  cause: restoreNoticeError,
+                },
+              );
+            }
+          }
+          throw error;
+        }
+
+        if (task.status === 'blocked') {
+          await this.resolveTaskNotifications(reassigned, 'reassigned', request.actor, note);
+        }
+        await this.options.eventLog.append({
+          type: TASK_EVENT_TYPES.reassigned,
+          actor: request.actor,
+          taskId: reassigned.id,
+          teamId: reassigned.teamId,
+          projectId: reassigned.projectId,
+          agentId: nextAssignee.id,
+          payload: {
+            note,
+            previousAssigneeAgentId: previousAssigneeId,
+            nextAssigneeAgentId: nextAssignee.id,
+            previousAssigneeNotified,
+          },
+        });
+        return reassigned;
+      }),
+    );
+  }
+
+  private async rollbackReassign(
+    current: TaskRecord,
+    snapshot: TaskCompensationSnapshot,
+    cause: unknown,
+  ): Promise<TaskRecord> {
+    const reason = errorMessage(cause);
+    const original = snapshot.record;
+    const reverted = await this.tasks.restoreCompensationSnapshot(snapshot, current);
+    if (reverted === null) {
+      const error = new CoagentError('internal', `任务 ${current.id} 改派失败后无法恢复原状态`, {
+        details: {
+          taskId: current.id,
+          expected: current.status,
+          restoreStatus: original.status,
+          restoreAssigneeAgentId: original.assigneeAgentId,
+        },
+      });
+      this.options.onError?.(error);
+      throw error;
+    }
+    await this.options.eventLog.append({
+      type: TASK_EVENT_TYPES.reassignRolledBack,
+      actor: ACTOR_KERNEL,
+      taskId: current.id,
+      teamId: current.teamId,
+      projectId: current.projectId,
+      ...(original.assigneeAgentId ? { agentId: original.assigneeAgentId } : {}),
+      payload: {
+        failedAssigneeAgentId: current.assigneeAgentId,
+        restoredAssigneeAgentId: original.assigneeAgentId,
+        fromStatus: current.status,
+        restoredStatus: original.status,
+        reason,
+      },
+    });
+    return reverted;
+  }
+
+  /**
    * 打回重做并**立即回炉**（SPEC §8.3：submitted → revision → assigned）。
    *
    * 两步一气呵成是有意的：停在 revision 的任务没有任何人会去推它——
@@ -2036,6 +3075,8 @@ export class TaskService {
     return this.withTaskLock(request.taskId, () =>
       this.idempotent('request_revision', TaskService.scopeOf(request), async () => {
         const task = await this.tasks.require(request.taskId);
+        this.assertDelegator(task, request.agentId, '打回');
+        const rollbackSnapshot = await this.tasks.snapshotForCompensation(task.id);
         const marked = await this.applyTransition(task, 'request_revision', {
           actor: request.actor,
           note: request.reason,
@@ -2044,41 +3085,69 @@ export class TaskService {
           ...(request.agentId ? { agentId: request.agentId } : {}),
           patch: { bumpRevision: true },
         });
-        await this.resolveTaskNotifications(marked, 'rejected', request.actor, request.reason);
-        return this.redispatch(marked, {
+        const assigned = await this.redispatch(marked, {
           actor: request.actor,
           text: renderRevisionMessage(marked, request.reason),
           note: request.reason,
-        });
+        }, rollbackSnapshot);
+        // 只有 Worker 真正收到返工现场后，这条验收待办才算处理完。
+        // 提前清掉会在投递失败时留下 revision 任务，却没有任何待办提醒人。
+        await this.resolveTaskNotifications(assigned, 'rejected', request.actor, request.reason);
+        return assigned;
       }),
     );
   }
 
-  /**
-   * 解除阻塞并重新派单（SPEC §8.3：`blocked --> assigned` 解除后重派）。
-   *
-   * 没有这条路径的话 blocked 就是个死路：任务迁不出去、它挂着的收件箱条目
-   * 永远 resolve 不掉（违 SPEC §4「处理后条目 resolved」），而通知里那句
-   * "解除阻塞后重新派单"会指向一个不存在的操作。
-   */
+  /** Ticket 19 的 retry：只允许 blocked → assigned，并重新投递完整现场。 */
+  retry(request: TransitionRequest): Promise<TaskRecord> {
+    return this.retryBlocked(request, 'retry_task');
+  }
+
+  /** 04 号票的既有 MCP 名称保留为兼容入口，与 retry 共用唯一实现。 */
   unblock(request: TransitionRequest & { note: string }): Promise<TaskRecord> {
+    return this.retryBlocked(request, 'unblock_task');
+  }
+
+  private retryBlocked(
+    request: TransitionRequest,
+    operation: 'retry_task' | 'unblock_task',
+  ): Promise<TaskRecord> {
     return this.withTaskLock(request.taskId, () =>
-      // 作用域名与工具名一致（SPEC §10 的幂等键约定：工具名:调用方:任务:客户端键）
-      this.idempotent('unblock_task', TaskService.scopeOf(request), async () => {
+      this.idempotent(operation, TaskService.scopeOf(request), async () => {
         const task = await this.tasks.require(request.taskId);
-        if (task.status !== 'blocked') {
-          throw new CoagentError(
-            'invalid_transition',
-            `任务 ${task.id} 当前状态是 ${task.status}，不是阻塞态，无需解除。`,
-            { details: { taskId: task.id, from: task.status, trigger: 'redispatch' } },
-          );
-        }
-        await this.resolveTaskNotifications(task, 'unblocked', request.actor, request.note);
-        return this.redispatch(task, {
+        this.assertDelegator(task, request.agentId, '解除阻塞');
+        const note = request.note ?? '请重新尝试。';
+        const assigned = await this.applyTransition(task, 'retry_task', {
           actor: request.actor,
-          text: renderUnblockMessage(task, request.note),
-          note: request.note,
+          note,
+          ...(request.agentId ? { agentId: request.agentId } : {}),
         });
+        if (assigned.assigneeAgentId === null) {
+          await this.applyTransition(assigned, 'block_task', {
+            actor: ACTOR_KERNEL,
+            note: '重试失败：任务没有执行者，已回滚为阻塞',
+          });
+          throw new CoagentError('precondition_failed', `任务 ${task.id} 没有执行者，无法重试`, {
+            details: { taskId: task.id },
+          });
+        }
+
+        try {
+          await this.sendTaskAgent(assigned.assigneeAgentId, assigned.id, {
+            text: renderUnblockMessage(assigned, note),
+            actor: request.actor,
+          });
+        } catch (error) {
+          await this.applyTransition(assigned, 'block_task', {
+            actor: ACTOR_KERNEL,
+            note: '重试投递失败，已回滚为阻塞',
+          });
+          throw error;
+        }
+
+        // 只有 Worker 真正收到重试现场之后，旧的 blocked 待办才算处理完成。
+        await this.resolveTaskNotifications(assigned, 'retried', request.actor, note);
+        return assigned;
       }),
     );
   }
@@ -2092,30 +3161,69 @@ export class TaskService {
   private async redispatch(
     task: TaskRecord,
     options: { actor: string; text: string; note?: string | null },
+    rollbackSnapshot: TaskCompensationSnapshot,
   ): Promise<TaskRecord> {
     const assigned = await this.applyTransition(task, 'redispatch', {
       actor: options.actor,
       note: options.note ?? null,
     });
     if (assigned.assigneeAgentId === null) {
-      throw new CoagentError('precondition_failed', `任务 ${task.id} 没有执行者，无法重新派单`, {
+      const error = new CoagentError('precondition_failed', `任务 ${task.id} 没有执行者，无法重新派单`, {
         details: { taskId: task.id },
       });
+      await this.rollbackRedispatch(assigned, rollbackSnapshot, error);
+      throw error;
     }
     try {
-      await this.options.agents.send(assigned.assigneeAgentId, {
+      await this.sendTaskAgent(assigned.assigneeAgentId, assigned.id, {
         text: options.text,
         actor: options.actor,
-        taskId: assigned.id,
       });
     } catch (error) {
       // 通知失败就把状态迁回去，别留下"以为派出去了"的假象
-      await this.tasks
-        .transition(assigned.id, 'assigned', task.status, { note: '重新派单时投递失败，已回退' })
-        .catch((rollbackError) => this.options.onError?.(rollbackError));
+      await this.rollbackRedispatch(assigned, rollbackSnapshot, error);
       throw error;
     }
     return assigned;
+  }
+
+  private async rollbackRedispatch(
+    assigned: TaskRecord,
+    snapshot: TaskCompensationSnapshot,
+    cause: unknown,
+  ): Promise<void> {
+    const reason = errorMessage(cause);
+    const original = snapshot.record;
+    const restored = await this.tasks.restoreCompensationSnapshot(snapshot, assigned);
+    if (restored === null) {
+      const error = new CoagentError(
+        'internal',
+        `任务 ${assigned.id} 重新派单失败后无法恢复 ${original.status}`,
+        {
+          details: {
+            taskId: assigned.id,
+            expected: 'assigned',
+            restoredStatus: original.status,
+          },
+          cause,
+        },
+      );
+      this.options.onError?.(error);
+      throw error;
+    }
+    await this.options.eventLog.append({
+      type: TASK_EVENT_TYPES.redispatchRolledBack,
+      actor: ACTOR_KERNEL,
+      taskId: restored.id,
+      teamId: restored.teamId,
+      projectId: restored.projectId,
+      ...(restored.assigneeAgentId ? { agentId: restored.assigneeAgentId } : {}),
+      payload: {
+        fromStatus: assigned.status,
+        restoredStatus: restored.status,
+        reason,
+      },
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -2343,10 +3451,9 @@ export class TaskService {
     let delivered = false;
     let reason: string | null = null;
     try {
-      await this.options.agents.send(input.targetAgentId, {
+      await this.sendTaskAgent(input.targetAgentId, task.id, {
         text: input.text,
         actor: ACTOR_KERNEL,
-        taskId: task.id,
       });
       delivered = true;
     } catch (error) {
@@ -2526,10 +3633,9 @@ export class TaskService {
           const undelivered: Array<{ agentId: string; reason: string }> = [];
           for (const agentId of targets) {
             try {
-              await this.options.agents.send(agentId, {
+              await this.sendTaskAgent(agentId, task.id, {
                 text: renderHumanTaskMessage(task, input.text, { interrupt }),
                 actor,
-                taskId: task.id,
                 ...(interrupt ? { interrupt: true } : {}),
               });
               deliveredTo.push(agentId);

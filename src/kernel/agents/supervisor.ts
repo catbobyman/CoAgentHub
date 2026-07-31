@@ -4,7 +4,7 @@ import path from 'node:path';
 import { CoagentError } from '../../shared/errors.js';
 import type { Queryable } from '../db/queryable.js';
 import type { EventLog } from '../events/event-log.js';
-import { ACTOR_HUMAN, ACTOR_KERNEL } from '../events/types.js';
+import { ACTOR_HUMAN, ACTOR_KERNEL, isHumanActor } from '../events/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type {
   AgentSession,
@@ -150,6 +150,25 @@ interface RunningAgent {
   turnInFlight: boolean;
   /** 当前回合的开始时刻（epoch ms）；回合看门狗据此判定"这个回合是不是挂住了"。 */
   turnStartedAt: number;
+  /**
+   * 当前真正交给 CLI 执行的那条消息。
+   *
+   * 不能从消费游标反推：游标在 `session.send` 兑现后就前移，而此时回合仍在执行；
+   * 也不能取队列最后一条：B 在 A 回合中排队时，A 发起的审批仍必须归到 A 的会话。
+   */
+  turnCorrelation: AgentTurnCorrelation | null;
+  /**
+   * `--interrupt` 已经写进 CLI、但前一回合尚未发 turn_end 的后继关联。
+   * 不能立刻覆盖 turnCorrelation：旧回合的迟到审批仍属于旧会话。
+   */
+  pendingInterruptCorrelations: AgentTurnCorrelation[];
+}
+
+/** 一次 Agent 回合与触发消息之间的稳定关联。 */
+export interface AgentTurnCorrelation {
+  messageSeq: number;
+  taskId: string | null;
+  conversationId: string | null;
 }
 
 /** {@link AgentSupervisor.sleepIdleAgents} 的结果，供监控器写日志。 */
@@ -168,9 +187,19 @@ const DEFAULT_PERMISSION: PermissionPolicy = { mode: 'accept-edits' };
  */
 const MAX_PACKET_MESSAGES = 50;
 
+interface PendingRead {
+  messages: PendingMessage[];
+  /** 已逐条检查过（已投递或有持久取消标记）的最高 message.user seq。 */
+  observedSeq: number;
+}
+
+function emergencyMessageCancellationKey(agentId: string, messageSeq: number): string {
+  return `agent-message-emergency-cancel:${agentId}:${messageSeq}`;
+}
+
 /** 谁有权打断一个正在跑的回合（SPEC §6：**Agent 间永不互相打断**）。 */
 function mayInterrupt(actor: string): boolean {
-  return actor === ACTOR_HUMAN || actor === ACTOR_KERNEL;
+  return isHumanActor(actor) || actor === ACTOR_KERNEL;
 }
 
 export class AgentSupervisor {
@@ -185,6 +214,9 @@ export class AgentSupervisor {
    * 而且额度是双倍烧的。
    */
   private readonly locks = new Map<string, Promise<unknown>>();
+  /** 急停代际使已经排队的旧操作失效；计数器覆盖并发急停。 */
+  private readonly emergencyEpoch = new Map<string, number>();
+  private readonly emergencyFences = new Map<string, number>();
   /**
    * 在途的异步后处理（事件落库、退出处置）。
    *
@@ -252,6 +284,51 @@ export class AgentSupervisor {
     return next;
   }
 
+  private beginEmergency(agentId: string): void {
+    this.emergencyEpoch.set(agentId, (this.emergencyEpoch.get(agentId) ?? 0) + 1);
+    this.emergencyFences.set(agentId, (this.emergencyFences.get(agentId) ?? 0) + 1);
+  }
+
+  private endEmergency(agentId: string): void {
+    this.emergencyEpoch.set(agentId, (this.emergencyEpoch.get(agentId) ?? 0) + 1);
+    const remaining = (this.emergencyFences.get(agentId) ?? 1) - 1;
+    if (remaining <= 0) this.emergencyFences.delete(agentId);
+    else this.emergencyFences.set(agentId, remaining);
+  }
+
+  private assertEmergencyNotActive(agentId: string): number {
+    if ((this.emergencyFences.get(agentId) ?? 0) > 0) {
+      throw new CoagentError(
+        'conflict',
+        `Agent ${agentId} 正在急停；本次消息不会在急停期间重新唤醒它。`,
+        { details: { agentId, emergency: true } },
+      );
+    }
+    return this.emergencyEpoch.get(agentId) ?? 0;
+  }
+
+  private async assertEmergencyEpoch(agentId: string, expected: number): Promise<void> {
+    if (
+      (this.emergencyFences.get(agentId) ?? 0) === 0 &&
+      (this.emergencyEpoch.get(agentId) ?? 0) === expected
+    ) {
+      return;
+    }
+    // 旧操作若已经在 fence 建立前拉起了新会话，必须自己把它收掉再失败。
+    await this.stopProcess(agentId, 'emergency');
+    await this.transition(
+      agentId,
+      ['active'],
+      'sleeping',
+      '并发急停取消了旧操作；保持休眠，等待显式恢复',
+    );
+    throw new CoagentError(
+      'conflict',
+      `Agent ${agentId} 的旧操作被并发急停取消；稍后显式重试可重新唤醒。`,
+      { details: { agentId, emergency: true } },
+    );
+  }
+
   // -------------------------------------------------------------------------
   // 查询
   // -------------------------------------------------------------------------
@@ -279,6 +356,16 @@ export class AgentSupervisor {
   /** 当前子进程 pid；没跑就是 null。测试与 `/api/status` 用。 */
   processIdOf(agentId: string): number | null {
     return this.running.get(agentId)?.session.pid ?? null;
+  }
+
+  /**
+   * 当前回合的触发消息；没有在执行回合就返回 null。
+   *
+   * 这是审批桥唯一需要的只读缝。返回副本，避免 HTTP/MCP 层意外改写监督者状态。
+   */
+  currentTurnCorrelation(agentId: string): AgentTurnCorrelation | null {
+    const correlation = this.running.get(agentId)?.turnCorrelation ?? null;
+    return correlation === null ? null : { ...correlation };
   }
 
   /** 供 /api/status 汇报：在跑的 Agent 数与 pid。 */
@@ -393,9 +480,59 @@ export class AgentSupervisor {
     });
   }
 
+  /**
+   * Immediately stop a set of Agent sessions without disabling them permanently.
+   *
+   * Authorization happens before resolving even an empty target set. That keeps
+   * {@link mayInterrupt} as the single gate for every operation that can abort a
+   * running turn. Targets are resolved before any process is stopped, avoiding a
+   * partially-applied batch when one id is stale.
+   */
+  async emergencyStopMany(
+    agentIds: readonly string[],
+    options: { actor: string; reason?: string | null },
+  ): Promise<AgentRecord[]> {
+    if (!mayInterrupt(options.actor)) {
+      throw new CoagentError(
+        'invalid_request',
+        `只有人和内核可以急停 Agent；调用方 ${options.actor} 没有打断权限。`,
+        { details: { actor: options.actor } },
+      );
+    }
+
+    const uniqueIds = [...new Set(agentIds)];
+    const agents = await Promise.all(uniqueIds.map((agentId) => this.store.require(agentId)));
+    for (const agent of agents) this.beginEmergency(agent.id);
+    try {
+      const results = await Promise.allSettled(
+        agents.map(async (agent) => {
+          // 不排在普通 FIFO 锁后：急停必须能打断一个卡在 session.send 的操作。
+          await this.stopProcess(agent.id, 'emergency');
+          await this.cancelPendingAtEmergency(agent.id);
+          return this.transition(
+            agent.id,
+            ['active'],
+            'sleeping',
+            options.reason
+              ? `已急停（${options.actor}）：${options.reason}`
+              : `已急停（${options.actor}）`,
+          );
+        }),
+      );
+      const failed = results.find(
+        (result): result is PromiseRejectedResult => result.status === 'rejected',
+      );
+      if (failed !== undefined) throw failed.reason;
+      return results.map((result) => (result as PromiseFulfilledResult<AgentRecord>).value);
+    } finally {
+      for (const agent of agents) this.endEmergency(agent.id);
+    }
+  }
+
   /** 显式唤醒；异常态的 Agent 也从这里恢复（重试计数清零）。 */
   async wake(idOrName: string): Promise<AgentRecord> {
     const agent = await this.store.resolve(idOrName);
+    const emergencyEpoch = this.assertEmergencyNotActive(agent.id);
     if (agent.state === 'disabled') {
       throw new CoagentError(
         'conflict',
@@ -405,11 +542,13 @@ export class AgentSupervisor {
       );
     }
     return this.withLock(agent.id, async () => {
+      await this.assertEmergencyEpoch(agent.id, emergencyEpoch);
       // 重试计数与最近错误一起清零：wake 的语义就是"我处理过了，重新来过"。
       // 不清的话，一个从 error 恢复的 Agent 第一次崩溃就会立刻又被判耗尽。
       await this.store.update(agent.id, { resumeAttempts: 0, lastError: null, touchActive: true });
       const fresh = await this.store.require(agent.id);
       const live = await this.ensureRunning(fresh);
+      await this.assertEmergencyEpoch(agent.id, emergencyEpoch);
       // 唤醒之后把欠着的消息补投出去（SPEC §7 断线补收）。没有这一步的话，
       // `coagent agent wake` 只是"把进程拉起来"，而它崩溃前没收到的那些派单
       // 会一直躺在事件日志里，任务永远停在 assigned。
@@ -538,6 +677,7 @@ export class AgentSupervisor {
   ): Promise<AgentRecord> {
     const agent = await this.store.resolve(idOrName);
     const actor = message.actor ?? ACTOR_HUMAN;
+    const emergencyEpoch = this.assertEmergencyNotActive(agent.id);
 
     // 用 `conflict`（409 / 退出码 4）而不是 `precondition_failed`（412 / 7），22 号票裁决：
     // 本项目里 precondition_failed 一路都指"环境前置依赖没满足"——Docker 没起、CLI 没装、
@@ -579,7 +719,7 @@ export class AgentSupervisor {
     }
 
     // 先落库：这条事件的 seq 就是这条消息在 per-Agent 消费游标上的位置。
-    await this.options.eventLog.append(
+    const messageEvent = await this.options.eventLog.append(
       toInjectedMessageEvent(agent, message.text, {
         actor,
         ...(message.interrupt !== undefined ? { interrupt: message.interrupt } : {}),
@@ -590,39 +730,63 @@ export class AgentSupervisor {
     );
 
     return this.withLock(agent.id, async () => {
-      const fresh = await this.store.require(agent.id);
-      const busy = this.running.get(agent.id)?.turnInFlight === true;
+      try {
+        await this.assertEmergencyEpoch(agent.id, emergencyEpoch);
+        const fresh = await this.store.require(agent.id);
+        const busy = this.running.get(agent.id)?.turnInFlight === true;
 
-      // 排队：不打断，也不为此拉进程。回合结束时 handleNormalizedEvent 会冲队列。
-      if (busy && message.interrupt !== true) {
-        await this.options.eventLog.append({
-          type: AGENT_EVENT_TYPES.messageQueued,
-          actor: ACTOR_KERNEL,
-          agentId: fresh.id,
-          teamId: fresh.teamId,
-          projectId: fresh.projectId,
-          ...(message.taskId ? { taskId: message.taskId } : {}),
-          ...(message.conversationId ? { conversationId: message.conversationId } : {}),
-          payload: {
-            from: actor,
-            reason: 'turn_in_flight',
-            note: '对方正在跑一个回合；本条消息会在回合结束后按「历史区 + 当前消息」注入',
-          },
-        });
-        return fresh;
+        // 排队：不打断，也不为此拉进程。回合结束时 handleNormalizedEvent 会冲队列。
+        if (busy && message.interrupt !== true) {
+          await this.options.eventLog.append({
+            type: AGENT_EVENT_TYPES.messageQueued,
+            actor: ACTOR_KERNEL,
+            agentId: fresh.id,
+            teamId: fresh.teamId,
+            projectId: fresh.projectId,
+            ...(message.taskId ? { taskId: message.taskId } : {}),
+            ...(message.conversationId ? { conversationId: message.conversationId } : {}),
+            payload: {
+              from: actor,
+              reason: 'turn_in_flight',
+              note: '对方正在跑一个回合；本条消息会在回合结束后按「历史区 + 当前消息」注入',
+            },
+          });
+          return fresh;
+        }
+
+        // 它此刻有没有进程，决定了消息包该说"你刚才在忙"还是"你不在线"。
+        // 判在 ensureRunning **之前**：之后就一律有进程了，措辞会永远是前者，
+        // 而一个刚被唤醒的 Agent 收到"你正在跑上一个回合时…"是句假话。
+        const wasRunning = this.running.has(fresh.id);
+        await this.ensureRunning(fresh);
+        await this.assertEmergencyEpoch(agent.id, emergencyEpoch);
+        await this.flushPending(
+          fresh.id,
+          message.interrupt === true ? { interrupt: true } : null,
+          wasRunning ? 'queued' : 'redelivered',
+        );
+        await this.assertEmergencyEpoch(agent.id, emergencyEpoch);
+        return this.store.require(fresh.id);
+      } catch (error) {
+        if (this.isEmergencyConflict(error)) {
+          await this.options.eventLog.append({
+            type: AGENT_EVENT_TYPES.messageCancelled,
+            actor: ACTOR_KERNEL,
+            agentId: agent.id,
+            teamId: agent.teamId,
+            projectId: agent.projectId,
+            ...(messageEvent.taskId ? { taskId: messageEvent.taskId } : {}),
+            ...(messageEvent.conversationId ? { conversationId: messageEvent.conversationId } : {}),
+            payload: {
+              messageSeq: messageEvent.seq,
+              messageEventId: messageEvent.id,
+              reason: 'emergency_epoch_changed',
+            },
+            idempotencyKey: emergencyMessageCancellationKey(agent.id, messageEvent.seq),
+          });
+        }
+        throw error;
       }
-
-      // 它此刻有没有进程，决定了消息包该说"你刚才在忙"还是"你不在线"。
-      // 判在 ensureRunning **之前**：之后就一律有进程了，措辞会永远是前者，
-      // 而一个刚被唤醒的 Agent 收到"你正在跑上一个回合时…"是句假话。
-      const wasRunning = this.running.has(fresh.id);
-      await this.ensureRunning(fresh);
-      await this.flushPending(
-        fresh.id,
-        message.interrupt === true ? { interrupt: true } : null,
-        wasRunning ? 'queued' : 'redelivered',
-      );
-      return this.store.require(fresh.id);
     });
   }
 
@@ -662,8 +826,14 @@ export class AgentSupervisor {
       throw new CoagentError('internal', `Agent ${agentId} 的进程未能就绪`);
     }
     const agent = await this.store.require(agentId);
-    const pending = await this.readPending(agent);
-    if (pending.length === 0) return;
+    const pendingRead = await this.readPending(agent);
+    const pending = pendingRead.messages;
+    if (pending.length === 0) {
+      if (pendingRead.observedSeq > agent.deliveredSeq) {
+        await this.store.advanceDeliveredSeq(agentId, pendingRead.observedSeq);
+      }
+      return;
+    }
 
     // 最后一条是"当前消息"，前面的进历史区。补投场景（reason=redelivered）下同样
     // 如此——最后一条就是它该接着做的那件事。
@@ -675,8 +845,27 @@ export class AgentSupervisor {
     // 一个跑得飞快的 CLI 会在 send 兑现之前就把 turn_end 发出来，于是清标记的
     // onTurnEnded 先跑、立标记的这一行后跑——标记从此永远是 true，之后的每一条
     // 消息都排进一个永远不会结束的回合，这个 Agent 再也收不到任何东西。
-    entry.turnInFlight = true;
-    entry.turnStartedAt = Date.now();
+    const nextCorrelation: AgentTurnCorrelation = {
+      messageSeq: last.seq,
+      taskId: last.taskId ?? null,
+      conversationId: last.conversationId ?? null,
+    };
+    const previous = {
+      turnInFlight: entry.turnInFlight,
+      turnStartedAt: entry.turnStartedAt,
+      turnCorrelation: entry.turnCorrelation,
+      pendingInterruptCorrelations: [...entry.pendingInterruptCorrelations],
+    };
+    const interruptsRunningTurn = current?.interrupt === true && entry.turnInFlight;
+    if (interruptsRunningTurn) {
+      // B 已写向 CLI，但 A 还没发 turn_end：A 的迟到工具调用仍须关联 A。
+      // 等 A 的终结事件到达时，onTurnEnded 再把关联原子交给 B。
+      entry.pendingInterruptCorrelations.push(nextCorrelation);
+    } else {
+      entry.turnInFlight = true;
+      entry.turnStartedAt = Date.now();
+      entry.turnCorrelation = nextCorrelation;
+    }
     try {
       await entry.session.send({
         text,
@@ -684,8 +873,10 @@ export class AgentSupervisor {
       });
     } catch (error) {
       // 没送进去就不是一个回合。不回滚的话，一次投递失败会把这个 Agent 永久卡住。
-      entry.turnInFlight = false;
-      entry.turnStartedAt = 0;
+      entry.turnInFlight = previous.turnInFlight;
+      entry.turnStartedAt = previous.turnStartedAt;
+      entry.turnCorrelation = previous.turnCorrelation;
+      entry.pendingInterruptCorrelations = previous.pendingInterruptCorrelations;
       throw error;
     }
 
@@ -695,7 +886,8 @@ export class AgentSupervisor {
     // 代价说清楚：CLI 快到在 send 兑现之前就跑完整个回合时，下面这条 delivered
     // 事件的 seq 会排在该回合的输出之后。它是一条记账事件（游标推到哪），
     // 人看的那条是先落库的 agent.message.user，所以时间流本身不会说谎。
-    await this.store.update(agentId, { deliveredSeq: last.seq, touchActive: true });
+    await this.store.advanceDeliveredSeq(agentId, pendingRead.observedSeq);
+    await this.store.update(agentId, { touchActive: true });
 
     await this.options.eventLog.append({
       type:
@@ -749,24 +941,79 @@ export class AgentSupervisor {
   async hasPendingMessages(agentId: string): Promise<boolean> {
     const agent = await this.store.findById(agentId);
     if (agent === null) return false;
-    return (await this.readPending(agent)).length > 0;
+    return (await this.readPending(agent)).messages.length > 0;
   }
 
   /** 读游标之后尚未送达的定向消息，按 seq 升序。 */
-  private async readPending(agent: AgentRecord): Promise<PendingMessage[]> {
-    const events = await this.options.eventLog.query({
-      agentId: agent.id,
+  private async readPending(agent: AgentRecord): Promise<PendingRead> {
+    const messages: PendingMessage[] = [];
+    let observedSeq = agent.deliveredSeq;
+    let afterSeq = agent.deliveredSeq;
+
+    for (;;) {
+      const page = await this.options.eventLog.query({
+        agentId: agent.id,
+        types: [AGENT_EVENT_TYPES.messageUser],
+        since: afterSeq,
+        order: 'asc',
+        limit: MAX_PACKET_MESSAGES,
+      });
+      if (page.length === 0) return { messages, observedSeq };
+
+      const cancellationMarkers = await Promise.all(
+        page.map((event) =>
+          this.options.eventLog.findByIdempotencyKey(
+            emergencyMessageCancellationKey(agent.id, event.seq),
+          ),
+        ),
+      );
+      for (let index = 0; index < page.length; index += 1) {
+        const event = page[index]!;
+        observedSeq = event.seq;
+        if (cancellationMarkers[index] === null) {
+          messages.push({
+            seq: event.seq,
+            text: String(event.payload.text ?? ''),
+            actor: event.actor,
+            ts: event.ts,
+            taskId: event.taskId,
+            conversationId: event.conversationId,
+          });
+          if (messages.length === MAX_PACKET_MESSAGES) {
+            return { messages, observedSeq };
+          }
+        }
+      }
+
+      const next = page.at(-1)!.seq;
+      if (next <= afterSeq) {
+        throw new CoagentError('internal', `Agent ${agent.id} 的消息 keyset 游标没有推进：${next}`);
+      }
+      afterSeq = next;
+      if (page.length < MAX_PACKET_MESSAGES) return { messages, observedSeq };
+    }
+  }
+
+  private isEmergencyConflict(error: unknown): boolean {
+    return (
+      error instanceof CoagentError &&
+      error.code === 'conflict' &&
+      error.details?.emergency === true
+    );
+  }
+
+  /**
+   * 急停 fence 建立后，把此刻已经入日志、但尚未投递的消息持久作废。
+   * 游标在数据库中单调推进，所以 daemon 重启后也不会重新补投这些旧工作。
+   */
+  private async cancelPendingAtEmergency(agentId: string): Promise<void> {
+    const [latest] = await this.options.eventLog.query({
+      agentId,
       types: [AGENT_EVENT_TYPES.messageUser],
-      since: agent.deliveredSeq,
-      order: 'asc',
-      limit: MAX_PACKET_MESSAGES,
+      order: 'desc',
+      limit: 1,
     });
-    return events.map((event) => ({
-      seq: event.seq,
-      text: String(event.payload.text ?? ''),
-      actor: event.actor,
-      ts: event.ts,
-    }));
+    if (latest !== undefined) await this.store.advanceDeliveredSeq(agentId, latest.seq);
   }
 
   // -------------------------------------------------------------------------
@@ -940,6 +1187,8 @@ export class AgentSupervisor {
       // 在等 stdin。把它当成回合在飞的话，紧接着的第一条消息会被误判成"要排队"。
       turnInFlight: false,
       turnStartedAt: 0,
+      turnCorrelation: null,
+      pendingInterruptCorrelations: [],
     });
 
     await this.store.update(agent.id, {
@@ -981,12 +1230,23 @@ export class AgentSupervisor {
   }
 
   /** 主动停进程。reason 只影响日志措辞，退出一律标 intentional。 */
-  private async stopProcess(agentId: string, reason: 'sleep' | 'shutdown'): Promise<void> {
+  private async stopProcess(agentId: string, reason: 'sleep' | 'shutdown' | 'emergency'): Promise<void> {
     const entry = this.running.get(agentId);
     if (entry === undefined) return;
     entry.stopping = true;
-    this.options.onLog?.(`正在${reason === 'sleep' ? '休眠' : '停止'} Agent ${agentId} 的进程…`);
-    await entry.session.stop().catch((error) => this.options.onError?.(error));
+    this.options.onLog?.(`正在${reason === 'sleep' ? '休眠' : reason === 'emergency' ? '急停' : '停止'} Agent ${agentId} 的进程…`);
+    if (reason === 'emergency') {
+      // 急停不能先走优雅退出，也不能把失败吞掉后谎报 sleeping。
+      try {
+        await entry.session.stop({ force: true });
+      } catch (error) {
+        entry.stopping = false;
+        this.options.onError?.(error);
+        throw error;
+      }
+    } else {
+      await entry.session.stop().catch((error) => this.options.onError?.(error));
+    }
     this.running.delete(agentId);
   }
 
@@ -1118,8 +1378,16 @@ export class AgentSupervisor {
   private onTurnEnded(agentId: string): void {
     const entry = this.running.get(agentId);
     if (entry === undefined) return;
+    const interruptedSuccessor = entry.pendingInterruptCorrelations.shift();
+    if (interruptedSuccessor !== undefined) {
+      entry.turnInFlight = true;
+      entry.turnStartedAt = Date.now();
+      entry.turnCorrelation = interruptedSuccessor;
+      return;
+    }
     entry.turnInFlight = false;
     entry.turnStartedAt = 0;
+    entry.turnCorrelation = null;
     this.track(
       this.withLock(agentId, async () => {
         // 取到锁时局面可能已经变了（进程被休眠了、又起了新回合），重新判一次
@@ -1177,6 +1445,7 @@ export class AgentSupervisor {
     agentId: string,
     exit: Pick<SessionExit, 'code' | 'signal' | 'stderrTail'>,
   ): Promise<void> {
+    const emergencyEpoch = this.assertEmergencyNotActive(agentId);
     const agent = await this.store.findById(agentId);
     if (agent === null || agent.state === 'disabled' || agent.state === 'error') return;
     if (this.running.has(agentId)) return; // 别的路径已经把它拉起来了
@@ -1242,6 +1511,7 @@ export class AgentSupervisor {
       timer.unref?.();
     });
     if (this.shuttingDown) return;
+    await this.assertEmergencyEpoch(agentId, emergencyEpoch);
 
     const fresh = await this.store.findById(agentId);
     if (fresh === null || fresh.state === 'disabled' || fresh.state === 'error') return;
@@ -1249,13 +1519,19 @@ export class AgentSupervisor {
     this.options.onLog?.(`Agent ${fresh.name} 意外退出（${describeExit}），第 ${attempt} 次 resume 重试…`);
     try {
       await this.startProcess(fresh, 'retry');
+      await this.assertEmergencyEpoch(agentId, emergencyEpoch);
       // 崩溃时正在跑或还排着队的消息**没有推过游标**，这里补投出去。
       // 少了这一步，"回合中途崩溃 = 消息丢失"（12 号票在 Codex 一次性形态上报的
       // 那个问题）就会在两种形态上同时成立：进程续上了，但它永远不知道该干什么。
       await this.flushPending(agentId, null, 'redelivered').catch((error) =>
         this.options.onError?.(error),
       );
+      await this.assertEmergencyEpoch(agentId, emergencyEpoch);
     } catch (error) {
+      if (this.isEmergencyConflict(error)) {
+        this.options.onError?.(error);
+        return;
+      }
       this.options.onError?.(error);
       // 拉不起来（比如 CLI 被卸载了）也要走完重试计数，否则会在这里静默卡死
       this.track(
@@ -1331,7 +1607,7 @@ export class AgentSupervisor {
               '刻意不自动重启，避免内核一启动就把全部 Agent 拉起来烧额度；' +
               '任何定向消息都会把它唤醒并 resume 回原会话。',
             // 没送到的消息数：让"重启丢了多少活"这件事在时间流上是可见的
-            pendingMessages: (await this.readPending(agent)).length,
+            pendingMessages: (await this.readPending(agent)).messages.length,
           },
         })
         .catch((error) => this.options.onError?.(error));
@@ -1361,7 +1637,7 @@ export class AgentSupervisor {
       const agent = await this.store.findById(agentId);
       if (agent === null || agent.state !== 'active') continue;
       if (now - Date.parse(agent.lastActiveAt) < timeout) continue;
-      if ((await this.readPending(agent)).length > 0) continue;
+      if ((await this.readPending(agent)).messages.length > 0) continue;
 
       await this.withLock(agentId, async () => {
         const live = this.running.get(agentId);
@@ -1411,21 +1687,28 @@ export class AgentSupervisor {
       // 持着锁停在 `session.send` 上——它刚把标记立起来，看门狗把它抹掉，send 返回后
       // 标记已是 false，紧接着到达的消息会被判成"空闲时到达"直接投进一个仍在跑的回合。
       // 那正是排队语义要防的串台，只是换了个入口。
-      const did = await this.withLock(agentId, async () => {
+      const action = await this.withLock(agentId, async () => {
         const live = this.running.get(agentId);
-        if (live === undefined || !live.turnInFlight || live.stopping) return false;
+        if (live === undefined || !live.turnInFlight || live.stopping) return null;
         // 取到锁期间回合可能已经有动静了（handleNormalizedEvent 会推这个时钟），
         // 重新判一次再动手
-        if (live.turnStartedAt === 0 || now - live.turnStartedAt < limit) return false;
+        if (live.turnStartedAt === 0 || now - live.turnStartedAt < limit) return null;
+        const interruptedSuccessor = live.pendingInterruptCorrelations.shift();
+        if (interruptedSuccessor !== undefined) {
+          live.turnStartedAt = now;
+          live.turnCorrelation = interruptedSuccessor;
+          return 'promoted' as const;
+        }
         live.turnInFlight = false;
         live.turnStartedAt = 0;
+        live.turnCorrelation = null;
         await this.flushPending(agentId, null, 'queued');
-        return true;
+        return 'released' as const;
       }).catch((error) => {
         this.options.onError?.(error);
-        return false;
+        return null;
       });
-      if (!did) continue;
+      if (action === null) continue;
 
       released.push(agentId);
       await this.options.eventLog
@@ -1437,11 +1720,17 @@ export class AgentSupervisor {
           projectId: agent.projectId,
           payload: {
             vendor: agent.vendor,
-            detail: 'turn_watchdog_released',
+            detail:
+              action === 'promoted'
+                ? 'turn_watchdog_promoted_interrupt'
+                : 'turn_watchdog_released',
             message:
-              `这个回合已经 ${Math.round(limit / 1000)} 秒没有产出**任何**输出（连工具调用都没有），` +
-              `内核按"回合已结束"处理并把排队的消息投了进去。` +
-              `若这一家 CLI 经常这样，说明它的终结事件没被归一化器认出来（见 adapters/）。`,
+              action === 'promoted'
+                ? `被打断的旧回合已经 ${Math.round(limit / 1000)} 秒没有产出任何输出，` +
+                  `内核按"旧回合已结束"处理，并把审批关联交给已经送入 CLI 的后继回合。`
+                : `这个回合已经 ${Math.round(limit / 1000)} 秒没有产出**任何**输出（连工具调用都没有），` +
+                  `内核按"回合已结束"处理并把排队的消息投了进去。` +
+                  `若这一家 CLI 经常这样，说明它的终结事件没被归一化器认出来（见 adapters/）。`,
           },
         })
         .catch((error) => this.options.onError?.(error));

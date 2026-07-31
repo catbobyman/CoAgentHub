@@ -294,6 +294,46 @@ export class SpaceStore {
   }
 
   /**
+   * 撤销一次“空间行已更新、状态事件未写入”的迁移。
+   *
+   * 与任务补偿一样，不拿 `updated_at` 当并发令牌（PG 微秒经 `Date`
+   * 往返会丢精度）。空间除 status 外的字段均不可变，仍全部校验，
+   * 避免在多进程写者已接管该行时覆盖新事实。
+   */
+  async restoreTransition(
+    previous: SpaceRecord,
+    expectedCurrent: SpaceRecord,
+  ): Promise<SpaceRecord | null> {
+    const { rows } = await this.db.query<SpaceRow>(
+      `UPDATE collaboration_spaces
+          SET status = $2,
+              updated_at = $3
+        WHERE id = $1
+          AND status = $4
+          AND title = $5
+          AND kind = $6
+          AND origin = $7
+          AND created_by = $8
+          AND subject_type = $9
+          AND subject_id = $10
+        RETURNING ${COLUMNS}`,
+      [
+        previous.id,
+        previous.status,
+        previous.updatedAt,
+        expectedCurrent.status,
+        expectedCurrent.title,
+        expectedCurrent.kind,
+        expectedCurrent.origin,
+        expectedCurrent.createdBy,
+        expectedCurrent.subjectType,
+        expectedCurrent.subjectId,
+      ],
+    );
+    return rows.length > 0 ? toRecord(rows[0]!) : null;
+  }
+
+  /**
    * 加一个成员。返回 false 表示它本来就在里面（幂等，不报错）。
    *
    * 幂等而不是报冲突：把同一个 Agent 拉两次是极常见的手滑，而"它已经在里面了"

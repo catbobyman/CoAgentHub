@@ -4,6 +4,10 @@ import {
   CoagentError,
   ERROR_HTTP_STATUS,
   ERROR_EXIT_CODE,
+  EXIT_FAILURE,
+  EXIT_OK,
+  EXIT_REJECTED,
+  EXIT_USAGE,
   toErrorPayload,
 } from '../../src/shared/errors.js';
 
@@ -43,6 +47,28 @@ describe('结构化错误 (SPEC §10)', () => {
       assert.equal(typeof ERROR_HTTP_STATUS[code], 'number', `${code} 缺 HTTP 状态码`);
       assert.equal(typeof ERROR_EXIT_CODE[code], 'number', `${code} 缺退出码`);
     }
+  });
+
+  it('SPEC §13 的 0–8 退出码契约逐项锁定', () => {
+    assert.deepEqual(
+      { ok: EXIT_OK, failure: EXIT_FAILURE, usage: EXIT_USAGE, rejected: EXIT_REJECTED },
+      { ok: 0, failure: 1, usage: 2, rejected: 5 },
+    );
+    assert.deepEqual(ERROR_EXIT_CODE, {
+      invalid_request: 2,
+      unauthorized: 2,
+      method_not_allowed: 2,
+      not_found: 3,
+      agent_not_found: 3,
+      task_not_found: 3,
+      project_not_found: 3,
+      conflict: 4,
+      invalid_transition: 4,
+      precondition_failed: 7,
+      quota_frozen: 8,
+      timeout: 6,
+      internal: 1,
+    });
   });
 
   it('前置依赖缺失（Docker 未运行）是一等错误码，退出码稳定为 7', () => {

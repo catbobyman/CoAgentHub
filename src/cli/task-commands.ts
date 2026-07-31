@@ -1,23 +1,41 @@
 import type { Command } from 'commander';
-import { CoagentError, EXIT_OK } from '../shared/errors.js';
+import { CoagentError, EXIT_OK, EXIT_REJECTED } from '../shared/errors.js';
+import { parseTargetRef } from '../shared/ids.js';
 import { printProgress, printResult, runCommand, type OutputOptions } from './output.js';
-import { addScriptOptions, resolveAutoStart, scriptOptions } from './options.js';
+import {
+  addScriptOptions,
+  hasExplicitOption,
+  requestDeadlineAt,
+  requestTimeoutMs,
+  resolveAutoStart,
+  scriptOptions,
+} from './options.js';
 import {
   renderInboxDetail,
   renderInboxTable,
   renderTaskDetail,
+  renderTaskTable,
   resultStatusLabel,
   taskStatusLabel,
   taskWaitTimeoutMessage,
   type InboxItemView,
   type TaskView,
 } from './task-render.js';
-import { resolveProjectRef } from './project-commands.js';
+import { resolveProjectId, resolveProjectRef } from './project-commands.js';
+import { resolveTeamRef } from './team-commands.js';
+import { resolveAgentId, resolveAgentRef } from './agent-commands.js';
 import { isSettledStatus } from '../kernel/tasks/state-machine.js';
 import { CONVERSATION_EVENT_TYPES } from '../kernel/tasks/events.js';
+import { APPROVAL_EVENT_TYPES } from '../kernel/approvals/service.js';
 import type { ApiClient } from './api-client.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
-import { agentIdOfActor, type KernelEvent } from '../kernel/events/types.js';
+import {
+  ACTOR_HUMAN,
+  actorForAgent,
+  agentIdOfActor,
+  type KernelEvent,
+} from '../kernel/events/types.js';
+import { assertTaskOrderOption, assertTaskStatusOption } from './option-values.js';
 
 /**
  * `--wait` 停下来之后，人该做什么。
@@ -45,6 +63,8 @@ function settledLabel(status: string): string {
       return '完成';
     case 'cancelled':
       return '撤单';
+    case 'paused':
+      return '暂停';
     default:
       return '提交';
   }
@@ -65,6 +85,71 @@ export interface TaskCommandContext {
   ) => Promise<{ client: ApiClient; state: DaemonState }>;
 }
 
+/**
+ * 任务命令接受裸 id 作为便利写法；一旦调用方显式写了 `<type>:<id>`，
+ * 类型就必须是 task。把 `agent:w1` 静默当成任务 id 会把用法错误伪装成未找到，
+ * 脚本也就无法用 exit 2 / exit 3 区分“命令写错”与“对象已不存在”。
+ */
+export function resolveTaskRef(raw: string): string {
+  if (!raw.includes(':')) return raw;
+  const target = parseTargetRef(raw);
+  if (target.type !== 'task') {
+    throw new CoagentError(
+      'invalid_request',
+      `这里只接受 task 目标，实得 "${raw}"。`,
+      { details: { ref: raw, type: target.type } },
+    );
+  }
+  return target.id;
+}
+
+/**
+ * Inbox 动作接受条目裸 id，或用 `task:<id>` 让内核查找该任务对应的待办。
+ * 显式写了其他对象类型就是本地用法错误，必须在 daemon 探测前拒绝。
+ */
+function resolveInboxRef(raw: string): string {
+  if (!raw.includes(':')) return raw;
+  const target = parseTargetRef(raw);
+  if (target.type !== 'task') {
+    throw new CoagentError(
+      'invalid_request',
+      `Inbox 条目只接受裸条目 id 或 task 目标，实得 "${raw}"。`,
+      { details: { ref: raw, type: target.type } },
+    );
+  }
+  return `task:${target.id}`;
+}
+
+/** `task list --delegated-by` 接受 human 或 Agent id/名称；显式错前缀是本地用法错误。 */
+function resolveDelegatedByRef(
+  raw: string,
+): { type: 'human' } | { type: 'agent'; ref: string } {
+  const trimmed = raw.trim();
+  if (trimmed === ACTOR_HUMAN) return { type: 'human' };
+  return { type: 'agent', ref: resolveAgentRef(trimmed) };
+}
+
+function taskReviewMode(command: Command): boolean | undefined {
+  const raw = command.opts().review;
+  if (raw === undefined) return undefined;
+  if (raw === 'human') return true;
+  if (raw === 'auto') return false;
+  throw new CoagentError(
+    'invalid_request',
+    `--review 只能是 human 或 auto，实得 "${String(raw)}"`,
+  );
+}
+
+/** `--reason` 是人类措辞，REST/领域层统一存成 note。 */
+function taskActionNote(command: Command): string | undefined {
+  const opts = command.opts();
+  if (opts.note !== undefined && opts.reason !== undefined) {
+    throw new CoagentError('invalid_request', '选项 --note 与 --reason 不能同时使用');
+  }
+  const value = opts.note ?? opts.reason;
+  return value === undefined ? undefined : String(value);
+}
+
 interface StartWorkResponse {
   conversation: { id: string; title: string };
   /** manager 模式下为 null：任务要等 Manager 判断可以开工才物化（SPEC §4） */
@@ -82,6 +167,74 @@ interface ConversationDetail {
 interface InboxListResponse {
   items: InboxItemView[];
   count: number;
+}
+
+interface TaskListResponse {
+  tasks: TaskView[];
+  nextCursor: string | null;
+}
+
+interface ApprovalRejection {
+  outcome: 'rejected';
+  itemId: string;
+  note: string | null;
+  conversationId: string;
+}
+
+function approvalRejectionFrom(
+  event: KernelEvent,
+  conversationId: string,
+): ApprovalRejection | null {
+  if (
+    event.type !== APPROVAL_EVENT_TYPES.decided ||
+    event.payload.outcome !== 'rejected'
+  ) {
+    return null;
+  }
+  return {
+    outcome: 'rejected',
+    itemId:
+      typeof event.payload.targetEventId === 'string'
+        ? event.payload.targetEventId
+        : event.id,
+    note: typeof event.payload.note === 'string' ? event.payload.note : null,
+    conversationId,
+  };
+}
+
+async function readConversationProgress(
+  client: ApiClient,
+  conversationId: string,
+  since: number,
+  out: OutputOptions,
+): Promise<{ cursor: number; rejection: ApprovalRejection | null }> {
+  const pageSize = 1000;
+  let cursor = since;
+  for (;;) {
+    const pageStart = cursor;
+    const thread = await client.get<{ events: KernelEvent[] }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/events?since=${cursor}&limit=${pageSize}`,
+    );
+    for (const event of thread.events) {
+      cursor = Math.max(cursor, event.seq);
+      const rejection = approvalRejectionFrom(event, conversationId);
+      if (rejection !== null) return { cursor, rejection };
+      if (
+        event.type === CONVERSATION_EVENT_TYPES.message &&
+        agentIdOfActor(event.actor) !== null
+      ) {
+        printProgress(`Manager：${String(event.payload.text ?? '')}`, out);
+      }
+    }
+    if (thread.events.length < pageSize) return { cursor, rejection: null };
+    if (cursor <= pageStart) {
+      throw new CoagentError(
+        'internal',
+        `会话 ${conversationId} 的事件分页没有推进游标，拒绝继续循环`,
+        { details: { conversationId, cursor, pageSize } },
+      );
+    }
+  }
 }
 
 /**
@@ -132,59 +285,100 @@ function renderInboxAction(result: InboxActionResponse, taskLines: () => string)
 async function waitForMaterialization(
   client: ApiClient,
   conversationId: string,
-  timeoutMs: number,
+  deadlineAt: number,
   out: OutputOptions,
-): Promise<TaskView | null> {
-  const deadline = Date.now() + timeoutMs;
+): Promise<
+  | { kind: 'materialized'; task: TaskView }
+  | { kind: 'rejected'; rejection: ApprovalRejection }
+  | { kind: 'timeout' }
+> {
   let cursor = 0;
   for (;;) {
-    const thread = await client.get<{ events: KernelEvent[] }>(
-      `/api/conversations/${encodeURIComponent(conversationId)}/events?since=${cursor}`,
-    );
-    for (const event of thread.events) {
-      cursor = Math.max(cursor, event.seq);
-      if (
-        event.type === CONVERSATION_EVENT_TYPES.message &&
-        agentIdOfActor(event.actor) !== null
-      ) {
-        printProgress(`Manager：${String(event.payload.text ?? '')}`, out);
-      }
-    }
-
+    // 先观察对象状态，再读事件：若拒绝恰好在状态读取前后落库，后一次事件读取
+    // 一定能看见它；反过来先读事件再读 settled 状态会在两次请求之间漏掉拒绝。
     const detail = await client.get<ConversationDetail>(
       `/api/conversations/${encodeURIComponent(conversationId)}`,
     );
-    const link = detail.links.find((l) => l.targetType === 'task');
-    if (link) {
-      return client.get<TaskView>(`/api/tasks/${encodeURIComponent(link.targetId)}`);
+    const link = detail.links.find((candidate) => candidate.targetType === 'task');
+    const progress = await readConversationProgress(
+      client,
+      conversationId,
+      cursor,
+      out,
+    );
+    cursor = progress.cursor;
+    if (progress.rejection !== null) {
+      return { kind: 'rejected', rejection: progress.rejection };
     }
-    if (Date.now() >= deadline) return null;
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (link) {
+      return {
+        kind: 'materialized',
+        task: await client.get<TaskView>(`/api/tasks/${encodeURIComponent(link.targetId)}`),
+      };
+    }
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) return { kind: 'timeout' };
+    await new Promise((resolve) => setTimeout(resolve, Math.min(500, remaining)));
   }
 }
 
 async function waitForTask(
   client: ApiClient,
   taskId: string,
-  timeoutMs: number,
+  conversationId: string,
+  deadlineAt: number,
   out: OutputOptions,
-): Promise<TaskView> {
-  const deadline = Date.now() + timeoutMs;
+): Promise<
+  | { kind: 'settled'; task: TaskView }
+  | { kind: 'rejected'; rejection: ApprovalRejection }
+> {
   let lastStatus = '';
+  let cursor = 0;
   for (;;) {
+    // 与物化等待同款顺序：先取状态、后把关联事件追到最新，再决定能否成功收口。
     const task = await client.get<TaskView>(`/api/tasks/${encodeURIComponent(taskId)}`);
+    const progress = await readConversationProgress(
+      client,
+      conversationId,
+      cursor,
+      out,
+    );
+    cursor = progress.cursor;
+    if (progress.rejection !== null) {
+      return { kind: 'rejected', rejection: progress.rejection };
+    }
     if (task.status !== lastStatus) {
       lastStatus = task.status;
       printProgress(`任务状态：${taskStatusLabel(task.status)}`, out);
     }
-    if (isSettledStatus(task.status)) return task;
-    if (Date.now() >= deadline) {
+    if (isSettledStatus(task.status)) return { kind: 'settled', task };
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
       throw new CoagentError('timeout', taskWaitTimeoutMessage(task), {
         details: { taskId, status: task.status },
       });
     }
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(500, remaining)));
   }
+}
+
+function finishRejected(
+  started: StartWorkResponse,
+  task: TaskView | null,
+  rejection: ApprovalRejection,
+  out: OutputOptions,
+): number {
+  printResult(
+    { ...started, task, approval: rejection },
+    () =>
+      `审批被拒，等待已停止。\n` +
+      `  条目 ${rejection.itemId}` +
+      (rejection.note ? `\n  理由 ${rejection.note}` : '') +
+      `\n\nAgent 仍可在原会话里换一种做法；旁听：` +
+      `coagent watch conversation:${rejection.conversationId}`,
+    out,
+  );
+  return EXIT_REJECTED;
 }
 
 export function registerTaskCommands(program: Command, ctx: TaskCommandContext): void {
@@ -204,19 +398,25 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
     .option('--direct', '绕过 Manager，由内核直接派给 Worker')
     .option('--review <方式>', '验收方式：human（关单前要你放行）/ auto（派单方验收即关单）')
     .option('--wait', '等到任务提交/阻塞再返回（默认派完就返回）')
+    .option('--no-wait', '明确选择派完就返回')
     .option('--detach', '派完就返回（默认行为，写出来是为了脚本可读）')
     .option('--timeout <秒>', '--wait 的等待上限秒数，默认 600')
     .action(async (request: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
-        const opts = command.opts();
-        if (opts.wait && opts.detach) {
-          throw new CoagentError('invalid_request', '--wait 与 --detach 互斥，只能给一个。');
+        const opts = command.optsWithGlobals();
+        const explicitlyWait = hasExplicitOption(command, '--wait');
+        const explicitlyNoWait =
+          hasExplicitOption(command, '--no-wait') || hasExplicitOption(command, '--detach');
+        if (explicitlyWait && explicitlyNoWait) {
+          throw new CoagentError(
+            'invalid_request',
+            '--wait 与 --no-wait/--detach 互斥，只能选择一种等待方式。',
+          );
         }
-        const timeoutSec = opts.timeout === undefined ? 600 : Number(opts.timeout);
-        if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
-          throw new CoagentError('invalid_request', `--timeout 必须是正数秒数，实得 "${opts.timeout}"`);
-        }
+        const wait = opts.wait === true && !opts.detach;
+        const waitTimeoutMs = requestTimeoutMs(out) ?? 600_000;
+        const commandDeadline = requestDeadlineAt(out);
         const review = opts.review === undefined ? undefined : String(opts.review);
         if (review !== undefined && review !== 'human' && review !== 'auto') {
           throw new CoagentError(
@@ -225,14 +425,22 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
           );
         }
 
+        // 带类型前缀的引用是纯本地语法；拼错类型时不应先探测或拉起 daemon。
+        const agentRef =
+          opts.agent === undefined ? undefined : resolveAgentRef(String(opts.agent));
+        const projectRef =
+          opts.project === undefined ? undefined : resolveProjectRef(String(opts.project));
+        const teamRef =
+          opts.team === undefined ? undefined : resolveTeamRef(String(opts.team));
+
         const { client } = await connect(out, resolveAutoStart(command));
         const started = await client.post<StartWorkResponse>('/api/work', {
           request,
           ...(opts.title ? { title: String(opts.title) } : {}),
-          ...(opts.agent ? { agent: String(opts.agent) } : {}),
+          ...(agentRef === undefined ? {} : { agent: agentRef }),
           // 前缀在这里剥掉，id 与名称原样透传给内核解析（SPEC §13：名称仅作便利别名）
-          ...(opts.project ? { projectId: resolveProjectRef(String(opts.project)) } : {}),
-          ...(opts.team ? { teamId: String(opts.team) } : {}),
+          ...(projectRef === undefined ? {} : { projectId: projectRef }),
+          ...(teamRef === undefined ? {} : { teamId: teamRef }),
           ...(opts.direct ? { direct: true } : {}),
           ...(review !== undefined ? { requiresHumanAcceptance: review === 'human' } : {}),
         });
@@ -245,7 +453,7 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
           out,
         );
 
-        if (!opts.wait) {
+        if (!wait) {
           printResult(
             started,
             () =>
@@ -262,34 +470,50 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
           return EXIT_OK;
         }
 
-        const deadline = Date.now() + timeoutSec * 1000;
+        // 显式 --timeout 从命令 action 开始就是总预算；默认 10 分钟则保持原有
+        // “工作已创建后开始等待”的语义。
+        const deadline = commandDeadline ?? Date.now() + waitTimeoutMs;
+        const waitClient = client.withDeadline(deadline);
         let task = started.task;
         if (task === null) {
           printProgress('等 Manager 澄清并物化任务…', out);
-          task = await waitForMaterialization(
-            client,
+          const materialized = await waitForMaterialization(
+            waitClient,
             started.conversation.id,
-            timeoutSec * 1000,
+            deadline,
             out,
           );
-          if (task === null) {
-            // 不当成失败：Manager 很可能正在等人回答澄清问题，那是**正常**的中间态。
-            // 报超时错误会让脚本以为出了故障，也会掩盖"该你说话了"这件事。
-            printResult(
-              started,
-              () =>
-                `Manager 还没有物化任务（多半在等你回答）。\n` +
-                `  会话 ${started.conversation.id}\n\n` +
-                `看它说了什么：coagent watch conversation:${started.conversation.id} --since 0\n` +
-                `回它的话：coagent say conversation:${started.conversation.id} "…"`,
-              out,
-            );
-            return EXIT_OK;
+          if (materialized.kind === 'rejected') {
+            return finishRejected(started, null, materialized.rejection, out);
           }
+          if (materialized.kind === 'timeout') {
+            throw new CoagentError(
+              'timeout',
+              `等待 Manager 物化任务超时；它可能正在等你回答澄清问题。` +
+                `查看：coagent watch conversation:${started.conversation.id} --since 0`,
+              {
+                details: {
+                  conversationId: started.conversation.id,
+                  taskId: null,
+                },
+              },
+            );
+          }
+          task = materialized.task;
           printProgress(`Manager 已物化任务 ${task.id}（派给 ${task.assigneeAgentId ?? '?'}）`, out);
         }
 
-        const settled = await waitForTask(client, task.id, Math.max(deadline - Date.now(), 1), out);
+        const waited = await waitForTask(
+          waitClient,
+          task.id,
+          started.conversation.id,
+          deadline,
+          out,
+        );
+        if (waited.kind === 'rejected') {
+          return finishRejected(started, task, waited.rejection, out);
+        }
+        const settled = waited.task;
         printResult(
           { ...started, task: settled },
           () =>
@@ -307,7 +531,249 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
 
   const task = program
     .command('task')
-    .description('任务的确定性控制平面（当前：cancel；19 号票补全其余子命令）');
+    .description('任务的确定性控制平面（list / show / create / assign / reassign / pause / resume / cancel / retry）');
+
+  addScriptOptions(task.command('list', { isDefault: true }))
+    .description('列出任务；结果按 keyset 游标分页')
+    .option('--status <状态>', '按任务状态过滤')
+    .option('--agent <Agent id>', '按执行者 Agent id 过滤')
+    .option('--delegated-by <派单方>', '按派单方过滤，如 human / agent:<id>')
+    .option('--after <任务>', 'keyset 游标：上一页返回的 task:<id>')
+    .option('--order <顺序>', '按 id 排序：asc / desc', 'desc')
+    .option('--limit <条数>', '本页最多几条（1-1000）', '50')
+    .action(async (_options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const opts = command.optsWithGlobals();
+        const limit = Number(opts.limit);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+          throw new CoagentError(
+            'invalid_request',
+            `--limit 必须是 1-1000 的整数，实得 "${opts.limit}"`,
+          );
+        }
+        const status = assertTaskStatusOption(opts.status);
+        const order = assertTaskOrderOption(opts.order) ?? 'desc';
+        const afterId = opts.after === undefined ? undefined : resolveTaskRef(String(opts.after));
+        const agentRef =
+          opts.agent === undefined ? undefined : resolveAgentRef(String(opts.agent));
+        const projectRef =
+          opts.project === undefined ? undefined : resolveProjectRef(String(opts.project));
+        const delegatedByRef =
+          opts.delegatedBy === undefined
+            ? undefined
+            : resolveDelegatedByRef(String(opts.delegatedBy));
+
+        const params = new URLSearchParams({ limit: String(limit), order });
+        if (status !== undefined) params.set('status', status);
+        if (opts.team) params.set('teamId', resolveTeamRef(String(opts.team)));
+        if (afterId !== undefined) params.set('afterId', afterId);
+
+        const { client } = await connect(out, resolveAutoStart(command));
+        if (agentRef !== undefined) {
+          params.set('assigneeAgentId', await resolveAgentId(client, agentRef));
+        }
+        if (projectRef !== undefined) {
+          params.set('projectId', await resolveProjectId(client, projectRef));
+        }
+        if (delegatedByRef?.type === 'human') {
+          params.set('delegatedBy', ACTOR_HUMAN);
+        } else if (delegatedByRef?.type === 'agent') {
+          params.set(
+            'delegatedBy',
+            actorForAgent(await resolveAgentId(client, delegatedByRef.ref)),
+          );
+        }
+        const body = await client.get<TaskListResponse>(`/api/tasks?${params.toString()}`);
+        printResult(body, () => renderTaskTable(body.tasks, body.nextCursor), out);
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(task.command('show'))
+    .description('查看任务详情与任务目录中的 spec / result')
+    .argument('<任务>', '任务 id，也接受 task:<任务 id>')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const taskId = resolveTaskRef(ref);
+        const { client } = await connect(out, resolveAutoStart(command));
+        const found = await client.get<TaskView>(`/api/tasks/${encodeURIComponent(taskId)}`);
+        printResult(found, () => renderTaskDetail(found), out);
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(task.command('create'))
+    .description('只建立未指派任务现场；不会启动或投递给 Agent')
+    .argument('<标题>', '任务标题')
+    .requiredOption('--spec <文本>', '任务需求正文（原样写入 spec.md）')
+    .option('--review <方式>', '验收方式：human / auto')
+    .action(async (title: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const opts = command.optsWithGlobals();
+        const requiresHumanAcceptance = taskReviewMode(command);
+        const projectRef =
+          opts.project === undefined ? undefined : resolveProjectRef(String(opts.project));
+        const teamRef =
+          opts.team === undefined ? undefined : resolveTeamRef(String(opts.team));
+        const { client } = await connect(out, resolveAutoStart(command));
+        const created = await client.post<TaskView>('/api/tasks', {
+          title,
+          spec: String(command.opts().spec),
+          ...(projectRef === undefined ? {} : { projectId: projectRef }),
+          ...(teamRef === undefined ? {} : { teamId: teamRef }),
+          ...(requiresHumanAcceptance !== undefined ? { requiresHumanAcceptance } : {}),
+        });
+        printResult(
+          created,
+          () =>
+            `已建立待指派任务：${created.title}\n` +
+            `  任务 ${created.id} → ${taskStatusLabel(created.status)}\n` +
+            `  现场 ${created.dir}\n\n` +
+            `下一步：coagent task assign task:${created.id} --agent <Agent 名称>`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(task.command('assign'))
+    .description('把 unassigned 任务首次指派给一个 Agent')
+    .argument('<任务>', '任务 id，也接受 task:<任务 id>')
+    .requiredOption('--agent <Agent>', '执行者 Agent id 或名称')
+    .option('--note <说明>', '指派说明，会随完整任务现场投递')
+    .option('--reason <理由>', '--note 的人类友好别名')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const note = taskActionNote(command);
+        const taskId = resolveTaskRef(ref);
+        const assignee = resolveAgentRef(String(command.opts().agent));
+        const { client } = await connect(out, resolveAutoStart(command));
+        const assigned = await client.post<TaskView>(
+          `/api/tasks/${encodeURIComponent(taskId)}/assign`,
+          {
+            assignee,
+            ...(note === undefined ? {} : { note }),
+          },
+        );
+        printResult(
+          assigned,
+          () =>
+            `已指派：${assigned.title}\n` +
+            `  任务 ${assigned.id} → ${assigned.assigneeAgentId ?? '（无执行者）'}\n` +
+            `  状态 ${taskStatusLabel(assigned.status)}`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(task.command('pause'))
+    .description('暂停任务；恢复前 Worker 不再继续推进')
+    .argument('<任务>', '任务 id，也接受 task:<任务 id>')
+    .option('--note <说明>', '暂停说明，会记进任务线程')
+    .option('--reason <理由>', '--note 的人类友好别名')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const note = taskActionNote(command);
+        const taskId = resolveTaskRef(ref);
+        const { client } = await connect(out, resolveAutoStart(command));
+        const paused = await client.post<TaskView>(
+          `/api/tasks/${encodeURIComponent(taskId)}/pause`,
+          note === undefined ? {} : { note },
+        );
+        printResult(
+          paused,
+          () => `已暂停：${paused.title}\n  任务 ${paused.id} → ${taskStatusLabel(paused.status)}`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(task.command('resume'))
+    .description('恢复暂停任务，并把完整现场重新投递给 Worker')
+    .argument('<任务>', '任务 id，也接受 task:<任务 id>')
+    .option('--note <说明>', '恢复说明，会记进任务线程')
+    .option('--reason <理由>', '--note 的人类友好别名')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const note = taskActionNote(command);
+        const taskId = resolveTaskRef(ref);
+        const { client } = await connect(out, resolveAutoStart(command));
+        const resumed = await client.post<TaskView>(
+          `/api/tasks/${encodeURIComponent(taskId)}/resume`,
+          note === undefined ? {} : { note },
+        );
+        printResult(
+          resumed,
+          () => `已恢复：${resumed.title}\n  任务 ${resumed.id} → ${taskStatusLabel(resumed.status)}`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(task.command('retry'))
+    .description('重试 blocked 任务，并把完整现场重新投递给 Worker')
+    .argument('<任务>', '任务 id，也接受 task:<任务 id>')
+    .option('--note <说明>', '重试说明，会记进任务线程')
+    .option('--reason <理由>', '--note 的人类友好别名')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const note = taskActionNote(command);
+        const taskId = resolveTaskRef(ref);
+        const { client } = await connect(out, resolveAutoStart(command));
+        const retried = await client.post<TaskView>(
+          `/api/tasks/${encodeURIComponent(taskId)}/retry`,
+          note === undefined ? {} : { note },
+        );
+        printResult(
+          retried,
+          () => `已重试：${retried.title}\n  任务 ${retried.id} → ${taskStatusLabel(retried.status)}`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(task.command('reassign'))
+    .description('改派任务给另一位 Worker；沿用原任务目录与验收链')
+    .argument('<任务>', '任务 id，也接受 task:<任务 id>')
+    .requiredOption('--agent <Agent>', '新的执行者 Agent id 或名称')
+    .option('--note <说明>', '改派说明，会记进任务线程')
+    .option('--reason <理由>', '--note 的人类友好别名')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const note = taskActionNote(command);
+        const taskId = resolveTaskRef(ref);
+        const assignee = resolveAgentRef(String(command.opts().agent));
+        const { client } = await connect(out, resolveAutoStart(command));
+        const reassigned = await client.post<TaskView>(
+          `/api/tasks/${encodeURIComponent(taskId)}/reassign`,
+          {
+            assignee,
+            ...(note === undefined ? {} : { note }),
+          },
+        );
+        printResult(
+          reassigned,
+          () =>
+            `已改派：${reassigned.title}\n` +
+            `  任务 ${reassigned.id} → ${reassigned.assigneeAgentId ?? '（无执行者）'}\n` +
+            `  状态 ${taskStatusLabel(reassigned.status)}`,
+          out,
+        );
+        return EXIT_OK;
+      });
+    });
 
   addScriptOptions(task.command('cancel'))
     .description('撤销一个任务：进终态并通知执行者停手')
@@ -316,8 +782,8 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
     .action(async (ref: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
+        const taskId = resolveTaskRef(ref);
         const { client } = await connect(out, resolveAutoStart(command));
-        const taskId = ref.startsWith('task:') ? ref.slice('task:'.length) : ref;
         const cancelled = await client.post<TaskView>(
           `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
           { reason: String(command.opts().reason) },
@@ -362,10 +828,11 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
     .action(async (ref: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
+        const inboxRef = resolveInboxRef(ref);
         const { client } = await connect(out, resolveAutoStart(command));
-        // 条目 id 与 `task:<任务 id>` 两种写法都由内核解析（GUI 也走同一条），
-        // CLI 只负责原样透传
-        const item = await client.get<InboxItemView>(`/api/inbox/${encodeURIComponent(ref)}`);
+        // 条目 id 与 `task:<任务 id>` 两种写法仍由内核解析（GUI 也走同一条）；
+        // CLI 只提前拒绝显然不属于 Inbox 的对象类型。
+        const item = await client.get<InboxItemView>(`/api/inbox/${encodeURIComponent(inboxRef)}`);
         printResult(item, () => renderInboxDetail(item), out);
         return EXIT_OK;
       });
@@ -380,9 +847,10 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const opts = command.opts();
+        const inboxRef = resolveInboxRef(ref);
         const { client } = await connect(out, resolveAutoStart(command));
         const result = await client.post<InboxActionResponse>(
-          `/api/inbox/${encodeURIComponent(ref)}/approve`,
+          `/api/inbox/${encodeURIComponent(inboxRef)}/approve`,
           {
             ...(opts.note ? { note: String(opts.note) } : {}),
             ...(opts.force ? { force: true } : {}),
@@ -412,9 +880,10 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
     .action(async (ref: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
+        const inboxRef = resolveInboxRef(ref);
         const { client } = await connect(out, resolveAutoStart(command));
         const result = await client.post<InboxActionResponse>(
-          `/api/inbox/${encodeURIComponent(ref)}/reject`,
+          `/api/inbox/${encodeURIComponent(inboxRef)}/reject`,
           { reason: String(command.opts().reason) },
         );
         printResult(

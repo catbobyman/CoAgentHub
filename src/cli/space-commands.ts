@@ -13,6 +13,9 @@ import {
 } from './space-render.js';
 import type { ApiClient } from './api-client.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
+import { resolveAgentRef } from './agent-commands.js';
+import { formatMemberRef, parseMemberRef } from '../kernel/spaces/state-machine.js';
+import { assertSpaceKindOption, assertSpaceStatusOption } from './option-values.js';
 
 /**
  * `coagent space create|list|show|add|remove|freeze|unfreeze|reach`（24 号票）。
@@ -82,7 +85,7 @@ export function registerSpaceCommands(program: Command, ctx: SpaceCommandContext
 
   const space = program
     .command('space')
-    .description('协作空间：谁能看见谁、谁能跟谁通信（list / show / create / add / remove / freeze / reach）');
+    .description('协作空间：谁能看见谁、谁能跟谁通信（list / show / create / add / remove / freeze / unfreeze / reach）');
 
   // -------------------------------------------------------------------------
   // create
@@ -99,12 +102,13 @@ export function registerSpaceCommands(program: Command, ctx: SpaceCommandContext
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const agents: string[] = command.opts().agent ?? [];
+        const members = agents.map((agent) => `agent:${resolveAgentRef(agent)}`);
         const { client } = await connect(out, resolveAutoStart(command));
         const detail = await client.post<SpaceDetailView & { conversation: { id: string } }>(
           '/api/spaces',
           {
             title,
-            ...(agents.length > 0 ? { members: agents.map((a) => `agent:${a}`) } : {}),
+            ...(members.length > 0 ? { members } : {}),
           },
         );
         printResult(
@@ -133,11 +137,17 @@ export function registerSpaceCommands(program: Command, ctx: SpaceCommandContext
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const opts = command.opts();
+        const kind = assertSpaceKindOption(opts.kind);
+        const status = assertSpaceStatusOption(opts.status);
+        const member =
+          opts.member === undefined
+            ? undefined
+            : formatMemberRef(parseMemberRef(String(opts.member)));
         const { client } = await connect(out, resolveAutoStart(command));
         const params = new URLSearchParams();
-        if (opts.kind) params.set('kind', String(opts.kind));
-        if (opts.status) params.set('status', String(opts.status));
-        if (opts.member) params.set('member', String(opts.member));
+        if (kind !== undefined) params.set('kind', kind);
+        if (status !== undefined) params.set('status', status);
+        if (member !== undefined) params.set('member', member);
         const query = params.toString();
         const body = await client.get<SpaceListResponse>(`/api/spaces${query ? `?${query}` : ''}`);
         printResult(body, () => renderSpaceTable(body.spaces), out);
@@ -159,9 +169,10 @@ export function registerSpaceCommands(program: Command, ctx: SpaceCommandContext
             `--limit 必须是正整数，实得 "${command.opts().limit}"`,
           );
         }
+        const spaceRef = resolveSpaceRef(ref);
         const { client } = await connect(out, resolveAutoStart(command));
         const detail = await client.get<SpaceDetailView>(
-          `/api/spaces/${encodeRef(resolveSpaceRef(ref))}?memberLimit=${limit}`,
+          `/api/spaces/${encodeRef(spaceRef)}?memberLimit=${limit}`,
         );
         printResult(detail, () => renderSpaceDetail(detail), out);
         return EXIT_OK;
@@ -180,11 +191,13 @@ export function registerSpaceCommands(program: Command, ctx: SpaceCommandContext
     .action(async (ref: string, member: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
+        const spaceRef = resolveSpaceRef(ref);
+        const memberRef = formatMemberRef(parseMemberRef(member));
         const { client } = await connect(out, resolveAutoStart(command));
         const result = await client.post<MemberChangeResponse>(
-          `/api/spaces/${encodeRef(resolveSpaceRef(ref))}/members`,
+          `/api/spaces/${encodeRef(spaceRef)}/members`,
           {
-            member,
+            member: memberRef,
             ...(command.opts().note ? { note: String(command.opts().note) } : {}),
           },
         );
@@ -208,10 +221,12 @@ export function registerSpaceCommands(program: Command, ctx: SpaceCommandContext
     .action(async (ref: string, member: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
+        const spaceRef = resolveSpaceRef(ref);
+        const memberRef = formatMemberRef(parseMemberRef(member));
         const { client } = await connect(out, resolveAutoStart(command));
         const result = await client.request<MemberChangeResponse>(
           'DELETE',
-          `/api/spaces/${encodeRef(resolveSpaceRef(ref))}/members/${encodeRef(member)}`,
+          `/api/spaces/${encodeRef(spaceRef)}/members/${encodeRef(memberRef)}`,
           command.opts().note ? { note: String(command.opts().note) } : {},
         );
         printResult(
@@ -255,9 +270,10 @@ export function registerSpaceCommands(program: Command, ctx: SpaceCommandContext
       .action(async (ref: string, _options, command: Command) => {
         const out = scriptOptions(command);
         await runCommand(out, async () => {
+          const spaceRef = resolveSpaceRef(ref);
           const { client } = await connect(out, resolveAutoStart(command));
           const updated = await client.post<SpaceView>(
-            `/api/spaces/${encodeRef(resolveSpaceRef(ref))}/${endpoint}`,
+            `/api/spaces/${encodeRef(spaceRef)}/${endpoint}`,
             command.opts().note ? { note: String(command.opts().note) } : {},
           );
           printResult(updated, () => describe(updated), out);
@@ -277,12 +293,14 @@ export function registerSpaceCommands(program: Command, ctx: SpaceCommandContext
     .action(async (from: string, to: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
+        const fromRef = formatMemberRef(parseMemberRef(from));
+        const toRef = formatMemberRef(parseMemberRef(to));
         const { client } = await connect(out, resolveAutoStart(command));
         const result = await client.get<
           | { reachable: true; via: SpaceView & { title: string }; alsoIn: SpaceView[] }
           | { reachable: false; reason: string; message: string }
         >(
-          `/api/spaces/reachability?from=${encodeRef(from)}&to=${encodeRef(to)}`,
+          `/api/spaces/reachability?from=${encodeRef(fromRef)}&to=${encodeRef(toRef)}`,
         );
         printResult(
           result,

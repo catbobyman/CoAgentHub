@@ -129,8 +129,12 @@ function candidateBlock(leaders: ClarifyCandidate[], workers: ClarifyCandidate[]
   const teamsWithLeader = new Set(
     leaders.map((leader) => leader.teamId).filter((id): id is string => Boolean(id)),
   );
-  const managed = workers.filter((w) => w.teamId !== null && w.teamId !== undefined && teamsWithLeader.has(w.teamId));
-  const direct = workers.filter((w) => !managed.includes(w));
+  const teamWorkers = workers.filter(
+    (worker): worker is ClarifyCandidate & { teamId: string } => Boolean(worker.teamId),
+  );
+  const managed = teamWorkers.filter((worker) => teamsWithLeader.has(worker.teamId));
+  const missingLeader = teamWorkers.filter((worker) => !teamsWithLeader.has(worker.teamId));
+  const direct = workers.filter((worker) => !worker.teamId);
   return [
     ...(leaders.length > 0
       ? [
@@ -146,6 +150,14 @@ function candidateBlock(leaders: ClarifyCandidate[], workers: ClarifyCandidate[]
       ? [
           `以下 Worker 归有 Leader 的团队管，**请经它们的 Leader**，不要直接派：` +
             `${managed.map(candidateLabel).join('、')}`,
+        ]
+      : []),
+    ...(missingLeader.length > 0
+      ? [
+          `以下 Team Worker 所在团队当前没有可用 Leader，**不能由 Manager 直接派**：` +
+            `${missingLeader.map(candidateLabel).join('、')}。` +
+            '先用 list_agents 查找并 wake_agent 恢复现有 Leader，或用 spawn_worker 从团队模板实例化 Leader；' +
+            '模板没有 Leader 时，用 request_human 请人创建或指定。',
         ]
       : []),
   ];
@@ -188,7 +200,7 @@ export function renderClarifyMessage(
     // "有 Leader 的团队整块活派给 Leader"。两句话打架时模型跟的是最后这一句——
     // 那正是本票要根除的形态（06 号票，见 candidateBlock 的说明）。
     `2. 需求已经清楚、可以开工 → 调 delegate_task（带 conversationId: ${conversation.id}）物化任务，` +
-      '派给**上面名单里的**执行者（有 Leader 的团队派给 Leader）。',
+      '派给上面标明可派的执行者；团队没有可用 Leader 时先恢复或实例化 Leader，不能直派 Team Worker。',
     '   任务在这一刻才被创建；在此之前聊多少轮都不会产生任务。',
   ].join('\n');
 }
@@ -277,6 +289,51 @@ export function renderCancelMessage(task: TaskRecord, reason: string): string {
     reason,
     '',
     '已经做出来的东西留在任务目录里，不必清理。',
+  ].join('\n');
+}
+
+/** 普通暂停通知：状态立即生效，但不把 Agent 级进程当成任务级开关硬杀。 */
+export function renderPauseMessage(task: TaskRecord, note: string | null): string {
+  return [
+    `【任务暂停】${task.title}`,
+    '',
+    `任务 id：${task.id}`,
+    '这个任务已被人暂停。当前回合结束后停手，不要继续修改任务目录，也不要再调它的工具。',
+    ...(note ? ['', '暂停说明：', '', note] : []),
+    '',
+    '保留现场，等待恢复通知；如果必须立即中断当前回合，人会另用 emergency-stop。',
+  ].join('\n');
+}
+
+/** paused → assigned：恢复后重新 ack，避免把半个旧回合冒充成仍在执行。 */
+export function renderResumeMessage(task: TaskRecord, note: string | null): string {
+  return [
+    `【任务恢复，重新待接单】${task.title}`,
+    '',
+    ...(note ? ['恢复说明：', '', note, ''] : []),
+    renderTaskBriefing(task),
+    '',
+    '请重新开工：',
+    `1. 调 ack_task（taskId: ${task.id}）重新接单；`,
+    '2. 先检查任务目录里的既有现场，再继续执行；',
+    `3. 完成后更新 result.md 并调 submit_task（taskId: ${task.id}）。`,
+  ].join('\n');
+}
+
+/** 改派成功后排队告诉旧 Worker：权限已经转走，不能再提交这个任务。 */
+export function renderReassignedAwayMessage(
+  task: TaskRecord,
+  nextAssigneeName: string,
+  note: string | null,
+): string {
+  return [
+    `【任务已改派】${task.title}`,
+    '',
+    `任务 id：${task.id}`,
+    `执行者已改为 ${nextAssigneeName}。请停下这项工作，不要再修改任务目录或调用它的工具。`,
+    ...(note ? ['', '改派说明：', '', note] : []),
+    '',
+    '已有现场会原样留给新执行者接手，不需要清理。',
   ].join('\n');
 }
 

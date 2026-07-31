@@ -27,6 +27,8 @@ export const AGENT_EVENT_TYPES = {
 
   /** 注入给 Agent 的消息（人或别的 Agent 说的） */
   messageUser: 'agent.message.user',
+  /** 已经入日志、但被并发急停持久作废，永不参与断线补投。 */
+  messageCancelled: 'agent.message.cancelled',
   /**
    * 消息被排进队列，等这一回合结束再注入（SPEC §6：新消息默认排队）。
    *

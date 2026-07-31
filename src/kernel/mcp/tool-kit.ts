@@ -10,6 +10,7 @@ import type { TeamAssetService } from '../teams/service.js';
 import type { MessageDeliveryOutcome, TaskRecord } from '../tasks/types.js';
 import type { AgentRecord } from '../agents/types.js';
 import type { ApprovalPort } from '../approvals/service.js';
+import type { AgentTurnCorrelation } from '../agents/supervisor.js';
 // 只取类型，`import type` 在编译后被完全擦除，因此与 manager-tools 之间不构成运行时循环。
 import type { AgentLifecyclePort } from './manager-tools.js';
 
@@ -28,6 +29,11 @@ export interface ToolContext {
    * 在项目活动流与团队频道里都看不见。
    */
   agent: Pick<AgentRecord, 'id' | 'name' | 'role' | 'teamId' | 'projectId'>;
+  /**
+   * 触发本次 MCP 调用的 Agent 回合。一次 MCP HTTP 请求只承载一次工具调用，
+   * 因而在注册本次 server 时快照即可；没有关联（测试、手工探测）时明确为 null。
+   */
+  turnCorrelation: AgentTurnCorrelation | null;
   taskService: TaskService;
   /**
    * 逐操作审批通道（15 号票；SPEC §2 约束 5）。

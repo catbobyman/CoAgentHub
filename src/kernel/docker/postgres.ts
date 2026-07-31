@@ -793,9 +793,50 @@ export async function waitForReady(
   );
 }
 
+export interface StopPostgresOptions {
+  /** 调用方剩余的总预算；默认沿用 Docker 边界的 60 秒。 */
+  timeoutMs?: number;
+  /** Docker 是外部系统边界；测试用可控 runner，生产默认 runDocker。 */
+  run?: DockerRunner;
+}
+
 /** 停止容器（不删数据）。供 daemon stop --stop-db 与测试清理用。 */
-export async function stopPostgres(containerName: string): Promise<void> {
-  await runDocker(['stop', containerName], { allowFailure: true, timeoutMs: 60_000 });
+export async function stopPostgres(
+  containerName: string,
+  options: StopPostgresOptions = {},
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new CoagentError('timeout', `停止 PostgreSQL 容器 ${containerName} 时总预算已耗尽`, {
+      details: { containerName, timeoutMs },
+    });
+  }
+  const run = options.run ?? runDocker;
+
+  // runner 自己也拿到同一时限，用于结束真实 docker 子进程；外层计时器负责把不同
+  // runner 的超时形态统一收敛成脚本协议的 timeout / exit 6。
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new CoagentError(
+          'timeout',
+          `停止 PostgreSQL 容器 ${containerName} 超时（${timeoutMs} 毫秒）`,
+          { details: { containerName, timeoutMs } },
+        ),
+      );
+    }, timeoutMs);
+
+    void run(['stop', containerName], { allowFailure: true, timeoutMs }).then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 /** 容器当前状态摘要，供 coagent status / daemon status 展示。 */

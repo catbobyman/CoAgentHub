@@ -14,6 +14,8 @@ import {
 import { renderEventLine } from './agent-render.js';
 import type { ApiClient } from './api-client.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
+import { resolveAgentId, resolveAgentRef } from './agent-commands.js';
+import { assertProjectStatusOption } from './option-values.js';
 
 /**
  * `coagent project list|show|create|pause|resume|archive`（SPEC §13）。
@@ -58,6 +60,14 @@ export function resolveProjectRef(raw: string): string {
   return target.id;
 }
 
+/** 经项目详情端点把 id/名称便利别名收敛成规范 id，供筛选与外键参数复用。 */
+export async function resolveProjectId(client: ApiClient, raw: string): Promise<string> {
+  const project = await client.get<{ id: string }>(
+    `/api/projects/${encodeRef(resolveProjectRef(raw))}`,
+  );
+  return project.id;
+}
+
 /** 解析 `--from <conversation:cnv_… | task:tsk_…>`（SPEC §4 的两种升格来源）。 */
 export function parsePromotionSource(raw: string): { type: 'conversation' | 'task'; id: string } {
   const target = parseTargetRef(raw);
@@ -77,7 +87,7 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
 
   const project = program
     .command('project')
-    .description('项目的确定性控制平面（list / show / create / pause / resume / archive）');
+    .description('项目的确定性控制平面（list / show / create / pause / resume / complete / archive）');
 
   // -------------------------------------------------------------------------
   // create（直接创建与升格是同一条命令，对应同一个领域服务）
@@ -98,12 +108,16 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
         const opts = command.opts();
         // 参数解析失败要在连内核之前发生：拼错 --from 不值得先把守护进程拉起来
         const from = opts.from === undefined ? undefined : parsePromotionSource(String(opts.from));
+        const leaderRef =
+          opts.leader === undefined ? undefined : resolveAgentRef(String(opts.leader));
 
         const { client } = await connect(out, resolveAutoStart(command));
+        const leaderAgentId =
+          leaderRef === undefined ? undefined : await resolveAgentId(client, leaderRef);
         const created = await client.post<ProjectView>('/api/projects', {
           name,
           ...(opts.goal ? { goal: String(opts.goal) } : {}),
-          ...(opts.leader ? { leaderAgentId: String(opts.leader) } : {}),
+          ...(leaderAgentId ? { leaderAgentId } : {}),
           ...(opts.strict ? { strict: true } : {}),
           ...(opts.plan ? { planPath: String(opts.plan) } : {}),
           ...(opts.activate ? { activate: true } : {}),
@@ -134,10 +148,15 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const opts = command.opts();
+        const status = assertProjectStatusOption(opts.status);
+        const leaderRef =
+          opts.leader === undefined ? undefined : resolveAgentRef(String(opts.leader));
         const { client } = await connect(out, resolveAutoStart(command));
         const params = new URLSearchParams();
-        if (opts.status) params.set('status', String(opts.status));
-        if (opts.leader) params.set('leaderAgentId', String(opts.leader));
+        if (status !== undefined) params.set('status', status);
+        if (leaderRef !== undefined) {
+          params.set('leaderAgentId', await resolveAgentId(client, leaderRef));
+        }
         const query = params.toString();
         const body = await client.get<ProjectListResponse>(
           `/api/projects${query ? `?${query}` : ''}`,
@@ -161,9 +180,10 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
             `--activity 必须是正整数，实得 "${command.opts().activity}"`,
           );
         }
+        const projectRef = resolveProjectRef(ref);
         const { client } = await connect(out, resolveAutoStart(command));
         const detail = await client.get<ProjectDetailView>(
-          `/api/projects/${encodeRef(resolveProjectRef(ref))}?activityLimit=${activityLimit}`,
+          `/api/projects/${encodeRef(projectRef)}?activityLimit=${activityLimit}`,
         );
         // 活动流里混着项目、任务、Agent 三个域的事件，交给总渲染器接力
         printResult(detail, () => renderProjectDetail(detail, renderEventLine), out);
@@ -189,9 +209,10 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
       .action(async (ref: string, _options, command: Command) => {
         const out = scriptOptions(command);
         await runCommand(out, async () => {
+          const projectRef = resolveProjectRef(ref);
           const { client } = await connect(out, resolveAutoStart(command));
           const updated = await client.post<ProjectView>(
-            `/api/projects/${encodeRef(resolveProjectRef(ref))}/${endpoint}`,
+            `/api/projects/${encodeRef(projectRef)}/${endpoint}`,
             command.opts().note ? { note: String(command.opts().note) } : {},
           );
           printResult(updated, () => describe(updated), out);
@@ -239,10 +260,11 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const opts = command.opts();
+        const projectRef = resolveProjectRef(ref);
         const { client } = await connect(out, resolveAutoStart(command));
         if (opts.force) printProgress('已指定 --force：将连着未完成的任务一起收工。', out);
         const updated = await client.post<ProjectView>(
-          `/api/projects/${encodeRef(resolveProjectRef(ref))}/complete`,
+          `/api/projects/${encodeRef(projectRef)}/complete`,
           {
             ...(opts.note ? { note: String(opts.note) } : {}),
             ...(opts.force ? { force: true } : {}),

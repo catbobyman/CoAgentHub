@@ -12,6 +12,8 @@ import { MCP_ROUTE_PREFIX, MCP_SERVER_NAME } from './config.js';
 import { registerToolsForRole } from './tools.js';
 import type { AgentLifecyclePort } from './manager-tools.js';
 import type { ApprovalGate } from '../approvals/gate.js';
+import type { ApprovalPort } from '../approvals/service.js';
+import type { AgentTurnCorrelation } from '../agents/supervisor.js';
 
 /**
  * 内核 MCP server（SPEC §10、§11：MCP server 与 REST/WS 同进程）。
@@ -24,7 +26,7 @@ import type { ApprovalGate } from '../approvals/gate.js';
  * Agent 会在内核重启后拿着一个服务端已经不认识的 session id 反复被拒。
  * 无会话模式下每次调用自带 token、自证身份，内核重启对 Agent 完全透明。
  *
- * 代价是每次请求 new 一个 McpServer（注册四个工具），实测可忽略。
+ * 代价是每次请求 new 一个 McpServer（注册该角色的工具集），实测可忽略。
  *
  * ## 身份在路径上
  *
@@ -51,7 +53,39 @@ export interface McpRoutesOptions {
    * 网关不在时它同样不会给 CLI 传 `--permission-prompt-tool`（见 approvals/gate.ts）。
    */
   approvals?: ApprovalGate;
+  /**
+   * 在审批工具真正被调用的那一刻取当前回合，而不是在 Agent/MCP server 创建时快照。
+   * B 消息排队期间 A 回合仍可能发起审批，快照队尾会把结论串到 B 的会话。
+   */
+  turnCorrelationFor?: (agentId: string) => AgentTurnCorrelation | null;
   onError?: (error: unknown) => void;
+}
+
+function correlateApprovalPort(
+  port: ApprovalPort | null,
+  agentId: string,
+  correlationFor: McpRoutesOptions['turnCorrelationFor'],
+): ApprovalPort | null {
+  if (port === null) return null;
+  if (correlationFor === undefined) {
+    throw new CoagentError(
+      'internal',
+      '逐操作审批已启用，但 MCP 工具面没有装配当前回合关联读取器。',
+    );
+  }
+  return {
+    request: (input) => {
+      const correlation = correlationFor(agentId);
+      return port.request({
+        ...input,
+        ...(correlation?.conversationId
+          ? { conversationId: correlation.conversationId }
+          : {}),
+        ...(correlation?.taskId ? { sourceTaskId: correlation.taskId } : {}),
+        ...(correlation !== null ? { sourceMessageSeq: correlation.messageSeq } : {}),
+      });
+    },
+  };
 }
 
 /** 起一个只服务这一次调用的 MCP server。 */
@@ -82,6 +116,11 @@ async function handleMcpRequest(
         '任务状态只能经这些工具迁移——你直接改文件不会改变任务状态。',
     },
   );
+  const approvalPort = correlateApprovalPort(
+    options.approvals?.portFor(agent.vendor) ?? null,
+    agent.id,
+    options.turnCorrelationFor,
+  );
   // 三层分权在这里落地（SPEC §10）：你看得见哪些工具，取决于你的角色。
   // 认不出的角色按 Worker 处理——给最小权限，见 tools.ts。
   registerToolsForRole(server, {
@@ -91,10 +130,11 @@ async function handleMcpRequest(
     spaceService: options.spaceService,
     lifecycle: options.lifecycle,
     teams: options.teamService,
+    turnCorrelation: options.turnCorrelationFor?.(agent.id) ?? null,
     // 审批桥挂不挂由网关判（判据与监督者传不传旗标的那一处是同一个函数）。
     // `?? null` 只表达"平台没装审批这回事"，不是一个可以忘的默认值——
     // 忘了装的后果与 approvalMode: 'off' 完全相同，而监督者也不会传旗标。
-    approvals: options.approvals?.portFor(agent.vendor) ?? null,
+    approvals: approvalPort,
   });
 
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

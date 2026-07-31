@@ -42,8 +42,13 @@ let baseUrl: string;
 let manager: { id: string; name: string; token: string };
 let worker: { id: string; name: string; token: string };
 let clients: Client[] = [];
+const turnCorrelations = new Map<
+  string,
+  { messageSeq: number; taskId: string | null; conversationId: string | null }
+>();
 
 beforeEach(async () => {
+  turnCorrelations.clear();
   env = await createTaskTestEnv();
   api = createApiServer({
     eventLog: env.eventLog,
@@ -55,6 +60,7 @@ beforeEach(async () => {
     teamService: env.teamService,
     lifecycle: env.lifecycle,
     agentStore: env.agentStore,
+    turnCorrelationFor: (agentId) => turnCorrelations.get(agentId) ?? null,
   });
   const address = await api.listen({ host: '127.0.0.1', port: 0 });
   baseUrl = `http://127.0.0.1:${address.port}`;
@@ -148,6 +154,22 @@ describe('MCP 工具面的三层分权 (SPEC §10)', () => {
     for (const required of ['delegate_task', 'accept_result', 'request_revision', 'cancel_task', 'list_tasks', 'read_thread']) {
       assert.ok(names.includes(required), `派单方工具面缺 ${required}`);
     }
+  });
+
+  it('delegate_task 的公开说明与三层派单判据一致', async () => {
+    const client = await connect(manager.token);
+    const delegate = (await client.listTools()).tools.find((tool) => tool.name === 'delegate_task');
+    assert.ok(delegate, '工具面应公开 delegate_task');
+
+    assert.match(delegate.description ?? '', /Manager.*Team Leader/);
+    assert.match(delegate.description ?? '', /Leader.*本团队 Worker/);
+
+    const properties = (delegate.inputSchema as {
+      properties?: Record<string, { description?: string }>;
+    }).properties;
+    assert.match(properties?.assignee?.description ?? '', /Manager.*Team Leader.*独立 Worker/);
+    assert.match(properties?.assignee?.description ?? '', /Leader.*本团队 Worker/);
+    assert.match(properties?.note?.description ?? '', /执行者/);
   });
 
   it('Worker 那一侧不受影响：仍然只有执行工具，没有任何派单方工具', async () => {
@@ -250,6 +272,42 @@ describe('MCP 工具面的三层分权 (SPEC §10)', () => {
 });
 
 describe('delegate_task：复用 03 的原子化领域服务 (SPEC §10)', () => {
+  it('省略 conversationId 时继承当前回合，Manager→Leader→Worker 全链仍归到根会话', async () => {
+    const leader = await env.createAgent({ name: 'lead-1', role: 'leader' });
+    const started = await env.taskService.startWork({ request: '完成一项三层任务' });
+
+    turnCorrelations.set(manager.id, {
+      messageSeq: 11,
+      taskId: null,
+      conversationId: started.conversation.id,
+    });
+    const managerClient = await connect(manager.token);
+    const parent = await delegateViaTool(managerClient, {
+      title: '父任务',
+      assignee: leader.name,
+    });
+
+    turnCorrelations.set(leader.id, {
+      messageSeq: 22,
+      taskId: parent.id,
+      conversationId: started.conversation.id,
+    });
+    const leaderClient = await connect(leader.token);
+    const child = await delegateViaTool(leaderClient, {
+      title: '子任务',
+      assignee: worker.name,
+    });
+
+    const linkedTaskIds = (await env.taskService.listConversationLinks(started.conversation.id))
+      .filter((link) => link.targetType === 'task')
+      .map((link) => link.targetId);
+    assert.deepEqual(
+      new Set(linkedTaskIds),
+      new Set([parent.id, child.id]),
+      '每一层派单都必须继承根会话，深层审批才能被根 do --wait 看见',
+    );
+  });
+
   it('一次调用同时落地：DB 记录、目录骨架、任务线程、投递给 Worker', async () => {
     const client = await connect(manager.token);
     const task = await delegateViaTool(client);
@@ -484,6 +542,22 @@ describe('验收链：submit → Manager 验收 → completed (SPEC §5、§14)'
 });
 
 describe('cancel_task 与 unblock_task', () => {
+  it('派单方对象级隔离：另一个 Leader 知道 task id 也不能撤掉别人的任务', async () => {
+    const leaderA = await env.createAgent({ name: 'lead-a', role: 'leader' });
+    const leaderB = await env.createAgent({ name: 'lead-b', role: 'leader' });
+    const owner = await connect(leaderA.token);
+    const stranger = await connect(leaderB.token);
+    const task = await delegateViaTool(owner, { title: 'A 的任务' });
+
+    const result = await stranger.callTool({
+      name: 'cancel_task',
+      arguments: { taskId: task.id, reason: 'B 想撤单' },
+    });
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), /派单方不是你|不能撤单/);
+    assert.equal((await env.taskService.get(task.id)).status, 'assigned');
+  });
+
   it('撤单：进终态、通知执行者、收件箱条目一并处理掉', async () => {
     const client = await connect(manager.token);
     const task = await delegateViaTool(client);

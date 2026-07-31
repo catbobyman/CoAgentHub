@@ -415,7 +415,7 @@ export interface AgentSession {
    * 优雅终止（SPEC §6 休眠路径）。先关 stdin 让 CLI 自然收尾，超时再升级到信号。
    * 解决后 `exited` 兑现且 `intentional === true`。
    */
-  stop(options?: { timeoutMs?: number }): Promise<SessionExit>;
+  stop(options?: { timeoutMs?: number; force?: boolean }): Promise<SessionExit>;
   /** 会话终止的兑现。**意外退出也会兑现**，监督者靠它触发 resume 重试。 */
   readonly exited: Promise<SessionExit>;
 }
@@ -425,7 +425,8 @@ export interface AgentSession {
 // ---------------------------------------------------------------------------
 
 /** 已登记的 CLI 厂商。新增一家必须同时在 registry.ts 登记实现。 */
-export type VendorId = 'claude-code' | 'codex' | 'kimi';
+export const VENDOR_IDS = ['claude-code', 'codex', 'kimi'] as const;
+export type VendorId = (typeof VENDOR_IDS)[number];
 
 export interface AdapterProbe {
   available: boolean;

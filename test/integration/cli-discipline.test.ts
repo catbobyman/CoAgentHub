@@ -93,6 +93,108 @@ describe('CLI 脚本协议纪律 (SPEC §13)', () => {
     }
   });
 
+  it('--jsonl works before or after a nested command and prints one compact result line', async () => {
+    for (const args of [
+      ['--jsonl', 'daemon', 'stop'],
+      ['daemon', 'stop', '--jsonl'],
+      ['--quiet', 'daemon', 'stop', '--jsonl'],
+    ]) {
+      const res = await runCli(args);
+      assert.equal(res.code, 0, `${args.join(' ')} failed: ${res.stderr}`);
+      const lines = res.stdout.trimEnd().split('\n');
+      assert.equal(lines.length, 1, 'a finite result must be exactly one JSONL record');
+      assert.doesNotThrow(() => JSON.parse(lines[0]!));
+      assert.equal(lines[0], JSON.stringify(JSON.parse(lines[0]!)), 'JSONL must be compact');
+      assert.equal(res.stderr, '', '--jsonl must suppress non-essential progress');
+    }
+  });
+
+  it('--jsonl reports command errors as one compact JSON record', async () => {
+    const res = await runCli(['definitely-not-a-command', '--jsonl']);
+    assert.equal(res.code, 2);
+    assert.equal(res.stderr, '');
+    const lines = res.stdout.trimEnd().split('\n');
+    assert.equal(lines.length, 1);
+    const parsed = JSON.parse(lines[0]!);
+    assert.equal(parsed.error.code, 'invalid_request');
+    assert.equal(lines[0], JSON.stringify(parsed), 'JSONL errors must be compact');
+  });
+
+  it('--jsonl reports argument parser errors as one compact JSON record', async () => {
+    const res = await runCli(['agent', 'show', '--jsonl']);
+    assert.equal(res.code, 2);
+    assert.equal(res.stderr, '');
+    const lines = res.stdout.trimEnd().split('\n');
+    assert.equal(lines.length, 1);
+    const parsed = JSON.parse(lines[0]!);
+    assert.equal(parsed.error.code, 'invalid_request');
+    assert.match(parsed.error.message, /argument|required/i);
+    assert.equal(lines[0], JSON.stringify(parsed));
+  });
+
+  it('--json/--jsonl conflict wins over a later missing-argument parser error', async () => {
+    const res = await runCli(['--json', '--jsonl', 'agent', 'show']);
+    assert.equal(res.code, 2);
+    assert.equal(res.stderr, '');
+
+    const lines = res.stdout.trimEnd().split('\n');
+    assert.equal(lines.length, 1, 'the conflicting machine formats share one compact error record');
+    const parsed = JSON.parse(lines[0]!);
+    assert.equal(parsed.error.code, 'invalid_request');
+    assert.match(parsed.error.message, /--json.*--jsonl|--jsonl.*--json/);
+    assert.doesNotMatch(parsed.error.message, /argument|required/i);
+    assert.equal(lines[0], JSON.stringify(parsed));
+  });
+
+  it('--json and --jsonl are mutually exclusive in every option position', async () => {
+    for (const args of [
+      ['--json', '--jsonl', 'daemon', 'stop'],
+      ['daemon', 'stop', '--json', '--jsonl'],
+      ['--json', 'daemon', 'stop', '--jsonl'],
+      ['--jsonl', 'daemon', 'stop', '--json'],
+    ]) {
+      const res = await runCli(args);
+      assert.equal(res.code, 2, `${args.join(' ')} must be a usage error`);
+      assert.equal(res.stderr, '');
+      const lines = res.stdout.trimEnd().split('\n');
+      assert.equal(lines.length, 1, 'the conflict must be valid as either JSON or JSONL');
+      const parsed = JSON.parse(lines[0]!);
+      assert.equal(parsed.error.code, 'invalid_request');
+      assert.match(parsed.error.message, /--json.*--jsonl|--jsonl.*--json/);
+      assert.equal(lines[0], JSON.stringify(parsed));
+    }
+  });
+
+  it('machine-output pre-scan stops at -- so option-shaped operands stay ordinary data', async () => {
+    const res = await runCli([
+      '--no-daemon-start',
+      'say',
+      '--',
+      '--json',
+      '--jsonl',
+    ]);
+
+    assert.equal(res.code, 7);
+    assert.equal(res.stdout, '');
+    assert.match(res.stderr, /守护进程/);
+    assert.doesNotMatch(res.stderr, /--json.*--jsonl|--jsonl.*--json/);
+  });
+
+  it('protocol option scope scan also stops at -- so a message is never reinterpreted as a flag', async () => {
+    const res = await runCli([
+      '--no-daemon-start',
+      'say',
+      'agent:literal-target',
+      '--',
+      '--yes',
+    ]);
+
+    assert.equal(res.code, 7, 'the literal message should reach the normal daemon precondition');
+    assert.equal(res.stdout, '');
+    assert.match(res.stderr, /守护进程/);
+    assert.doesNotMatch(res.stderr, /不支持选项 --yes/);
+  });
+
   /**
    * 端口冲突是最可能的非 Docker 首次启动故障（默认端口固定 7317，也可能有人并发
    * start）。它曾一路冒泡成 internal，用户只看到"内核内部错误，详情见守护进程日志"。

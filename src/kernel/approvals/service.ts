@@ -50,6 +50,15 @@ export interface ApprovalRequestInput {
   toolInput: Record<string, unknown>;
   /** CLI 给的这次工具调用 id；有它就能幂等（同一次调用重试不产生第二条待办）。 */
   toolUseId?: string | null;
+  /** 触发当前 Agent 回合的人机会话；审批结论靠它回到对应的 `do --wait`。 */
+  conversationId?: string | null;
+  /**
+   * 触发当前回合的任务。只进 payload，不挂事件顶层 taskId：
+   * 任务验收会批量 resolve 顶层 taskId 对应的 Inbox 条目，审批不能被那条路误清。
+   */
+  sourceTaskId?: string | null;
+  /** 触发当前回合的消息游标，供审计与并发会话去串台。 */
+  sourceMessageSeq?: number | null;
 }
 
 export interface ApprovalResult {
@@ -72,6 +81,9 @@ interface Pending {
   toolName: string;
   teamId: string | null;
   projectId: string | null;
+  conversationId: string | null;
+  sourceTaskId: string | null;
+  sourceMessageSeq: number | null;
   /**
    * 同一条请求可能有多个等待者：CLI 重试同一次工具调用时，幂等键让事件只落一条，
    * 但确实有两次 HTTP 请求各自在等一个答复。给每一个都答复，不然那一次会挂到超时。
@@ -79,6 +91,10 @@ interface Pending {
   waiters: Array<(result: ApprovalResult) => void>;
   timer: NodeJS.Timeout;
 }
+
+type AdmittedApproval =
+  | { kind: 'historical'; result: ApprovalResult }
+  | { kind: 'pending'; waitForDecision: Promise<ApprovalResult> };
 
 export interface ApprovalServiceOptions {
   eventLog: EventLog;
@@ -116,6 +132,13 @@ function summarizeInput(input: Record<string, unknown>): string {
 
 export class ApprovalService implements ApprovalPort {
   private readonly pending = new Map<string, Pending>();
+  /** 同一审批的“登记等待者 / 写入决定”必须串行，否则两者之间会留下幽灵 pending。 */
+  private readonly itemLocks = new Map<string, Promise<unknown>>();
+  /**
+   * 已通过停机闸门、但尚未完成 requested→pending setup 的请求。
+   * completion token 永远 resolve；setup 自身的错误仍沿 request 原样抛给调用方。
+   */
+  private readonly requestAdmissions = new Set<Promise<void>>();
   private readonly inbox: InboxProjection;
   private stopped = false;
 
@@ -128,6 +151,61 @@ export class ApprovalService implements ApprovalPort {
     return this.pending.size;
   }
 
+  /** stopped 检查与 admission 登记之间没有 await，shutdown 不会从缝里漏掉请求。 */
+  private beginRequestAdmission(input: ApprovalRequestInput): () => void {
+    if (this.stopped) {
+      throw new CoagentError(
+        'precondition_failed',
+        '内核正在停机，不再受理新的审批请求。这一步操作按拒绝处理。',
+        { details: { agentId: input.agent.id, toolName: input.toolName } },
+      );
+    }
+    let resolveCompletion!: () => void;
+    const completion = new Promise<void>((resolve) => {
+      resolveCompletion = resolve;
+    });
+    this.requestAdmissions.add(completion);
+    let finished = false;
+    return () => {
+      if (finished) return;
+      finished = true;
+      this.requestAdmissions.delete(completion);
+      resolveCompletion();
+    };
+  }
+
+  private withItemLock<T>(itemId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.itemLocks.get(itemId) ?? Promise.resolve();
+    const next = previous.then(fn, fn);
+    const tail = next.catch(() => undefined);
+    this.itemLocks.set(itemId, tail);
+    void tail.finally(() => {
+      if (this.itemLocks.get(itemId) === tail) this.itemLocks.delete(itemId);
+    });
+    return next;
+  }
+
+  private async historicalDecision(itemId: string): Promise<ApprovalResult | null> {
+    const decided = await this.options.eventLog.findByIdempotencyKey(
+      `approval-decision:${itemId}`,
+    );
+    if (decided === null) return null;
+    const outcome = decided.payload.outcome;
+    if (
+      outcome !== 'approved' &&
+      outcome !== 'rejected' &&
+      outcome !== 'timeout' &&
+      outcome !== 'kernel_shutdown'
+    ) {
+      throw new CoagentError('internal', `审批 ${itemId} 的历史决定缺少有效 outcome。`);
+    }
+    return {
+      outcome,
+      note: typeof decided.payload.note === 'string' ? decided.payload.note : null,
+      itemId,
+    };
+  }
+
   /**
    * 提一次审批请求，挂起到人给出结论。
    *
@@ -136,14 +214,19 @@ export class ApprovalService implements ApprovalPort {
    * 只表现为"卡住了"。
    */
   async request(input: ApprovalRequestInput): Promise<ApprovalResult> {
-    if (this.stopped) {
-      throw new CoagentError(
-        'precondition_failed',
-        '内核正在停机，不再受理新的审批请求。这一步操作按拒绝处理。',
-        { details: { agentId: input.agent.id, toolName: input.toolName } },
-      );
+    const finishAdmission = this.beginRequestAdmission(input);
+    let admitted: AdmittedApproval;
+    try {
+      admitted = await this.admitRequest(input);
+    } finally {
+      // 只包 setup，绝不能把长期等待人的 Promise 也算作 admission；否则 shutdown
+      // 会等 request，而 request 又在等 shutdown settle，形成自锁。
+      finishAdmission();
     }
+    return admitted.kind === 'historical' ? admitted.result : admitted.waitForDecision;
+  }
 
+  private async admitRequest(input: ApprovalRequestInput): Promise<AdmittedApproval> {
     const summary = summarizeInput(input.toolInput);
     const event = await this.options.eventLog.append({
       type: APPROVAL_EVENT_TYPES.requested,
@@ -151,12 +234,18 @@ export class ApprovalService implements ApprovalPort {
       agentId: input.agent.id,
       teamId: input.agent.teamId,
       projectId: input.agent.projectId,
+      ...(input.conversationId ? { conversationId: input.conversationId } : {}),
       // **刻意不挂 taskId。** 任务被验收/打回时内核会把该任务名下所有待办一并
       // resolve（TaskService.resolveTaskNotifications）——一条正卡着某个操作的
       // 审批请求被那条路顺手清掉的话，等在这里的 Agent 永远等不到答复，
       // 而收件箱里干干净净。审批的生死只由本服务掌握。
       ...(input.toolUseId
-        ? { idempotencyKey: `approval:${input.agent.id}:${input.toolUseId}` }
+        ? {
+            idempotencyKey:
+              `approval:${input.agent.id}:` +
+              `${input.conversationId ?? '-'}:${input.sourceMessageSeq ?? '-'}:` +
+              `${input.toolUseId}`,
+          }
         : {}),
       payload: {
         needsHuman: true,
@@ -164,6 +253,8 @@ export class ApprovalService implements ApprovalPort {
         agentName: input.agent.name,
         toolName: input.toolName,
         toolUseId: input.toolUseId ?? null,
+        sourceTaskId: input.sourceTaskId ?? null,
+        sourceMessageSeq: input.sourceMessageSeq ?? null,
         title: `${input.agent.name} 要执行 ${input.toolName}：${summary}`,
         detail:
           `Agent「${input.agent.name}」请求执行工具 ${input.toolName}。\n\n` +
@@ -174,35 +265,60 @@ export class ApprovalService implements ApprovalPort {
       },
     });
 
-    // 幂等键命中时拿回的是**首次**那条事件；此时可能已经有人在等它了，合并进去即可。
-    const existing = this.pending.get(event.id);
-    if (existing !== undefined) {
-      return new Promise<ApprovalResult>((resolve) => existing.waiters.push(resolve));
-    }
+    let waitForDecision: Promise<ApprovalResult> | undefined;
+    const historical = await this.withItemLock(event.id, async () => {
+      // 幂等键命中时拿回的是**首次**那条事件；仍有人等它时合并等待者即可。
+      const existing = this.pending.get(event.id);
+      if (existing !== undefined) {
+        waitForDecision = new Promise<ApprovalResult>((resolve) => existing.waiters.push(resolve));
+        return null;
+      }
 
-    return new Promise<ApprovalResult>((resolve) => {
-      const entry: Pending = {
-        itemId: event.id,
-        agentId: input.agent.id,
-        agentName: input.agent.name,
-        toolName: input.toolName,
-        teamId: input.agent.teamId,
-        projectId: input.agent.projectId,
-        waiters: [resolve],
-        timer: setTimeout(() => {
-          void this.settle(event.id, {
-            outcome: 'timeout',
-            actor: ACTOR_KERNEL,
-            note:
-              `${Math.round(this.options.timeoutMs / 60000)} 分钟内没有人处理这条审批，内核按**拒绝**收口。` +
-              '（默认放行会让"无人值守时把危险操作放过去"变成常态，正是逐操作审批要防的那件事。）',
-          });
-        }, this.options.timeoutMs > 0 ? this.options.timeoutMs : 2 ** 31 - 1),
-      };
-      // 不 unref：审批在等的是人，而"等人"期间内核本来就该活着。真要停机时
-      // shutdown() 会把它们一并收口，不依赖定时器自己到点。
-      this.pending.set(event.id, entry);
+      // pending 与历史决定的检查必须和 settle 串行。否则决定方删掉 pending、尚未把
+      // 决定事件写入时，重试方会误以为这是一条新请求，并登记一个再也没人能处理的等待者。
+      const decided = await this.historicalDecision(event.id);
+      if (decided !== null) return decided;
+
+      // shutdown 可能在 historicalDecision 的 await 期间关闸。再次观察 stopped 后，
+      // 到 pending.set 之间保持纯同步；shutdown 正等本 admission，随后一定能快照到它。
+      const admittedDuringShutdown = this.stopped;
+      waitForDecision = new Promise<ApprovalResult>((resolve) => {
+        const entry: Pending = {
+          itemId: event.id,
+          agentId: input.agent.id,
+          agentName: input.agent.name,
+          toolName: input.toolName,
+          teamId: input.agent.teamId,
+          projectId: input.agent.projectId,
+          conversationId: input.conversationId ?? null,
+          sourceTaskId: input.sourceTaskId ?? null,
+          sourceMessageSeq: input.sourceMessageSeq ?? null,
+          waiters: [resolve],
+          timer: setTimeout(() => {
+            void this.settle(event.id, {
+              outcome: 'timeout',
+              actor: ACTOR_KERNEL,
+              note:
+                `${Math.round(this.options.timeoutMs / 60000)} 分钟内没有人处理这条审批，内核按**拒绝**收口。` +
+                '（默认放行会让"无人值守时把危险操作放过去"变成常态，正是逐操作审批要防的那件事。）',
+            });
+          }, this.options.timeoutMs > 0 ? this.options.timeoutMs : 2 ** 31 - 1),
+        };
+        // 不 unref：审批在等的是人，而"等人"期间内核本来就该活着。真要停机时
+        // shutdown() 会把它们一并收口，不依赖定时器自己到点。
+        this.pending.set(event.id, entry);
+      });
+      if (admittedDuringShutdown) {
+        this.options.onLog?.(`审批 ${event.id} 在停机 admission 尾声完成登记，等待统一收口。`);
+      }
+      return null;
     });
+
+    if (historical !== null) return { kind: 'historical', result: historical };
+    if (waitForDecision === undefined) {
+      throw new CoagentError('internal', `审批 ${event.id} 未登记等待者，也没有历史决定。`);
+    }
+    return { kind: 'pending', waitForDecision };
   }
 
   /**
@@ -231,7 +347,12 @@ export class ApprovalService implements ApprovalPort {
       actor: decision.actor ?? ACTOR_HUMAN,
       note: decision.note,
     });
-    return { item, outcome: decision.outcome, note: decision.note, stale: settled.stale };
+    return {
+      item,
+      outcome: settled.outcome,
+      note: settled.note,
+      stale: settled.stale,
+    };
   }
 
   /**
@@ -244,58 +365,83 @@ export class ApprovalService implements ApprovalPort {
   private async settle(
     itemId: string,
     decision: { outcome: ApprovalOutcome; actor: string; note: string | null },
-  ): Promise<{ stale: boolean }> {
+  ): Promise<{ stale: boolean; outcome: ApprovalOutcome; note: string | null }> {
+    return this.withItemLock(itemId, () => this.settleLocked(itemId, decision));
+  }
+
+  private async settleLocked(
+    itemId: string,
+    decision: { outcome: ApprovalOutcome; actor: string; note: string | null },
+  ): Promise<{ stale: boolean; outcome: ApprovalOutcome; note: string | null }> {
     const entry = this.pending.get(itemId);
-    if (entry !== undefined) {
-      clearTimeout(entry.timer);
-      this.pending.delete(itemId);
+    // requested 事件已经是 durable truth；pending 只是“当前有没有 HTTP 等待者”的
+    // 易失索引。请求事件落库到 pending 登记之间，人完全可能已经从 Inbox 下决定。
+    // 因而关联字段必须从请求本体恢复，不能把 pending 是否存在当成元数据是否存在。
+    const requested = await this.inbox.get(itemId);
+    const requestedAgentName =
+      typeof requested.payload.agentName === 'string'
+        ? requested.payload.agentName
+        : (entry?.agentName ?? null);
+    const requestedToolName =
+      typeof requested.payload.toolName === 'string'
+        ? requested.payload.toolName
+        : (entry?.toolName ?? null);
+    const requestedSourceTaskId =
+      typeof requested.payload.sourceTaskId === 'string'
+        ? requested.payload.sourceTaskId
+        : (entry?.sourceTaskId ?? null);
+    const requestedSourceMessageSeq =
+      typeof requested.payload.sourceMessageSeq === 'number'
+        ? requested.payload.sourceMessageSeq
+        : (entry?.sourceMessageSeq ?? null);
+    const decidedEvent = await this.options.eventLog.append({
+      type: APPROVAL_EVENT_TYPES.decided,
+      actor: decision.actor,
+      agentId: requested.agentId,
+      teamId: requested.teamId,
+      projectId: requested.projectId,
+      ...(requested.conversationId ? { conversationId: requested.conversationId } : {}),
+      // 同一条审批只该有一个结论。没有这个键的话，人的重复点击会在时间流里
+      // 堆出两条互相矛盾的"已批准"。
+      idempotencyKey: `approval-decision:${itemId}`,
+      payload: {
+        targetEventId: itemId,
+        outcome: decision.outcome,
+        note: decision.note,
+        agentName: requestedAgentName,
+        toolName: requestedToolName,
+        sourceTaskId: requestedSourceTaskId,
+        sourceMessageSeq: requestedSourceMessageSeq,
+        stale: entry === undefined,
+      },
+    });
+    const authoritative = await this.historicalDecision(itemId);
+    if (authoritative === null || decidedEvent.idempotencyKey !== `approval-decision:${itemId}`) {
+      throw new CoagentError('internal', `审批 ${itemId} 的决定事件写入后无法读回。`);
     }
 
-    await this.options.eventLog
-      .append({
-        type: APPROVAL_EVENT_TYPES.decided,
-        actor: decision.actor,
-        ...(entry !== undefined
-          ? { agentId: entry.agentId, teamId: entry.teamId, projectId: entry.projectId }
-          : {}),
-        // 同一条审批只该有一个结论。没有这个键的话，人的重复点击会在时间流里
-        // 堆出两条互相矛盾的"已批准"。
-        idempotencyKey: `approval-decision:${itemId}`,
-        payload: {
-          targetEventId: itemId,
-          outcome: decision.outcome,
-          note: decision.note,
-          ...(entry !== undefined ? { agentName: entry.agentName, toolName: entry.toolName } : {}),
-          stale: entry === undefined,
-        },
-      })
-      .catch((error) => this.options.onError?.(error));
+    if (entry !== undefined) clearTimeout(entry.timer);
+    this.pending.delete(itemId);
 
     // 从收件箱里划掉（SPEC §4：原始记录保留，只追加一条指回它的标记）
     await this.inbox
-      .get(itemId)
-      .then((item) =>
-        this.inbox.resolve({
-          item,
-          action: decision.outcome,
-          actor: decision.actor,
-          note: decision.note,
-        }),
-      )
+      .resolve({
+        item: requested,
+        action: authoritative.outcome,
+        actor: decidedEvent.actor,
+        note: authoritative.note,
+      })
       .catch((error) => this.options.onError?.(error));
 
-    if (entry === undefined) return { stale: true };
+    if (entry === undefined) {
+      return { stale: true, outcome: authoritative.outcome, note: authoritative.note };
+    }
 
-    const result: ApprovalResult = {
-      outcome: decision.outcome,
-      note: decision.note,
-      itemId,
-    };
-    for (const waiter of entry.waiters) waiter(result);
+    for (const waiter of entry.waiters) waiter(authoritative);
     this.options.onLog?.(
-      `审批 ${itemId}（${entry.agentName} 的 ${entry.toolName}）结论：${decision.outcome}。`,
+      `审批 ${itemId}（${entry.agentName} 的 ${entry.toolName}）结论：${authoritative.outcome}。`,
     );
-    return { stale: false };
+    return { stale: false, outcome: authoritative.outcome, note: authoritative.note };
   }
 
   /**
@@ -306,13 +452,42 @@ export class ApprovalService implements ApprovalPort {
    */
   async shutdown(): Promise<void> {
     this.stopped = true;
+    // 关闸之后不会再有新 admission；先等已经进门的 setup 完成，它们要么原样抛出
+    // requested 写入错误，要么同步登记到 pending，随后由下面统一 kernel_shutdown。
+    while (this.requestAdmissions.size > 0) {
+      await Promise.all([...this.requestAdmissions]);
+    }
     const ids = [...this.pending.keys()];
     for (const id of ids) {
-      await this.settle(id, {
+      const decision = {
         outcome: 'kernel_shutdown',
         actor: ACTOR_KERNEL,
         note: '内核停机，这条审批没有等到人的结论，按拒绝收口。重启后可以让 Agent 重新尝试这一步。',
-      }).catch((error) => this.options.onError?.(error));
+      } as const;
+      await this.withItemLock(id, async () => {
+        try {
+          await this.settleLocked(id, decision);
+        } catch (error) {
+          // 停机的首要契约是不把在途 MCP 请求留给 HTTP 超时。审计写失败时不能
+          // 反过来把这条请求永久挂住；但也不能 resolve Inbox 或伪造 durable decision。
+          // 所以只在持有 item lock 时完成易失的拒绝答复，并把原始失败交给 onError。
+          const entry = this.pending.get(id);
+          if (entry !== undefined) {
+            clearTimeout(entry.timer);
+            this.pending.delete(id);
+            const result: ApprovalResult = {
+              outcome: decision.outcome,
+              note: decision.note,
+              itemId: id,
+            };
+            for (const waiter of entry.waiters) waiter(result);
+            this.options.onLog?.(
+              `审批 ${id}（${entry.agentName} 的 ${entry.toolName}）已按 kernel_shutdown 易失收口；决定事件未确认落库。`,
+            );
+          }
+          this.options.onError?.(error);
+        }
+      });
     }
   }
 }

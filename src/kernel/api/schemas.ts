@@ -304,6 +304,11 @@ export const startWorkSchema = z.strictObject({
   title: z.string().min(1).max(200).nullish(),
   /** 指定 Worker（id 或名称）；不给则由内核路由并给出理由 */
   agent: z.string().min(1).max(200).nullish(),
+  /**
+   * 要求这次工作必须交给 Manager。它是交互工作台首行的原子前置条件：
+   * Manager 在状态探测后消失时，内核必须报错，不能静默退化成直派。
+   */
+  requireManager: z.boolean().optional(),
   teamId: correlationId.nullish(),
   projectId: correlationId.nullish(),
   actor: z.string().min(1).max(200).optional(),
@@ -323,6 +328,17 @@ export const startWorkSchema = z.strictObject({
   direct: z.boolean().optional(),
 });
 
+/** 只建立未指派任务现场；选择执行者走独立的 assign 端点。 */
+export const createTaskSchema = z.strictObject({
+  title: z.string().min(1).max(200),
+  spec: z.string().min(1).max(200_000),
+  teamId: correlationId.nullish(),
+  projectId: correlationId.nullish(),
+  conversationId: correlationId.nullish(),
+  actor: z.string().min(1).max(200).optional(),
+  requiresHumanAcceptance: z.boolean().optional(),
+});
+
 export const listTasksQuerySchema = z.strictObject({
   // 取值全集从状态机那张表来，不在这里手抄一份——抄一份就等于多了一处
   // "加新状态时必须记得同步"的地方，而漏改的症状是新状态永远查不出来。
@@ -332,6 +348,9 @@ export const listTasksQuerySchema = z.strictObject({
   delegatedBy: z.string().min(1).max(200).optional(),
   teamId: correlationId.optional(),
   projectId: correlationId.optional(),
+  /** keyset 游标：默认 desc 时只返回 id 严格小于它的任务 */
+  afterId: correlationId.optional(),
+  order: z.enum(['asc', 'desc']).optional(),
   limit: numericParam('limit')
     .refine((n) => n >= 1 && n <= 1000, 'limit 需在 1-1000 之间')
     .optional(),
@@ -442,6 +461,23 @@ export const taskMessageSchema = z.strictObject({
 export const cancelTaskSchema = z.strictObject({
   reason: z.string().min(1).max(20_000),
   actor: z.string().min(1).max(200).optional(),
+});
+
+/** 人对任务执行可恢复状态动作时的公共请求体。 */
+export const taskTransitionSchema = z.strictObject({
+  note: z.string().max(20_000).nullish(),
+  actor: z.string().min(1).max(200).optional(),
+  idempotencyKey: z.string().min(1).max(200).nullish(),
+});
+
+/** 首次指派只接受 Agent 引用与可选说明。 */
+export const assignTaskSchema = taskTransitionSchema.extend({
+  assignee: z.string().min(1).max(200),
+});
+
+/** 改派不改变任务本体，只要求一个可解析为 Worker 的新执行者。 */
+export const reassignTaskSchema = taskTransitionSchema.extend({
+  assignee: z.string().min(1).max(200),
 });
 
 // ---------------------------------------------------------------------------

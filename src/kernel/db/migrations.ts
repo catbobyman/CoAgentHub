@@ -161,7 +161,7 @@ CREATE INDEX conversation_links_target_idx ON conversation_links (target_type, t
 CREATE TABLE tasks (
   id            TEXT        PRIMARY KEY,
   title         TEXT        NOT NULL,
-  -- assigned / in_progress / submitted / completed / revision / blocked
+  -- unassigned / assigned / in_progress / submitted / completed / revision / blocked / paused / cancelled
   -- 取值全集与迁移规则在 kernel/tasks/state-machine.ts，刻意不用 CHECK 约束：
   -- 状态机是有出边规则的，CHECK 只能管住取值，管不住迁移，两处各写一半反而误导。
   status        TEXT        NOT NULL,

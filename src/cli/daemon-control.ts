@@ -11,7 +11,7 @@ import {
   type DaemonState,
 } from '../kernel/daemon-state.js';
 import { kernelAuthHeader, readKernelTokenOrNull } from '../shared/kernel-token.js';
-import { stopPostgres } from '../kernel/docker/postgres.js';
+import { stopPostgres, type DockerRunner } from '../kernel/docker/postgres.js';
 
 export interface DaemonProbe {
   running: boolean;
@@ -19,12 +19,18 @@ export interface DaemonProbe {
   health?: { status: string; version: string; pid: number; uptimeSec: number };
 }
 
-/** 向守护进程发一次 HTTP 请求，超时即视为不可达。 */
-async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 3000) {
+/** 向守护进程发一次 HTTP 请求，并在同一时限内消费需要的响应体。 */
+async function fetchWithTimeout<T>(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  consume: (response: Response) => Promise<T> | T,
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    return await consume(response);
   } finally {
     clearTimeout(timer);
   }
@@ -41,7 +47,7 @@ export function daemonBaseUrl(state: DaemonState): string {
  * 一致（挡掉 pid 复用——别的程序恰好占了这个 pid）。任一不过就当作没运行，
  * 并清掉陈旧的状态文件，让下一次 start 走全新启动路径。
  */
-export async function probeDaemon(config: KernelConfig): Promise<DaemonProbe> {
+export async function probeDaemon(config: KernelConfig, timeoutMs?: number): Promise<DaemonProbe> {
   const state = readDaemonState(config.paths);
   if (!state) return { running: false, state: null };
 
@@ -51,12 +57,29 @@ export async function probeDaemon(config: KernelConfig): Promise<DaemonProbe> {
   }
 
   try {
-    const res = await fetchWithTimeout(`${daemonBaseUrl(state)}/api/health`);
-    if (!res.ok) return { running: false, state };
-    const health = (await res.json()) as DaemonProbe['health'];
-    if (health?.pid !== state.pid) return { running: false, state };
-    return { running: true, state, health };
-  } catch {
+    return await fetchWithTimeout(
+      `${daemonBaseUrl(state)}/api/health`,
+      {},
+      timeoutMs ?? 3000,
+      async (res): Promise<DaemonProbe> => {
+        if (!res.ok) return { running: false, state };
+        const health = (await res.json()) as DaemonProbe['health'];
+        if (health?.pid !== state.pid) return { running: false, state };
+        return { running: true, state, health };
+      },
+    );
+  } catch (error) {
+    if (
+      timeoutMs !== undefined &&
+      error instanceof Error &&
+      error.name === 'AbortError'
+    ) {
+      throw new CoagentError(
+        'timeout',
+        `等待守护进程健康检查超时（${timeoutMs} 毫秒）`,
+        { details: { timeoutMs, endpoint: `${daemonBaseUrl(state)}/api/health` }, cause: error },
+      );
+    }
     return { running: false, state };
   }
 }
@@ -202,8 +225,19 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
       throw startupFailure(config, exitInfo);
     }
 
-    const probe = await probeDaemon(config);
-    if (probe.running && probe.state) {
+    // 单次健康探测最多沿用原来的 3 秒，但绝不能越过本次 start 的总 deadline。
+    // 长启动中某一次探测超时只表示“尚未就绪”；总预算耗尽后由循环下方统一报错。
+    const probeBudgetMs = Math.max(1, Math.min(3000, deadline - Date.now()));
+    let probe: DaemonProbe | null = null;
+    try {
+      probe = await probeDaemon(config, probeBudgetMs);
+    } catch (error) {
+      if (!(error instanceof CoagentError) || error.code !== 'timeout') {
+        fs.closeSync(logFd);
+        throw error;
+      }
+    }
+    if (probe?.running && probe.state) {
       fs.closeSync(logFd);
       return probe.state;
     }
@@ -219,7 +253,8 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
         ),
       );
     }
-    await new Promise((r) => setTimeout(r, 300));
+    const sleepMs = Math.min(300, deadline - Date.now());
+    if (sleepMs > 0) await new Promise((r) => setTimeout(r, sleepMs));
   }
 
   fs.closeSync(logFd);
@@ -332,6 +367,8 @@ export interface StopDaemonResult {
 
 export interface StopDaemonOptions {
   timeoutMs?: number;
+  /** Docker 外部边界的测试注入点；生产调用不传。 */
+  dockerRunner?: DockerRunner;
   /**
    * 是否连 PostgreSQL 容器一起停。
    *
@@ -356,14 +393,29 @@ export async function stopDaemon(
   options: StopDaemonOptions = {},
 ): Promise<StopDaemonResult> {
   const timeoutMs = options.timeoutMs ?? 15_000;
-  const probe = await probeDaemon(config);
+  const deadline = Date.now() + timeoutMs;
+  const remainingMs = (): number => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new CoagentError('timeout', `停止守护进程超时（${timeoutMs} 毫秒）`, {
+        details: { timeoutMs },
+      });
+    }
+    return remaining;
+  };
+  // 前置身份确认也是 stop 的一部分，不能另拿固定 3 秒。探测超时会原样抛出，
+  // 此时既没有确认 daemon 身份，也绝不能清状态文件或照着其中的 pid 强杀。
+  const probe = await probeDaemon(config, remainingMs());
   // 容器名从状态文件取：守护进程已经不在时状态文件里仍留着它，
   // 这样"守护没跑但容器还在"也能被如实汇报
   const pgContainer = probe.state?.pgContainer ?? null;
 
   const finish = async (result: Omit<StopDaemonResult, 'databaseStopped'>): Promise<StopDaemonResult> => {
     if (options.stopDatabase && result.pgContainer) {
-      await stopPostgres(result.pgContainer);
+      await stopPostgres(result.pgContainer, {
+        timeoutMs: remainingMs(),
+        ...(options.dockerRunner === undefined ? {} : { run: options.dockerRunner }),
+      });
       return { ...result, databaseStopped: true };
     }
     return { ...result, databaseStopped: false };
@@ -389,21 +441,25 @@ export async function stopDaemon(
     );
   } else {
     try {
-      await fetchWithTimeout(`${daemonBaseUrl(state)}/api/daemon/stop`, {
-        method: 'POST',
-        headers: kernelAuthHeader(token),
-      });
+      await fetchWithTimeout(
+        `${daemonBaseUrl(state)}/api/daemon/stop`,
+        {
+          method: 'POST',
+          headers: kernelAuthHeader(token),
+        },
+        remainingMs(),
+        () => undefined,
+      );
     } catch {
       /* 连接在停机过程中被切断是正常的 */
     }
 
-    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (!isProcessAlive(state.pid)) {
         clearDaemonState(config.paths);
         return finish({ wasRunning: true, pid: state.pid, pgContainer, notices });
       }
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, Math.min(200, Math.max(1, deadline - Date.now()))));
     }
     notices.push(`优雅停机在 ${Math.round(timeoutMs / 1000)} 秒内未完成，已强制结束进程。`);
   }
@@ -421,9 +477,13 @@ export async function stopDaemon(
 /** 确保守护进程在运行；未运行时按需自动拉起（SPEC §13：守护未运行自动拉起）。 */
 export async function ensureDaemon(
   config: KernelConfig,
-  options: { autoStart: boolean; onProgress?: (message: string) => void },
+  options: {
+    autoStart: boolean;
+    timeoutMs?: number;
+    onProgress?: (message: string) => void;
+  },
 ): Promise<DaemonState> {
-  const probe = await probeDaemon(config);
+  const probe = await probeDaemon(config, options.timeoutMs);
   if (probe.running && probe.state) return probe.state;
 
   if (!options.autoStart) {
@@ -434,5 +494,9 @@ export async function ensureDaemon(
   }
 
   options.onProgress?.('守护进程未运行，正在自动拉起…');
-  return startDaemon({ config, onProgress: options.onProgress });
+  return startDaemon({
+    config,
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    onProgress: options.onProgress,
+  });
 }

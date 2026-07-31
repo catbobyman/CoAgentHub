@@ -28,6 +28,8 @@ export const SPACE_EVENT_TYPES = {
   memberAdded: 'space.member.added',
   /** 移除了一个成员。payload: { member, removedBy, memberCount } */
   memberRemoved: 'space.member.removed',
+  /** task_thread 改派半途失败后，成员表已恢复到旧执行者。 */
+  memberReplacementRolledBack: 'space.member.replacement_rolled_back',
   /**
    * 冻结 / 解冻。payload: { from, to, trigger, label, note, driver }
    *

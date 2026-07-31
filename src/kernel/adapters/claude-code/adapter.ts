@@ -6,7 +6,7 @@ import type { ChildProcess } from 'node:child_process';
 import { CoagentError } from '../../../shared/errors.js';
 import { configFilePath } from '../../../shared/paths.js';
 import { createLineSplitter } from '../jsonl.js';
-import { resolveExecutable, spawnCli } from '../spawn.js';
+import { forceKillProcessTree, resolveExecutable, spawnCli } from '../spawn.js';
 import { normalizeClaudeCodeLine } from './normalize.js';
 import type {
   AdapterCapabilities,
@@ -366,11 +366,23 @@ class ClaudeCodeSession implements AgentSession {
    * 每一级都有上限。"关了 stdin 就一定会退"是不能假设的——CLI 可能正卡在一个
    * 网络请求上。没有升级路径的话，`coagent daemon stop` 会永远挂住。
    */
-  async stop(options: { timeoutMs?: number } = {}): Promise<SessionExit> {
+  async stop(options: { timeoutMs?: number; force?: boolean } = {}): Promise<SessionExit> {
     if (this.settled) return this.exited;
     this.stopping = true;
     const child = this.child;
     if (child === null) return this.exited;
+
+    if (options.force === true) {
+      await forceKillProcessTree(child);
+      if ((await raceWithTimeout(this.exited, options.timeoutMs ?? KILL_GRACE_MS)) === 'timeout') {
+        throw new CoagentError(
+          'internal',
+          `Agent ${this.agentId} 的进程树在强制终止后仍未退出。`,
+          { details: { agentId: this.agentId, pid: child.pid } },
+        );
+      }
+      return this.exited;
+    }
 
     const timeoutMs = options.timeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
     child.stdin?.end();
@@ -390,6 +402,23 @@ class ClaudeCodeSession implements AgentSession {
 
     child.kill('SIGKILL');
     return this.exited;
+  }
+}
+
+async function raceWithTimeout(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+): Promise<'done' | 'timeout'> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise.then(() => 'done' as const),
+      new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

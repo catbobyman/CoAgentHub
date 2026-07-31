@@ -9,6 +9,7 @@ import { TEST_AUTH, authFetch } from '../helpers/api-auth.js';
 import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
 import { TASK_EVENT_TYPES, CONVERSATION_EVENT_TYPES } from '../../src/kernel/tasks/events.js';
 import type { TaskRecord } from '../../src/kernel/tasks/types.js';
+import { WORKER_MCP_TOOLS } from '../../src/kernel/mcp/tools.js';
 
 /**
  * Leader 层与三层验收链（06 号票；SPEC §5、§7、§8.5、§14）。
@@ -55,6 +56,35 @@ const TEAM_YAML = [
 
 async function tokenOf(id: string): Promise<string> {
   return env.agentStore.mcpTokenOf(id);
+}
+
+async function instantiateSingleMemberTeam(
+  team: string,
+  member: string,
+  role: 'leader' | 'worker',
+): Promise<{ id: string; name: string; token: string }> {
+  env.writeTeam(team, {
+    'team.yaml': [
+      `name: ${team}`,
+      `title: ${team}`,
+      'members:',
+      `  - name: ${member}`,
+      `    role: ${role}`,
+      '    vendor: claude-code',
+      '',
+    ].join('\n'),
+    [`prompts/${member}.md`]: `# ${member}\n`,
+  });
+  const result = await env.teamService.instantiate({
+    team,
+    member,
+    cwd: env.tasksRoot,
+  });
+  return {
+    id: result.agent.id,
+    name: result.agent.name,
+    token: await tokenOf(result.agent.id),
+  };
 }
 
 beforeEach(async () => {
@@ -440,20 +470,34 @@ describe('一个需求进来时，Manager 手上的名单必须与"不越级"这
     assert.match(clarify.text, new RegExp(`团队 ${TEAM}`));
   });
 
-  it('没有 Leader 的团队 / 独立 Worker 仍然是"可直接派"，不被这条规矩误伤', async () => {
+  it('Leader 离线时仅独立 Worker 可直派，团队 Worker 提示先恢复或创建 Leader', async () => {
     const solo = await env.createAgent({ name: 'solo-worker', role: 'worker' });
-    // 把队里那个 Leader 停用，这个团队就退回两层结构
+    // 团队不因 Leader 暂时离线而退回两层结构；否则同一队的指挥链会随运行状态漂移。
     const record = await env.agentStore.require(leader.id);
     await env.agentStore.transitionState(record.id, [record.state], 'disabled');
 
     await env.taskService.startWork({ request: '随手一件小事' });
     const clarify = deliveriesTo(manager.id).find((d) => d.text.startsWith('【人机频道】'));
     assert.ok(clarify);
-    assert.doesNotMatch(clarify.text, /Team Leader/, '停用的 Leader 不该出现在可派名单里');
-    assert.match(clarify.text, /当前可直接派的 Worker/);
-    for (const name of [solo.name, dev1.name, dev2.name]) {
-      assert.ok(clarify.text.includes(name), `${name} 该可以被直接派`);
+    assert.doesNotMatch(clarify.text, /当前可派的 Team Leader/, '停用的 Leader 不该出现在可派名单里');
+
+    const directLine = clarify.text
+      .split('\n')
+      .find((line) => line.includes('当前可直接派的 Worker'));
+    assert.ok(directLine);
+    assert.ok(directLine.includes(solo.name), '独立 Worker 仍应允许 Manager 直派');
+    for (const worker of [dev1, dev2]) {
+      assert.ok(!directLine.includes(worker.name), `${worker.name} 是 Team Worker，不应出现在直派名单`);
     }
+
+    const needsLeader = clarify.text
+      .split('\n')
+      .find((line) => line.includes('没有可用 Leader'));
+    assert.ok(needsLeader, `缺少“先恢复或创建 Leader”的提示：\n${clarify.text}`);
+    for (const worker of [dev1, dev2]) {
+      assert.ok(needsLeader.includes(worker.name), `${worker.name} 应列在需 Leader 的团队 Worker 中`);
+    }
+    assert.match(clarify.text, /恢复|创建|实例化/);
   });
 });
 
@@ -567,6 +611,171 @@ describe('团队频道：同一份消息按视图过滤投影（SPEC §7）', ()
 });
 
 describe('不越级（SPEC §5）：机制形态就是 21 号票的 kind 三档', () => {
+  it('Manager cannot attach an explicitly team-owned task to an independent Leader', async () => {
+    const independentLeader = await env.createAgent({
+      name: 'independent-leader',
+      role: 'leader',
+    });
+    const managerClient = await connect(manager.token);
+    const before = await env.taskService.list();
+
+    const result = await callFails(managerClient, 'delegate_task', {
+      title: '独立 Leader 不能冒充团队 Leader',
+      spec: '显式归属团队的任务必须交给该团队的 Leader。',
+      assignee: independentLeader.name,
+      teamId: TEAM,
+    });
+
+    assert.match(result, /团队归属|执行者|teamId/);
+    assert.equal((await env.taskService.list()).length, before.length, '拒绝后不应留下任务');
+  });
+
+  it('Manager cannot use an independent Worker to bypass a requested team Leader', async () => {
+    const independent = await env.createAgent({ name: 'independent-worker' });
+    const managerClient = await connect(manager.token);
+    const before = await env.taskService.list();
+
+    const result = await callFails(managerClient, 'delegate_task', {
+      title: '不能借独立 Worker 绕过团队链',
+      spec: '显式归属团队的工作必须先交给该团队 Leader。',
+      assignee: independent.name,
+      teamId: TEAM,
+    });
+
+    assert.match(result, /Leader|团队|越级/);
+    assert.equal((await env.taskService.list()).length, before.length, '拒绝后不应留下任务');
+  });
+
+  it('Manager cannot delegate directly to a Team Worker while that team has an active Leader', async () => {
+    const managerClient = await connect(manager.token);
+    const before = await env.taskService.list();
+
+    const result = await callFails(managerClient, 'delegate_task', {
+      title: '越级子任务',
+      spec: '应由 Leader 拆分并派发。',
+      assignee: dev1.name,
+    });
+
+    assert.match(result, /Leader|越级|团队/);
+    assert.equal((await env.taskService.list()).length, before.length, '拒绝后不应留下任务');
+  });
+
+  it('Manager cannot attach a task for a Leader to another team', async () => {
+    const otherTeam = 'coagenthub-test-wrong-leader-team';
+    await instantiateSingleMemberTeam(otherTeam, 'dev', 'worker');
+    const managerClient = await connect(manager.token);
+    const before = await env.taskService.list();
+
+    const result = await callFails(managerClient, 'delegate_task', {
+      title: '伪装成其他团队的总任务',
+      spec: '团队任务必须跟执行它的 Leader 归属一致。',
+      assignee: leader.name,
+      teamId: otherTeam,
+    });
+
+    assert.match(result, /团队归属|执行者|teamId/);
+    assert.equal((await env.taskService.list()).length, before.length, '拒绝后不应留下任务');
+  });
+
+  it('Leader cannot delegate a task to a Worker from another team', async () => {
+    const outsider = await instantiateSingleMemberTeam('coagenthub-test-other', 'dev', 'worker');
+    const leaderClient = await connect(leader.token);
+    const before = await env.taskService.list();
+
+    const result = await callFails(leaderClient, 'delegate_task', {
+      title: '跨团队子任务',
+      spec: '只能由对方团队自己的 Leader 派发。',
+      assignee: outsider.name,
+    });
+
+    assert.match(result, /本团队 Worker|指挥范围/);
+    assert.equal((await env.taskService.list()).length, before.length, '拒绝后不应留下任务');
+  });
+
+  it('Leader cannot attach a task for its own Worker to another team', async () => {
+    const otherTeam = 'coagenthub-test-wrong-task-team';
+    await instantiateSingleMemberTeam(otherTeam, 'dev', 'worker');
+    const leaderClient = await connect(leader.token);
+    const before = await env.taskService.list();
+
+    const result = await callFails(leaderClient, 'delegate_task', {
+      title: '伪装成跨团队归属的子任务',
+      spec: '执行者虽然在本团队，任务也必须归属本团队。',
+      assignee: dev1.name,
+      teamId: otherTeam,
+    });
+
+    assert.match(result, /团队归属|本团队|teamId/);
+    assert.equal((await env.taskService.list()).length, before.length, '拒绝后不应留下任务');
+  });
+
+  it('Leader cannot delegate a task to another Leader', async () => {
+    const otherLeader = await instantiateSingleMemberTeam(
+      'coagenthub-test-other-lead',
+      'lead',
+      'leader',
+    );
+    const leaderClient = await connect(leader.token);
+
+    const result = await callFails(leaderClient, 'delegate_task', {
+      title: '横向转派',
+      spec: 'Leader 之间不能互相派单。',
+      assignee: otherLeader.name,
+    });
+
+    assert.match(result, /本团队 Worker|指挥范围/);
+  });
+
+  it('Manager still cannot delegate a Team Worker when that team has no usable Leader', async () => {
+    const record = await env.agentStore.require(leader.id);
+    await env.agentStore.transitionState(record.id, [record.state], 'disabled');
+    const managerClient = await connect(manager.token);
+    const before = await env.taskService.list();
+
+    const result = await callFails(managerClient, 'delegate_task', {
+      title: '无 Leader 时仍不可越级',
+      spec: '团队 Worker 仍必须经 Leader 层派发。',
+      assignee: dev1.name,
+    });
+
+    assert.match(result, /Team Worker|团队 Worker|Leader|越级/);
+    assert.equal((await env.taskService.list()).length, before.length, '拒绝后不应留下任务');
+  });
+
+  it('Manager cannot delegate a Team Worker from a team that has no Leader record', async () => {
+    const workerOnly = await instantiateSingleMemberTeam(
+      'coagenthub-test-worker-only',
+      'dev',
+      'worker',
+    );
+    const managerClient = await connect(manager.token);
+
+    const result = await callFails(managerClient, 'delegate_task', {
+      title: '无 Leader 团队仍不可越级',
+      spec: '团队 Worker 必须经 Leader 层派发。',
+      assignee: workerOnly.name,
+    });
+
+    assert.match(result, /团队.*Worker|Leader|越级/);
+  });
+
+  it('Human REST direct routing can assign a Team Worker regardless of the Agent hierarchy', async () => {
+    const response = await authFetch(`${baseUrl}/api/work`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        request: '人工直接处理这项紧急工作',
+        agent: dev1.name,
+        direct: true,
+      }),
+    });
+
+    assert.equal(response.status, 201);
+    const body = (await response.json()) as { task: TaskRecord | null };
+    assert.equal(body.task?.assigneeAgentId, dev1.id);
+    assert.equal(body.task?.delegatedBy, 'human');
+  });
+
   it('Leader 在**自己那条**任务线程上 escalate → 投给 Manager', async () => {
     const managerClient = await connect(manager.token);
     const leaderClient = await connect(leader.token);
@@ -654,7 +863,7 @@ describe('不越级（SPEC §5）：机制形态就是 21 号票的 kind 三档'
 
   it('Worker 那一层不受影响：仍然看不到任何派单方工具', async () => {
     const names = (await (await connect(dev1.token)).listTools()).tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ['ack_task', 'get_task', 'send_message', 'submit_task']);
+    assert.deepEqual(names, [...WORKER_MCP_TOOLS].sort() as string[]);
   });
 });
 

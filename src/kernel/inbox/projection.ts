@@ -34,6 +34,7 @@ export interface InboxItem {
   /** 建议动作的中文提示 */
   hint: string | null;
   taskId: string | null;
+  conversationId: string | null;
   agentId: string | null;
   teamId: string | null;
   projectId: string | null;
@@ -66,6 +67,7 @@ export function toInboxItem(event: KernelEvent): InboxItem {
     detail: str(payload.detail) ?? str(payload.message) ?? '',
     hint: str(payload.hint),
     taskId: event.taskId,
+    conversationId: event.conversationId,
     agentId: event.agentId,
     teamId: event.teamId,
     projectId: event.projectId,
@@ -115,16 +117,30 @@ export class InboxProjection {
   }
 
   async list(options: ListInboxOptions = {}): Promise<InboxItem[]> {
-    const events = await this.eventLog.query({
-      typePrefix: NOTIFICATION_TYPE_PREFIX,
-      limit: options.limit ?? 200,
-      order: 'desc',
-    });
+    // REST 入口没有 cursor，因此默认列表不能是“最近 200 条原始事件”的不可继续窗口：
+    // 更老的待办会从人的唯一入口永久消失，而且其中夹着 resolved 标记时还会少于 200。
+    // 按事件日志的严格递增 seq 取全，最后再统一反转为最新优先。
+    const events: KernelEvent[] = [];
+    const PAGE = 1000;
+    let since = 0;
+    for (;;) {
+      const page = await this.eventLog.query({
+        typePrefix: NOTIFICATION_TYPE_PREFIX,
+        limit: PAGE,
+        order: 'asc',
+        since,
+      });
+      events.push(...page);
+      if (page.length < PAGE) break;
+      since = page[page.length - 1]!.seq;
+    }
     const resolved = options.includeResolved === true ? new Set<string>() : await this.resolvedIds();
-    return events
+    const items = events
       // 处理标记本身也以 notification. 开头（它是这一族的一员），但它不是待办
       .filter((e) => e.type !== INBOX_RESOLVED_EVENT_TYPE && !resolved.has(e.id))
-      .map(toInboxItem);
+      .map(toInboxItem)
+      .reverse();
+    return options.limit === undefined ? items : items.slice(0, options.limit);
   }
 
   /**
@@ -171,16 +187,26 @@ export class InboxProjection {
 
   /** 某个任务上尚未处理的待办。任务被验收/打回时要一并处理掉它们。 */
   async pendingForTask(taskId: string): Promise<InboxItem[]> {
-    const events = await this.eventLog.query({
-      typePrefix: NOTIFICATION_TYPE_PREFIX,
-      taskId,
-      limit: 200,
-      order: 'desc',
-    });
+    const events: KernelEvent[] = [];
+    const PAGE = 200;
+    let since = 0;
+    for (;;) {
+      const page = await this.eventLog.query({
+        typePrefix: NOTIFICATION_TYPE_PREFIX,
+        taskId,
+        limit: PAGE,
+        order: 'asc',
+        since,
+      });
+      events.push(...page);
+      if (page.length < PAGE) break;
+      since = page[page.length - 1]!.seq;
+    }
     const resolved = await this.resolvedIds();
     return events
       .filter((e) => e.type !== INBOX_RESOLVED_EVENT_TYPE && !resolved.has(e.id))
-      .map(toInboxItem);
+      .map(toInboxItem)
+      .reverse();
   }
 
   /**

@@ -135,7 +135,16 @@ ${created.stdout}`);
     await createAgent();
 
     // 先起 watch，再发消息，验的是实时推送而不是补投
-    const watching = runCli(['watch', 'agent:w1', '--jsonl', '--max-events', '4', '--timeout', '30']);
+    const watching = runCli([
+      '--quiet',
+      '--jsonl',
+      'watch',
+      'agent:w1',
+      '--max-events',
+      '4',
+      '--timeout',
+      '30',
+    ]);
     await new Promise((r) => setTimeout(r, 1500));
     const said = await runCli(['say', 'agent:w1', '在干嘛']);
     assert.equal(said.code, 0);

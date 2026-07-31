@@ -108,7 +108,14 @@ describe('Worker 的三层提示词注入 (SPEC §9.2)', () => {
 
     assert.match(prompt, /CoAgenthub 平台协议（Worker）/);
     // 任务纪律：ack → plan → 干 → result.md → submit
-    for (const keyword of ['ack_task', 'get_task', 'send_message', 'submit_task']) {
+    for (const keyword of [
+      'ack_task',
+      'get_task',
+      'list_tasks',
+      'read_thread',
+      'send_message',
+      'submit_task',
+    ]) {
       assert.match(prompt, new RegExp(keyword), `协议层缺少工具 ${keyword} 的说明`);
     }
     // result.md 结构化状态全集
@@ -166,6 +173,9 @@ describe('Manager 的平台协议层 (SPEC §5、§9.2)', () => {
     // 不越级（SPEC §5）：本票还没有 Leader，但规矩现在就得写进去，06 号票才有得依
     assert.match(prompt, /不越级/);
     assert.match(prompt, /不要绕过 Leader 直接指挥团队内的 Worker/);
+    assert.match(prompt, /团队没有可用 Leader[\s\S]*先[\s\S]*(?:恢复|实例化|创建|指定)[\s\S]*Leader/);
+    assert.match(prompt, /只有[\s\S]*没有团队归属[\s\S]*独立 Worker[\s\S]*直接派/);
+    assert.doesNotMatch(prompt, /没有 Leader 的团队[\s\S]*由你直接派/);
     // 新建团队/模板要先问人（SPEC §5）
     assert.match(prompt, /新建团队、新建模板必须先问人/);
     // 验收纪律：非成功结果不能放行

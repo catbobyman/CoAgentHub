@@ -12,15 +12,18 @@
   },
   "files": [
     "dist",
+    "examples",
     "README.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "test:unit": "node --import tsx --test \"test/unit/**/*.test.ts\"",
     "test:integration": "node --import tsx --test --test-concurrency=1 \"test/integration/**/*.test.ts\"",
-    "dev": "tsx src/cli/index.ts"
+    "dev": "tsx src/cli/index.ts",
+    "demo:unattended": "node examples/unattended-do.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

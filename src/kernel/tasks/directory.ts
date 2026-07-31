@@ -111,14 +111,42 @@ export function createTaskDirectory(dir: string, input: CreateTaskDirectoryInput
     throw new CoagentError('conflict', `任务目录已存在：${dir}`, { details: { dir } });
   }
 
-  fs.mkdirSync(dir, { recursive: true });
-  for (const sub of [layout.input, layout.progress, layout.deliverables, layout.workspace]) {
-    fs.mkdirSync(sub, { recursive: true });
+  // 目标目录必须由这次调用排他创建。若先 existsSync、再 recursive mkdir，竞态中
+  // 别的进程可能恰好创建同名目录；随后失败时我们就会误删别人的现场。
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  let ownsDirectory = false;
+  try {
+    fs.mkdirSync(dir);
+    ownsDirectory = true;
+    for (const sub of [layout.input, layout.progress, layout.deliverables, layout.workspace]) {
+      fs.mkdirSync(sub, { recursive: true });
+    }
+    fs.writeFileSync(layout.spec, renderSpec(input), 'utf8');
+    fs.writeFileSync(layout.plan, renderPlanTemplate(), 'utf8');
+    fs.writeFileSync(layout.result, renderResultTemplate(), 'utf8');
+    return layout;
+  } catch (error) {
+    if (ownsDirectory) {
+      // 外层 TaskService 只有在本函数返回后才登记 undo；因此本函数必须收拾自己
+      // 尚未返回的半成品。清理异常不能覆盖真正导致物化失败的原始错误。
+      try {
+        removeTaskDirectory(dir);
+      } catch {
+        // Preserve the original materialization error.
+      }
+    }
+    if (
+      !ownsDirectory &&
+      error instanceof Error &&
+      (error as NodeJS.ErrnoException).code === 'EEXIST'
+    ) {
+      throw new CoagentError('conflict', `任务目录已存在：${dir}`, {
+        details: { dir },
+        cause: error,
+      });
+    }
+    throw error;
   }
-  fs.writeFileSync(layout.spec, renderSpec(input), 'utf8');
-  fs.writeFileSync(layout.plan, renderPlanTemplate(), 'utf8');
-  fs.writeFileSync(layout.result, renderResultTemplate(), 'utf8');
-  return layout;
 }
 
 export function readSpec(dir: string): string {

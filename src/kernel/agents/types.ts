@@ -46,7 +46,8 @@ export function wakesOnMessage(state: AgentState): boolean {
 }
 
 /** 三层协调角色（SPEC §5）。02 号票只用 worker，04/06 号票铺开另两个。 */
-export type AgentRole = 'manager' | 'leader' | 'worker';
+export const AGENT_ROLES = ['manager', 'leader', 'worker'] as const;
+export type AgentRole = (typeof AGENT_ROLES)[number];
 
 /**
  * 「一个团队只有一个活着的 Leader」这句冲突的**唯一措辞**（SPEC §5；06 号票）。

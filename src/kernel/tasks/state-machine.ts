@@ -21,6 +21,8 @@ import { CoagentError } from '../../shared/errors.js';
  */
 
 export const TASK_STATUSES = [
+  /** 已建立任务现场，但尚未选择执行者 */
+  'unassigned',
   /** 已派单，等 Worker 接单 */
   'assigned',
   /** Worker 已 ack，正在干 */
@@ -33,6 +35,14 @@ export const TASK_STATUSES = [
   'revision',
   /** 卡住了，等人解除 */
   'blocked',
+  /**
+   * 人暂停了仍在执行阶段的任务。
+   *
+   * 不保存 paused_from：v1 只允许 assigned / in_progress 进入暂停，恢复后一律回
+   * assigned 重新 ack。submitted 属于验收链，暂停它会要求同时挂起并重建 Inbox，
+   * 所以明确不在这条边上。
+   */
+  'paused',
   /**
    * 被派单方或人撤单（终态）。
    *
@@ -58,12 +68,17 @@ export type TaskStatus = (typeof TASK_STATUSES)[number];
  * `submitted --> blocked`），后者是"回炉/解除后重派"（`revision|blocked --> assigned`）。
  */
 export const TASK_TRIGGERS = [
+  'assign_task',
   'ack_task',
   'submit_task',
   'accept_result',
   'request_revision',
   'report_blocked',
   'redispatch',
+  'pause_task',
+  'resume_task',
+  'retry_task',
+  'reassign_task',
   'cancel_task',
   'block_task',
 ] as const;
@@ -79,16 +94,39 @@ interface TransitionRule {
 
 /** SPEC §8.3 的状态图，一比一。 */
 const TRANSITIONS: Record<TaskTrigger, TransitionRule> = {
+  assign_task: { from: ['unassigned'], to: 'assigned', label: '指派执行者' },
   ack_task: { from: ['assigned'], to: 'in_progress', label: 'Worker 接单' },
   submit_task: { from: ['in_progress'], to: 'submitted', label: 'Worker 提交结果' },
   accept_result: { from: ['submitted'], to: 'completed', label: '验收通过' },
   request_revision: { from: ['submitted'], to: 'revision', label: '打回重做' },
   report_blocked: { from: ['submitted'], to: 'blocked', label: '结果为 BLOCKED，转阻塞' },
   redispatch: { from: ['revision', 'blocked'], to: 'assigned', label: '重新派单' },
+  pause_task: {
+    from: ['assigned', 'in_progress'],
+    to: 'paused',
+    label: '人暂停任务',
+  },
+  resume_task: {
+    from: ['paused'],
+    to: 'assigned',
+    label: '人恢复任务，重新待接单',
+  },
+  retry_task: {
+    from: ['blocked'],
+    to: 'assigned',
+    label: '人重试阻塞任务',
+  },
+  reassign_task: {
+    from: ['assigned', 'in_progress', 'blocked', 'paused'],
+    // paused 上改派不隐式恢复；TaskService 会把目标状态收敛回 paused。
+    // 这张静态表只能表达一个目标，因此 paused 特例由 assertTransition 返回。
+    to: 'assigned',
+    label: '人改派任务',
+  },
   // 撤单从任何非终态发起都合法（SPEC §10 `cancel_task`）：不该逼派单方先把一个
   // 已经不要了的任务推进到某个"可以取消"的状态才准取消。
   cancel_task: {
-    from: ['assigned', 'in_progress', 'submitted', 'revision', 'blocked'],
+    from: ['unassigned', 'assigned', 'in_progress', 'submitted', 'revision', 'blocked', 'paused'],
     to: 'cancelled',
     label: '撤单',
   },
@@ -134,7 +172,10 @@ export function transitionLabel(trigger: TaskTrigger): string {
  */
 export function assertTransition(from: TaskStatus, trigger: TaskTrigger): TaskStatus {
   const rule = TRANSITIONS[trigger];
-  if (rule.from.includes(from)) return rule.to;
+  if (rule.from.includes(from)) {
+    if (trigger === 'reassign_task' && from === 'paused') return 'paused';
+    return rule.to;
+  }
 
   const allowed = allowedTriggers(from);
   const hint =
@@ -157,9 +198,11 @@ export function assertTransition(from: TaskStatus, trigger: TaskTrigger): TaskSt
  */
 export function isSettledStatus(status: string): boolean {
   return (
+    status === 'unassigned' ||
     status === 'submitted' ||
     status === 'completed' ||
     status === 'blocked' ||
+    status === 'paused' ||
     status === 'cancelled'
   );
 }

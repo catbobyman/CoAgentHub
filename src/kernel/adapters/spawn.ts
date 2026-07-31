@@ -150,8 +150,9 @@ export interface SpawnCliOptions {
 /**
  * 拉起一个 CLI 子进程，stdio 全接管（stdin 用于注入消息，stdout 出 NDJSON）。
  *
- * `detached: false` 是刻意的：内核退出时子进程必须跟着走，绝不能留下孤儿
- * CLI 进程在后台烧用户的订阅额度。
+ * POSIX 上把 CLI 建成独立进程组（但保留 stdio 且不 `unref`）：生命周期仍由内核
+ * 持有，同时急停可以向 `-pid` 发信号，真正覆盖 CLI 派生的工具子进程。
+ * Windows 没有这个信号语义，保持非 detached 并由 `taskkill /T` 收整棵树。
  */
 export function spawnCli(options: SpawnCliOptions): ChildProcess {
   const resolved = resolveExecutable(options.command, options.env);
@@ -180,7 +181,7 @@ export function spawnCli(options: SpawnCliOptions): ChildProcess {
     env: options.env,
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
-    detached: false,
+    detached: process.platform !== 'win32',
   });
 }
 
@@ -272,9 +273,13 @@ export function execCli(options: {
  * 变成孤儿：内核以为自己停干净了，实际后台还有一个 CLI 进程在跑、在花钱，
  * 而且下次启动时会有两个进程抢同一份会话存档。
  *
- * Windows 上用 `taskkill /pid <pid> /T`（/T = 连同子孙）；POSIX 上进程组不可用时
- * 退回单进程信号——POSIX 上的 CLI 是直接 exec 的，没有垫片这一层。
+ * Windows 上用 `taskkill /pid <pid> /T`（/T = 连同子孙）；POSIX 上 `spawnCli`
+ * 会让直接子进程成为独立进程组组长，因此向负 pid 发信号覆盖整个进程组。
  */
+export function posixProcessGroupTarget(pid: number): number {
+  return -pid;
+}
+
 export function killProcessTree(child: ChildProcess): void {
   const pid = child.pid;
   // 已经退了就别再对这个 pid 动手：pid 会被系统回收，晚一步的 taskkill /T
@@ -293,5 +298,85 @@ export function killProcessTree(child: ChildProcess): void {
     return;
   }
 
+  try {
+    process.kill(posixProcessGroupTarget(pid), 'SIGKILL');
+  } catch {
+    // 极窄竞态里进程可能在检查后自行退出；自定义适配器也可能没有经 spawnCli
+    // 建组。普通超时路径尽力杀直接子进程，急停路径则会把“不确定”显式报错。
+    child.kill('SIGKILL');
+  }
+}
+
+/**
+ * 急停专用的进程树强杀：Windows 上等待 taskkill 给出结果，并对启动失败、非零退出或
+ * 卡住做直接子进程兜底。普通优雅停机仍使用上面的 fire-and-forget 版本。
+ */
+export async function forceKillProcessTree(child: ChildProcess): Promise<void> {
+  const pid = child.pid;
+  if (pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(posixProcessGroupTarget(pid), 'SIGKILL');
+      return;
+    } catch (error) {
+      let directSignalSent = false;
+      try {
+        directSignalSent = child.kill('SIGKILL');
+      } catch {
+        // 下面统一报告原始的进程组失败；直接子进程兜底也失败只会加强该结论。
+      }
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : null;
+      if (!directSignalSent && code === 'ESRCH') return;
+      throw new CoagentError(
+        'internal',
+        `无法确认 pid ${pid} 的 POSIX 进程组已终止：${error instanceof Error ? error.message : String(error)}。`,
+        { details: { pid, processGroup: posixProcessGroupTarget(pid), code }, cause: error },
+      );
+    }
+  }
+
+  const outcome = await new Promise<
+    { ok: true } | { ok: false; reason: string; exitCode?: number | null }
+  >((resolve) => {
+    let settled = false;
+    const finish = (
+      result: { ok: true } | { ok: false; reason: string; exitCode?: number | null },
+    ): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    killer.once('error', (error) => finish({ ok: false, reason: error.message }));
+    killer.once('close', (code) =>
+      finish(
+        code === 0
+          ? { ok: true }
+          : { ok: false, reason: `taskkill 退出码 ${String(code)}`, exitCode: code },
+      ),
+    );
+    const timer = setTimeout(
+      () => finish({ ok: false, reason: 'taskkill 超时' }),
+      3_000,
+    );
+    timer.unref();
+  });
+
+  // taskkill 已先拿到 /T 目标；再杀直接子进程只做兜底，不会抢先破坏树枚举。
   child.kill('SIGKILL');
+  if (!outcome.ok) {
+    throw new CoagentError(
+      'internal',
+      `无法确认 pid ${pid} 的整棵进程树已终止：${outcome.reason}。`,
+      { details: { pid, ...outcome } },
+    );
+  }
 }

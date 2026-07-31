@@ -2,18 +2,16 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { CoagentError } from '../../shared/errors.js';
 import { actorForAgent } from '../events/types.js';
-import { TASK_STATUSES } from '../tasks/state-machine.js';
 import { taskDirLayout } from '../tasks/directory.js';
 import { ESCALATE_REASONS, MESSAGE_KINDS, REQUEST_TYPES } from '../tasks/types.js';
 import type { ConversationRecord } from '../conversations/store.js';
+import { registerTaskQueryTools } from './query-tools.js';
 import {
   describeMessageDelivery,
   describeTaskForTool,
   guard,
   idempotencyArg,
   ok,
-  taskLine,
-  threadLine,
   type ToolContext,
 } from './tool-kit.js';
 
@@ -105,73 +103,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
       guard(async () => ok(describeTaskForTool(ctx, await ctx.taskService.get(taskId)))),
   );
 
-  server.registerTool(
-    'list_tasks',
-    {
-      title: '列任务',
-      description:
-        '列出任务。默认只列**你派出去的**；要看全 Workspace 的传 scope: "all"。' +
-        '派单前用它确认没有重复派活，验收后用它看还剩什么没完。',
-      inputSchema: {
-        scope: z
-          .enum(['delegated', 'all'])
-          .optional()
-          .describe('delegated（默认）= 你派的；all = 全部'),
-        status: z.enum(TASK_STATUSES).optional().describe('按状态过滤'),
-        limit: z.number().int().min(1).max(200).optional().describe('最多几条，默认 50'),
-      },
-    },
-    async ({ scope, status, limit }) =>
-      guard(async () => {
-        const tasks = await ctx.taskService.list({
-          ...(scope === 'all' ? {} : { delegatedBy: actor }),
-          ...(status !== undefined ? { status } : {}),
-          limit: limit ?? 50,
-        });
-        if (tasks.length === 0) {
-          return ok(
-            scope === 'all' ? '当前 Workspace 没有任何任务。' : '你还没有派出去过任务（或都被过滤掉了）。',
-          );
-        }
-        return ok([`共 ${tasks.length} 个任务：`, '', ...tasks.map(taskLine)].join('\n'));
-      }),
-  );
-
-  server.registerTool(
-    'read_thread',
-    {
-      title: '读线程',
-      description:
-        '按时间顺序读一条线程的事件：任务线程（传 taskId）或会话线程（传 conversationId）。' +
-        '用它回顾"这个任务到目前为止发生了什么"，比翻自己的上下文可靠。',
-      inputSchema: {
-        taskId: z.string().min(1).max(128).optional().describe('任务线程'),
-        conversationId: z.string().min(1).max(128).optional().describe('会话线程（人机频道）'),
-        limit: z.number().int().min(1).max(200).optional().describe('最多几条，默认 50'),
-      },
-    },
-    async ({ taskId, conversationId, limit }) =>
-      guard(async () => {
-        if (!taskId && !conversationId) {
-          throw new CoagentError(
-            'invalid_request',
-            'read_thread 需要 taskId 或 conversationId 其一，指明要读哪条线程。',
-          );
-        }
-        // 先确认对象存在：读一条不存在的线程会回一个空列表，
-        // 而"空线程"与"id 写错了"对模型来说是完全不同的两件事。
-        if (taskId) await ctx.taskService.get(taskId);
-        if (conversationId) await ctx.taskService.getConversation(conversationId);
-
-        const events = await ctx.taskService.readThread({
-          ...(taskId !== undefined ? { taskId } : {}),
-          ...(conversationId !== undefined ? { conversationId } : {}),
-          limit: limit ?? 50,
-        });
-        if (events.length === 0) return ok('这条线程还没有任何事件。');
-        return ok([`共 ${events.length} 条：`, '', ...events.map(threadLine)].join('\n'));
-      }),
-  );
+  registerTaskQueryTools(server, ctx, 'delegator');
 
   server.registerTool(
     'send_message',
@@ -271,8 +203,10 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
     {
       title: '派单',
       description:
-        '把一件事派给一个 Worker。**这一步是原子的**：内核会建任务记录、建任务目录骨架、' +
-        '开任务线程、把派单消息投给 Worker（必要时先唤醒它），任一步失败全部回滚。' +
+        '把一件事派给合规的下级执行者：Manager 可把团队任务派给该团队的 Team Leader，' +
+        '也可在不指定团队时直派独立 Worker，但不能直派 Team Worker；Leader 只能派给本团队 Worker。' +
+        '**这一步是原子的**：内核会建任务记录、建任务目录骨架、' +
+        '开任务线程、把派单消息投给执行者（必要时先唤醒它），任一步失败全部回滚。' +
         '你不需要再单独通知它。spec 就是 spec.md 的正文，**必须写清验收标准**——' +
         '等会儿验收时内核会让你对照它核对。',
       inputSchema: {
@@ -282,7 +216,11 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           .min(1)
           .max(200_000)
           .describe('需求正文，原样落进 spec.md：要做什么、约束是什么、怎样算做完'),
-        assignee: z.string().min(1).max(200).describe('Worker 的 id 或名称'),
+        assignee: z
+          .string()
+          .min(1)
+          .max(200)
+          .describe('执行者的 id 或名称：Manager 可选 Team Leader 或独立 Worker；Leader 只能选本团队 Worker'),
         conversationId: z
           .string()
           .min(1)
@@ -308,7 +246,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
               '全部事件都会出现在团队频道里。省略时按执行者自己的团队归属推定——' +
               '按模板实例化出来的 Worker 本来就带着它，通常你不必显式给',
           ),
-        note: z.string().max(4000).optional().describe('给 Worker 的额外交代，可省'),
+        note: z.string().max(4000).optional().describe('给执行者的额外交代，可省'),
         requiresHumanAcceptance: z
           .boolean()
           .optional()
@@ -328,12 +266,19 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
       idempotencyKey,
     }) =>
       guard(async () => {
+        const effectiveConversationId =
+          conversationId ?? ctx.turnCorrelation?.conversationId ?? null;
+        await ctx.taskService.assertAgentMayDelegateTo({
+          delegatorAgentId: ctx.agent.id,
+          assignee,
+          teamId: teamId ?? null,
+        });
         const task = await ctx.taskService.delegate({
           title,
           spec,
           assignee,
           delegatedBy: actor,
-          conversationId: conversationId ?? null,
+          conversationId: effectiveConversationId,
           projectId: projectId ?? null,
           teamId: teamId ?? null,
           note: note ?? null,

@@ -29,6 +29,10 @@ export interface PendingMessage {
   actor: string;
   /** 事件时间（ISO） */
   ts: string;
+  /** 这条消息属于哪个任务线程；审批关联与 GUI 时间流都沿用事件本身的维度。 */
+  taskId?: string | null;
+  /** 这条消息属于哪个人机会话；`do --wait` 用它隔离并发会话的审批结论。 */
+  conversationId?: string | null;
 }
 
 /** 消息包的来源：回合中排队攒下的，还是掉线期间没送到、这次补投的。 */

@@ -6,12 +6,16 @@
  */
 export const TASK_EVENT_TYPES = {
   created: 'task.lifecycle.created',
+  /** 未指派任务创建失败；payload.rolledBack / cleanupErrors 如实记录补偿结果。 */
+  createFailed: 'task.lifecycle.create_failed',
   /** 派单完成（原子化四步全成功）。payload 带 assignee 与任务目录 */
   delegated: 'task.lifecycle.delegated',
-  /** 派单失败并已回滚。刻意入库：回滚把 DB 与目录清干净了，只有这条能说明发生过什么 */
+  /** 派单失败。payload.rolledBack / cleanupErrors 区分“已清干净”与“仍有孤儿”。 */
   delegateFailed: 'task.lifecycle.delegate_failed',
   /** 每一次状态迁移都产生一条，payload: { from, to, trigger, note } */
   statusChanged: 'task.status.changed',
+  /** 线程空间同步失败后，任务行已恢复到迁移前快照。 */
+  statusSpaceSyncRolledBack: 'task.status.space_sync_rolled_back',
   /** Worker 提交结果，payload 带 result.md 解析出的结构化状态与摘要 */
   resultSubmitted: 'task.result.submitted',
   /** 任务线程里的一条消息（Worker 的进度播报、人的插话） */
@@ -43,6 +47,18 @@ export const TASK_EVENT_TYPES = {
   reviewAccepted: 'task.review.accepted',
   /** 撤单（SPEC §10 cancel_task）。payload.notified 说明执行者是否收到了通知 */
   cancelled: 'task.lifecycle.cancelled',
+  /** 普通暂停已生效。payload.notified 说明执行者是否收到了协作式暂停通知 */
+  paused: 'task.lifecycle.paused',
+  /** 协作式暂停通知失败，任务与线程已恢复到暂停前。 */
+  pauseRolledBack: 'task.lifecycle.pause_rolled_back',
+  /** 改派成功。payload 保留新旧执行者以及旧执行者是否收到通知 */
+  reassigned: 'task.lifecycle.reassigned',
+  /** 改派投递/成员同步失败后的补偿回滚；payload 保留新旧执行者与原因 */
+  reassignRolledBack: 'task.lifecycle.reassign_rolled_back',
+  /** 首次指派失败后的补偿回滚；任务重新变为 unassigned。 */
+  assignRolledBack: 'task.lifecycle.assign_rolled_back',
+  /** 返工/重试重新投递失败后的补偿回滚；payload 保留恢复状态与原因 */
+  redispatchRolledBack: 'task.lifecycle.redispatch_rolled_back',
 
   /**
    * 内核催办：定时器发现这个任务卡住了，构造带上下文的消息定向唤醒了执行者

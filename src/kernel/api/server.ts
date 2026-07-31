@@ -12,8 +12,10 @@ import { registerProjectRoutes } from './project-routes.js';
 import { registerSpaceRoutes } from './space-routes.js';
 import { registerTaskRoutes } from './task-routes.js';
 import { registerTeamRoutes } from './team-routes.js';
+import { registerEmergencyRoutes } from './emergency-routes.js';
 import { registerMcpRoutes } from '../mcp/server.js';
 import type { AgentSupervisor } from '../agents/supervisor.js';
+import type { AgentTurnCorrelation } from '../agents/supervisor.js';
 import type { AgentLifecyclePort } from '../mcp/manager-tools.js';
 import type { AgentStore } from '../agents/store.js';
 import type { ManagerService } from '../agents/manager.js';
@@ -23,6 +25,7 @@ import type { TaskService } from '../tasks/service.js';
 import type { TeamAssetService } from '../teams/service.js';
 import type { ApprovalGate } from '../approvals/gate.js';
 import type { ApprovalService } from '../approvals/service.js';
+import type { EmergencyService } from '../emergency/service.js';
 import { WsHub } from './ws.js';
 
 export interface ApiServerOptions {
@@ -70,6 +73,8 @@ export interface ApiServerOptions {
    * 悄悄退化成"只能手写提示词"的版本（理由见下面注册 MCP 时的说明）。
    */
   teamService?: TeamAssetService;
+  /** 人类范围急停编排；生产内核必传，轻量 API 契约测试可不挂这一组端点。 */
+  emergencyService?: EmergencyService;
   /**
    * Agent 记录读写。与 taskService、projectService 一起给才会挂上 MCP 端点——
    * MCP 调用必须能按凭据认出调用方是谁，缺了它工具面就没有身份可依；
@@ -86,6 +91,14 @@ export interface ApiServerOptions {
    */
   approvalGate?: ApprovalGate;
   approvalService?: ApprovalService;
+  /**
+   * MCP 工具读取 Agent 当前回合的窄接口。
+   *
+   * 审批桥用它把请求关联到真正触发该回合的会话；派单工具也用它在省略
+   * conversationId 时继承根会话，让 Manager → Leader → Worker 的整条链保持同源。
+   * 开了逐操作审批却缺它必须启动即报错；未开审批时可省，显式 conversationId 仍可用。
+   */
+  turnCorrelationFor?: (agentId: string) => AgentTurnCorrelation | null;
   /** 收到 POST /api/daemon/stop 时调用；由守护进程注入优雅停机逻辑 */
   onStopRequest?: () => void | Promise<void>;
   /** 供 /api/status 汇报的附加信息，后续票（调度器/Agent 池）往这里挂 */
@@ -153,6 +166,19 @@ const wrap =
  *   名单——那等于把 GUI 能干的事重新对 Agent 敞开。
  */
 export function createApiServer(options: ApiServerOptions): ApiServer {
+  const approvalParts = [options.approvalGate, options.approvalService].filter(
+    (part) => part !== undefined,
+  ).length;
+  if (
+    (approvalParts !== 0 && approvalParts !== 2) ||
+    (approvalParts === 2 && options.turnCorrelationFor === undefined)
+  ) {
+    throw new CoagentError(
+      'internal',
+      'approvalGate、approvalService 与 turnCorrelationFor 必须成套装配；' +
+        '逐操作审批既需要等待/决定服务，也需要当前回合关联。',
+    );
+  }
   const { eventLog, version } = options;
   const startedAt = Date.now();
 
@@ -247,6 +273,10 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
     registerTeamRoutes(app, { teamService: options.teamService, wrap });
   }
 
+  if (options.emergencyService !== undefined) {
+    registerEmergencyRoutes(app, { emergencyService: options.emergencyService, wrap });
+  }
+
   if (options.taskService !== undefined) {
     registerTaskRoutes(app, {
       taskService: options.taskService,
@@ -274,6 +304,9 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
         lifecycle,
         agentStore: options.agentStore,
         ...(options.approvalGate !== undefined ? { approvals: options.approvalGate } : {}),
+        ...(options.turnCorrelationFor !== undefined
+          ? { turnCorrelationFor: options.turnCorrelationFor }
+          : {}),
         ...(options.onError !== undefined ? { onError: options.onError } : {}),
       });
     }

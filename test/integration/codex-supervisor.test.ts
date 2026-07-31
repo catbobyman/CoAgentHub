@@ -447,3 +447,99 @@ describe('混编团队：同一个监督者同时带 Claude 与 Codex', () => {
     assert.equal(supervisor.processIdOf(worker.id), null, 'Codex 是一次性形态');
   });
 });
+
+describe('Agent 监督者：急停', () => {
+  it('按首次出现顺序去重并停止 Claude/Codex，会话落为 sleeping 且之后仍可被消息唤醒', async () => {
+    const fakeClaude = path.join(ROOT, 'test', 'helpers', 'fake-claude-cli.mjs');
+    const registry = createAdapterRegistry({
+      scratchDir,
+      claudeCode: {
+        command: process.execPath,
+        commandArgs: [fakeClaude],
+        env: { ...process.env, COAGENT_FAKE_BEHAVIOR: '{}' },
+      },
+      codex: {
+        command: process.execPath,
+        commandArgs: [FAKE_CLI],
+        windowsSandbox: 'bypass',
+        env: {
+          ...process.env,
+          COAGENT_FAKE_CODEX_BEHAVIOR: JSON.stringify({ recordFile, stateFile }),
+        },
+      },
+    });
+    supervisor = new AgentSupervisor({
+      db: testDb.db,
+      eventLog,
+      registry,
+      settings: { maxResumeRetries: 1, resumeBackoffMs: 10 },
+    });
+
+    const claude = await supervisor.create({ name: 'emergency-claude', vendor: 'claude-code', cwd: workDir });
+    const codex = await supervisor.create({ name: 'emergency-codex', vendor: 'codex', cwd: workDir });
+    await supervisor.send(codex.id, { text: '先建立 Codex 会话' });
+    await waitForEvents(
+      (events) => events.some((event) => event.type === AGENT_EVENT_TYPES.turnEnded && event.agentId === codex.id),
+      'Codex 首轮结束',
+    );
+    const claudePid = supervisor.processIdOf(claude.id);
+    assert.ok(claudePid !== null, 'Claude 常驻进程应在急停前运行');
+
+    const stopped = await supervisor.emergencyStopMany(
+      [claude.id, codex.id, claude.id],
+      { actor: 'human:cli', reason: '用户按下急停' },
+    );
+
+    assert.deepEqual(stopped.map((agent) => agent.id), [claude.id, codex.id]);
+    assert.deepEqual(stopped.map((agent) => agent.state), ['sleeping', 'sleeping']);
+    assert.equal(supervisor.processIdOf(claude.id), null);
+    assert.equal(supervisor.processIdOf(codex.id), null);
+    assert.throws(() => process.kill(claudePid, 0), '急停返回前 Claude 子进程应已退出');
+
+    const stoppedAgain = await supervisor.emergencyStopMany(
+      [codex.id, claude.id, codex.id],
+      { actor: 'human:cli', reason: '重复急停' },
+    );
+    assert.deepEqual(stoppedAgain.map((agent) => [agent.id, agent.state]), [
+      [codex.id, 'sleeping'],
+      [claude.id, 'sleeping'],
+    ]);
+
+    await supervisor.send(claude.id, { text: '恢复 Claude' });
+    await supervisor.send(codex.id, { text: '恢复 Codex' });
+    assert.equal((await supervisor.get(claude.id)).state, 'active');
+    assert.equal((await supervisor.get(codex.id)).state, 'active');
+  });
+
+  it('Agent 调用者即使传空目标也先被拒绝，且不能停止任何运行中的会话', async () => {
+    const fakeClaude = path.join(ROOT, 'test', 'helpers', 'fake-claude-cli.mjs');
+    const registry = createAdapterRegistry({
+      scratchDir,
+      claudeCode: {
+        command: process.execPath,
+        commandArgs: [fakeClaude],
+        env: { ...process.env, COAGENT_FAKE_BEHAVIOR: '{}' },
+      },
+    });
+    supervisor = new AgentSupervisor({
+      db: testDb.db,
+      eventLog,
+      registry,
+      settings: { maxResumeRetries: 1, resumeBackoffMs: 10 },
+    });
+    const agent = await supervisor.create({ name: 'protected-agent', vendor: 'claude-code', cwd: workDir });
+    const pid = supervisor.processIdOf(agent.id);
+    assert.ok(pid !== null);
+
+    for (const targets of [[], [agent.id]]) {
+      await assert.rejects(
+        () => supervisor.emergencyStopMany(targets, { actor: 'agent:agt_attacker', reason: '越权急停' }),
+        (error: any) => error.code === 'invalid_request' && /只有人和内核/.test(String(error.message)),
+      );
+    }
+
+    assert.equal((await supervisor.get(agent.id)).state, 'active');
+    assert.equal(supervisor.processIdOf(agent.id), pid);
+    assert.doesNotThrow(() => process.kill(pid, 0), '拒绝急停后原进程必须继续存活');
+  });
+});

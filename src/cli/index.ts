@@ -22,8 +22,24 @@ import { CoagentError, EXIT_OK, EXIT_USAGE } from '../shared/errors.js';
 import { loadConfig, type KernelConfig } from '../shared/config.js';
 import { readKernelTokenOrThrow } from '../shared/kernel-token.js';
 import { VERSION } from '../shared/version.js';
-import { printProgress, printResult, runCommand, type OutputOptions } from './output.js';
-import { addScriptOptions, resolveAutoStart, scriptOptions } from './options.js';
+import {
+  printProgress,
+  printResult,
+  reportError,
+  runCommand,
+  type OutputOptions,
+} from './output.js';
+import {
+  addGlobalProtocolOptions,
+  addScriptOptions,
+  applyWorkspaceOption,
+  remainingRequestTimeoutMs,
+  requestDeadlineAt,
+  requestTimeoutMs,
+  resolveAutoStart,
+  scriptOptions,
+  validateProtocolOptionScope,
+} from './options.js';
 import {
   daemonBaseUrl,
   probeDaemon,
@@ -39,8 +55,10 @@ import { registerProjectCommands } from './project-commands.js';
 import { registerSpaceCommands } from './space-commands.js';
 import { registerTaskCommands } from './task-commands.js';
 import { registerTeamCommands } from './team-commands.js';
+import { registerEmergencyCommand } from './emergency-commands.js';
 import { taskStatusLabel } from './task-render.js';
 import { projectStatusLabel } from './project-render.js';
+import { enterManagerChat } from './interactive.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
 
 function daemonSummaryFields(state: DaemonState, uptimeSec?: number): Field[] {
@@ -89,14 +107,25 @@ async function connectToKernel(
   autoStart: boolean,
 ): Promise<{ client: ReturnType<typeof createApiClient>; state: DaemonState }> {
   const config = loadConfig();
+  const timeoutMs = remainingRequestTimeoutMs(out);
+  const deadlineAt = requestDeadlineAt(out);
   const state = await ensureDaemon(config, {
     autoStart,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
     onProgress: (message) => printProgress(message, out),
   });
   // 令牌在 ensureDaemon **之后**读：文件由守护进程在启动时生成，首次启动时
   // 这一行之前它还不存在。读不到就抛可自诊断的错（见 readKernelTokenOrThrow）。
   const token = readKernelTokenOrThrow(config.paths);
-  return { client: createApiClient(state, { token }), state };
+  const requestBudgetMs = remainingRequestTimeoutMs(out);
+  return {
+    client: createApiClient(state, {
+      token,
+      ...(requestBudgetMs === undefined ? {} : { timeoutMs: requestBudgetMs }),
+      ...(deadlineAt === undefined ? {} : { deadlineAt }),
+    }),
+    state,
+  };
 }
 
 function notRunningError(): CoagentError {
@@ -122,7 +151,9 @@ function registerDaemonCommands(program: Command): void {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const config = loadConfig();
-        const state = await startOrReuseDaemon(config, command.opts().timeout, out);
+        const state = await startOrReuseDaemon(config, remainingRequestTimeoutMs(out), out, {
+          deadlineAt: requestDeadlineAt(out),
+        });
         return state.exitCode;
       });
     });
@@ -134,8 +165,10 @@ function registerDaemonCommands(program: Command): void {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const config = loadConfig();
+        const timeoutMs = requestTimeoutMs(out);
         const result = await stopDaemon(config, {
           stopDatabase: Boolean(command.opts().stopDb),
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
         });
 
         /**
@@ -203,9 +236,16 @@ function registerDaemonCommands(program: Command): void {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const config = loadConfig();
-        const stopped = await stopDaemon(config);
+        const remainingMs = (): number | undefined => remainingRequestTimeoutMs(out);
+        const stopTimeoutMs = remainingMs();
+        const stopped = await stopDaemon(config, {
+          ...(stopTimeoutMs === undefined ? {} : { timeoutMs: stopTimeoutMs }),
+        });
         printProgress(stopped.wasRunning ? '已停止旧的守护进程，正在重新启动…' : '守护进程原本未运行，直接启动…', out);
-        const started = await startOrReuseDaemon(config, command.opts().timeout, out, { forceStart: true });
+        const started = await startOrReuseDaemon(config, remainingMs(), out, {
+          forceStart: true,
+          deadlineAt: requestDeadlineAt(out),
+        });
         return started.exitCode;
       });
     });
@@ -216,7 +256,7 @@ function registerDaemonCommands(program: Command): void {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const config = loadConfig();
-        const probe = await probeDaemon(config);
+        const probe = await probeDaemon(config, requestTimeoutMs(out));
         if (!probe.running || !probe.state) throw notRunningError();
 
         const state = probe.state;
@@ -250,6 +290,12 @@ function registerDaemonCommands(program: Command): void {
     .action(async (_options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
+        if (requestTimeoutMs(out) !== undefined) {
+          throw new CoagentError(
+            'invalid_request',
+            'daemon logs 不执行网络请求或等待操作，不支持 --timeout',
+          );
+        }
         const config = loadConfig();
         const lines = Number(command.opts().lines);
         if (!Number.isInteger(lines) || lines < 1) {
@@ -282,12 +328,22 @@ function registerDaemonCommands(program: Command): void {
  */
 async function startOrReuseDaemon(
   config: KernelConfig,
-  timeoutOption: string | undefined,
+  timeoutMs: number | undefined,
   out: OutputOptions,
-  options: { forceStart?: boolean } = {},
+  options: { forceStart?: boolean; deadlineAt?: number } = {},
 ): Promise<{ state: DaemonState; exitCode: number }> {
+  const remainingMs = (): number | undefined => {
+    if (options.deadlineAt === undefined || timeoutMs === undefined) return timeoutMs;
+    const remaining = Math.ceil(options.deadlineAt - Date.now());
+    if (remaining <= 0) {
+      throw new CoagentError('timeout', `启动守护进程总时限已耗尽（${timeoutMs} 毫秒）。`, {
+        details: { timeoutMs, deadlineAt: options.deadlineAt, phase: 'start' },
+      });
+    }
+    return Math.min(timeoutMs, remaining);
+  };
   if (!options.forceStart) {
-    const probe = await probeDaemon(config);
+    const probe = await probeDaemon(config, remainingMs());
     if (probe.running && probe.state) {
       const state = probe.state;
       printResult(
@@ -299,19 +355,11 @@ async function startOrReuseDaemon(
     }
   }
 
-  let timeoutMs: number | undefined;
-  if (timeoutOption !== undefined) {
-    const seconds = Number(timeoutOption);
-    if (!Number.isFinite(seconds) || seconds <= 0) {
-      throw new CoagentError('invalid_request', `--timeout 必须是正数秒数，实得 "${timeoutOption}"`);
-    }
-    timeoutMs = seconds * 1000;
-  }
-
   printProgress('正在启动 CoAgenthub 守护进程…', out);
+  const startTimeoutMs = remainingMs();
   const state = await startDaemon({
     config,
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(startTimeoutMs !== undefined ? { timeoutMs: startTimeoutMs } : {}),
     onProgress: (message) => printProgress(message, out),
   });
 
@@ -407,11 +455,14 @@ function registerStatusCommand(program: Command): void {
 async function printWorkspaceStatus(
   out: OutputOptions,
   autoStart: boolean,
-): Promise<KernelStatus> {
+): Promise<{
+  status: KernelStatus;
+  client: ReturnType<typeof createApiClient>;
+}> {
   const { client, state } = await connectToKernel(out, autoStart);
   const status = await client.get<KernelStatus>('/api/status');
   printResult(status, () => renderStatus(status, state), out);
-  return status;
+  return { status, client };
 }
 
 // ---------------------------------------------------------------------------
@@ -429,8 +480,11 @@ export function buildProgram(): Command {
     .addHelpCommand(false)
     .showSuggestionAfterError(false);
 
-  addScriptOptions(program);
-  program.option('--no-daemon-start', '守护进程未运行时不自动拉起');
+  addGlobalProtocolOptions(program);
+  program.hook('preAction', (_thisCommand, actionCommand) => {
+    validateProtocolOptionScope(actionCommand);
+    applyWorkspaceOption(actionCommand);
+  });
 
   registerDaemonCommands(program);
   registerStatusCommand(program);
@@ -439,6 +493,7 @@ export function buildProgram(): Command {
   registerSpaceCommands(program, { connect: connectToKernel });
   registerTaskCommands(program, { connect: connectToKernel });
   registerTeamCommands(program, { connect: connectToKernel });
+  registerEmergencyCommand(program, { connect: connectToKernel });
 
   /**
    * 裸 `coagent`：工作台摘要（SPEC §13）。
@@ -452,7 +507,10 @@ export function buildProgram(): Command {
     await runCommand(out, async () => {
       // 有残留操作数 = 拼错了子命令。不静默当成参数吞掉（SPEC §13：不静默猜测）。
       // 经 runCommand 抛出而不是直接写 stderr，--json 下才拿得到结构化错误信封。
-      const leftover = command.args.filter((arg) => !arg.startsWith('-'));
+      // Commander 已经把真正的 option 从 args 中拿走；这里剩下的每一项都是 operand，
+      // 包括 `--` 之后形似 option 的字面值。裸命令不接受 operand，不能因为它以 `-`
+      // 开头就静默忽略，否则一个拼错参数会继续触发 daemon 自动启动。
+      const leftover = command.args;
       if (leftover.length > 0) {
         throw new CoagentError(
           'invalid_request',
@@ -460,18 +518,11 @@ export function buildProgram(): Command {
           { details: { command: leftover[0] } },
         );
       }
-      const status = await printWorkspaceStatus(out, resolveAutoStart(command));
-      printProgress(
-        status.manager?.present === true
-          ? '提示：`coagent do "…"` 会先交给 Manager 澄清需求，开始执行时才物化任务；' +
-              '用 `coagent watch conversation:<id>` 旁听人机频道、' +
-              '`coagent say conversation:<id> "…"` 回它的话、`coagent inbox` 处理待办。' +
-              '（全屏交互对话将在后续版本提供。）'
-          : '提示：还没有 Manager。`coagent manager init` 创建它之后，' +
-              '`coagent do "…"` 会先与它澄清需求。' +
-              '现在也可以直接用 `coagent agent create` 注册 Worker，再 `coagent do "…"` 直派。',
+      const { status, client } = await printWorkspaceStatus(
         out,
+        resolveAutoStart(command),
       );
+      await enterManagerChat({ client, status, output: out });
       return EXIT_OK;
     });
   });
@@ -496,18 +547,59 @@ function exitCodeForCommanderError(error: CommanderError): number {
   return EXIT_USAGE;
 }
 
+function enableExitOverride(command: Command): void {
+  command.exitOverride();
+  for (const child of command.commands) enableExitOverride(child);
+}
+
+function requestedOutputOptions(argv: string[]): OutputOptions {
+  const optionTerminator = argv.indexOf('--');
+  const optionArgv = optionTerminator === -1 ? argv : argv.slice(0, optionTerminator);
+  return {
+    json: optionArgv.includes('--json'),
+    jsonl: optionArgv.includes('--jsonl'),
+    quiet: optionArgv.includes('--quiet'),
+  };
+}
+
 export async function main(argv: string[]): Promise<number> {
+  const requestedOutput = requestedOutputOptions(argv);
+  if (requestedOutput.json && requestedOutput.jsonl) {
+    // 两种机器协议都能消费单行 JSON；在 Commander 解析前拒绝，避免缺参等后续
+    // 解析错误抢先，令调用方误以为格式组合有效。
+    return reportError(
+      new CoagentError('invalid_request', '选项 --json 与 --jsonl 不能同时使用'),
+      requestedOutput,
+    );
+  }
+
   const program = buildProgram();
-  program.exitOverride();
+  enableExitOverride(program);
+  let commanderStderr = '';
   program.configureOutput({
     writeOut: (str) => process.stdout.write(str),
-    writeErr: (str) => process.stderr.write(str),
+    writeErr: (str) => {
+      commanderStderr += str;
+    },
   });
 
   try {
     await program.parseAsync(argv, { from: 'user' });
   } catch (error) {
-    if (error instanceof CommanderError) return exitCodeForCommanderError(error);
+    if (error instanceof CommanderError) {
+      const exitCode = exitCodeForCommanderError(error);
+      const out = requestedOutputOptions(argv);
+      if (
+        exitCode !== EXIT_OK &&
+        error.code !== 'commander.conflictingOption' &&
+        (out.json || out.jsonl)
+      ) {
+        const message = (commanderStderr.trim() || error.message).replace(/^error:\s*/i, '');
+        return reportError(new CoagentError('invalid_request', message), out);
+      }
+      if (commanderStderr) process.stderr.write(commanderStderr);
+      return exitCode;
+    }
     throw error;
   }
   // 命令处理器经 runCommand 把结果写在 process.exitCode 上，这里回收

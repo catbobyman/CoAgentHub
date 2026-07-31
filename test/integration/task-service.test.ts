@@ -13,6 +13,7 @@ import {
   TASK_EVENT_TYPES,
   NOTIFICATION_TASK_EVENT_TYPES,
 } from '../../src/kernel/tasks/events.js';
+import { SPACE_EVENT_TYPES } from '../../src/kernel/spaces/events.js';
 import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
 import { toolsForRole } from '../../src/kernel/mcp/tools.js';
 import { CoagentError } from '../../src/shared/errors.js';
@@ -33,8 +34,14 @@ let service: TaskService;
 
 /** 可编程的假投递方：记录收到什么、可按需抛错。 */
 interface FakeDispatcher extends AgentDispatcher {
-  delivered: Array<{ agentId: string; text: string; taskId: string | null | undefined }>;
+  delivered: Array<{
+    agentId: string;
+    text: string;
+    taskId: string | null | undefined;
+    conversationId: string | null | undefined;
+  }>;
   failNextSend: string | null;
+  failNextSendAgentId: string | null;
   agents: TaskAgentRef[];
 }
 
@@ -42,6 +49,7 @@ function createFakeDispatcher(): FakeDispatcher {
   const dispatcher: FakeDispatcher = {
     delivered: [],
     failNextSend: null,
+    failNextSendAgentId: null,
     agents: [
       { id: 'agt_w1', name: 'w1', role: 'worker', state: 'sleeping', teamId: null, projectId: null },
     ],
@@ -54,13 +62,22 @@ function createFakeDispatcher(): FakeDispatcher {
       return dispatcher.agents.filter((a) => filter.role === undefined || a.role === filter.role);
     },
     async send(idOrName, message) {
-      if (dispatcher.failNextSend !== null) {
+      if (
+        dispatcher.failNextSend !== null &&
+        (dispatcher.failNextSendAgentId === null || dispatcher.failNextSendAgentId === idOrName)
+      ) {
         const reason = dispatcher.failNextSend;
         dispatcher.failNextSend = null;
+        dispatcher.failNextSendAgentId = null;
         throw new CoagentError('precondition_failed', reason);
       }
       const agent = await dispatcher.get(idOrName);
-      dispatcher.delivered.push({ agentId: agent.id, text: message.text, taskId: message.taskId });
+      dispatcher.delivered.push({
+        agentId: agent.id,
+        text: message.text,
+        taskId: message.taskId,
+        conversationId: message.conversationId,
+      });
       return agent;
     },
   };
@@ -177,6 +194,346 @@ describe('delegate 原子化 (SPEC §10)', () => {
 
     const links = await service.listConversationLinks(conversation.id);
     assert.deepEqual(links, [{ targetType: 'task', targetId: task.id }]);
+  });
+});
+
+describe('先建任务、后指派（Ticket 19）', () => {
+  it('create 只建立 unassigned 任务现场，不启动或投递给任何 Agent', async () => {
+    const task = await service.create({
+      title: '整理发布清单',
+      spec: '列出发布前必须完成的核对项。',
+      delegatedBy: 'human',
+      requiresHumanAcceptance: true,
+    });
+
+    assert.equal(task.status, 'unassigned');
+    assert.equal(task.assigneeAgentId, null);
+    assert.equal(dispatcher.delivered.length, 0);
+
+    const layout = taskDirLayout(task.dir);
+    assert.ok(fs.existsSync(layout.spec));
+    assert.match(fs.readFileSync(layout.spec, 'utf8'), /发布前必须完成/);
+
+    const taskSpace = await spaces.resolve(`task:${task.id}`);
+    const members = await spaces.listMembers(taskSpace.id, { limit: 20 });
+    assert.deepEqual(
+      members.members.map((member) => `${member.type}:${member.id}`),
+      ['human:human'],
+    );
+  });
+
+  it('assign 把 unassigned 任务交给指定 Agent，并同步线程成员与完整现场', async () => {
+    dispatcher.agents.push({
+      id: 'agt_w2',
+      name: 'w2',
+      role: 'worker',
+      state: 'sleeping',
+      teamId: null,
+      projectId: null,
+    });
+    const created = await service.create({
+      title: '整理发布清单',
+      spec: '列出发布前必须完成的核对项。',
+      delegatedBy: 'human',
+    });
+
+    const assigned = await service.assign({
+      taskId: created.id,
+      assignee: 'w2',
+      actor: 'human',
+      note: '请按目录里的规范执行',
+    });
+
+    assert.equal(assigned.status, 'assigned');
+    assert.equal(assigned.assigneeAgentId, 'agt_w2');
+    const taskSpace = await spaces.resolve(`task:${created.id}`);
+    const members = await spaces.listMembers(taskSpace.id, { limit: 20 });
+    assert.deepEqual(
+      members.members.map((member) => `${member.type}:${member.id}`).sort(),
+      ['agent:agt_w2', 'human:human'],
+    );
+    assert.equal(dispatcher.delivered.length, 1);
+    assert.equal(dispatcher.delivered[0]!.agentId, 'agt_w2');
+    assert.match(dispatcher.delivered[0]!.text, /任务目录：/);
+    assert.match(dispatcher.delivered[0]!.text, /请按目录里的规范执行/);
+
+    const transitions = await eventLog.query({
+      taskId: created.id,
+      types: [TASK_EVENT_TYPES.statusChanged],
+    });
+    assert.equal(transitions.at(-1)!.payload.trigger, 'assign_task');
+  });
+
+  it('状态事件写入失败时 assign 恢复完整旧记录，不留下无事件的状态迁移', async () => {
+    const created = await service.create({
+      title: '状态事件必须与记录一致',
+      spec: '状态事件写不进去时不能把任务留在 assigned。',
+      delegatedBy: 'human',
+    });
+    await testDb.db.query(
+      `UPDATE tasks
+          SET chain_depth = 4,
+              no_progress_count = 3,
+              chain_peer_key = 'agent:old-peer',
+              updated_at = '2024-01-02T03:04:05.000Z'
+        WHERE id = $1`,
+      [created.id],
+    );
+    const before = await service.get(created.id);
+
+    const append = eventLog.append.bind(eventLog);
+    let injected = false;
+    eventLog.append = async (input) => {
+      if (!injected && input.type === TASK_EVENT_TYPES.statusChanged) {
+        injected = true;
+        throw new Error('注入：状态事件写入失败');
+      }
+      return append(input);
+    };
+    try {
+      await assert.rejects(
+        service.assign({ taskId: created.id, assignee: 'w1', actor: 'human' }),
+        /状态事件写入失败/,
+      );
+    } finally {
+      eventLog.append = append;
+    }
+
+    assert.deepEqual(await service.get(created.id), before, '可观察任务记录必须逐字段恢复');
+    const transitions = await eventLog.query({
+      taskId: created.id,
+      types: [TASK_EVENT_TYPES.statusChanged],
+    });
+    assert.equal(transitions.length, 0);
+    const taskSpace = await spaces.resolve(`task:${created.id}`);
+    const members = await spaces.listMembers(taskSpace.id, { limit: 20 });
+    assert.deepEqual(
+      members.members.map((member) => `${member.type}:${member.id}`),
+      ['human:human'],
+      '状态事件失败发生在成员同步前，线程也必须保持原样',
+    );
+  });
+
+  it('assign 补偿不会因 PostgreSQL 微秒精度在 Date 往返中丢失而误判并发写入', async () => {
+    const created = await service.create({
+      title: '时间戳不是权威并发令牌',
+      spec: '事件失败时应恢复任务。',
+      delegatedBy: 'human',
+    });
+    const before = await service.get(created.id);
+    let skewed = false;
+    const precisionDb: TaskServiceOptions['db'] = {
+      async query<T>(sql: string, params?: readonly unknown[]) {
+        const result = await testDb.db.query<T>(sql, params);
+        if (
+          !skewed &&
+          /UPDATE tasks SET/.test(sql) &&
+          /status = \$3/.test(sql) &&
+          result.rows.length > 0
+        ) {
+          skewed = true;
+          await testDb.db.query(
+            `UPDATE tasks
+                SET updated_at = updated_at + interval '0.000456 seconds'
+              WHERE id = $1`,
+            [created.id],
+          );
+        }
+        return result;
+      },
+    };
+    const precisionService = new TaskService({
+      db: precisionDb,
+      eventLog,
+      tasksRoot,
+      agents: dispatcher,
+      spaces,
+      teams: noTeams,
+    });
+    const injected = new Error('注入：微秒场景的状态事件失败');
+    const append = eventLog.append.bind(eventLog);
+    let failed = false;
+    eventLog.append = async (input) => {
+      if (!failed && input.type === TASK_EVENT_TYPES.statusChanged) {
+        failed = true;
+        throw injected;
+      }
+      return append(input);
+    };
+    try {
+      await assert.rejects(
+        precisionService.assign({ taskId: created.id, assignee: 'w1', actor: 'human' }),
+        (error: unknown) => {
+          assert.equal(error, injected, '补偿成功后仍应保留原始事件失败');
+          return true;
+        },
+      );
+    } finally {
+      eventLog.append = append;
+    }
+
+    assert.deepEqual(await service.get(created.id), before);
+  });
+
+  it('assign 补偿不覆盖迁移后发生的真实并发修改', async () => {
+    const created = await service.create({
+      title: '保留并发事实',
+      spec: '补偿只能撤销自己的写入。',
+      delegatedBy: 'human',
+    });
+    const append = eventLog.append.bind(eventLog);
+    let failed = false;
+    eventLog.append = async (input) => {
+      if (!failed && input.type === TASK_EVENT_TYPES.statusChanged) {
+        failed = true;
+        await testDb.db.query(
+          `UPDATE tasks
+              SET last_note = '并发写者的新备注',
+                  updated_at = now()
+            WHERE id = $1`,
+          [created.id],
+        );
+        throw new Error('注入：并发场景的状态事件失败');
+      }
+      return append(input);
+    };
+    try {
+      await assert.rejects(
+        service.assign({ taskId: created.id, assignee: 'w1', actor: 'human' }),
+        (error: unknown) => {
+          assert.ok(error instanceof CoagentError);
+          assert.equal(error.code, 'internal');
+          assert.match(error.message, /补偿.*失败|条件恢复未命中/);
+          return true;
+        },
+      );
+    } finally {
+      eventLog.append = append;
+    }
+
+    const authoritative = await service.get(created.id);
+    assert.equal(authoritative.status, 'assigned');
+    assert.equal(authoritative.assigneeAgentId, 'agt_w1');
+    assert.equal(authoritative.lastNote, '并发写者的新备注');
+  });
+
+  it('assign 投递失败会补偿回 unassigned、空执行者与原线程成员', async () => {
+    const created = await service.create({
+      title: '稍后分配的任务',
+      spec: '这个任务的投递会失败。',
+      delegatedBy: 'human',
+    });
+    await testDb.db.query(
+      `UPDATE tasks
+          SET revision_count = 2,
+              last_note = '指派前的备注',
+              chain_depth = 5,
+              no_progress_count = 4,
+              chain_peer_key = 'agent:original-peer'
+        WHERE id = $1`,
+      [created.id],
+    );
+    const before = await service.get(created.id);
+    dispatcher.failNextSend = 'Worker 无法启动';
+
+    await assert.rejects(
+      service.assign({
+        taskId: created.id,
+        assignee: 'w1',
+        actor: 'human',
+      }),
+      /Worker 无法启动/,
+    );
+
+    const restored = await service.get(created.id);
+    assert.deepEqual(restored, before, '投递失败必须逐字段恢复指派前的权威记录');
+    const peer = await testDb.db.query<{ chain_peer_key: string | null }>(
+      'SELECT chain_peer_key FROM tasks WHERE id = $1',
+      [created.id],
+    );
+    assert.equal(peer.rows[0]!.chain_peer_key, 'agent:original-peer');
+    const taskSpace = await spaces.resolve(`task:${created.id}`);
+    const members = await spaces.listMembers(taskSpace.id, { limit: 20 });
+    assert.deepEqual(
+      members.members.map((member) => `${member.type}:${member.id}`),
+      ['human:human'],
+    );
+    const rollbacks = await eventLog.query({
+      taskId: created.id,
+      types: [TASK_EVENT_TYPES.assignRolledBack],
+    });
+    assert.equal(rollbacks.length, 1);
+    assert.match(String(rollbacks[0]!.payload.reason), /Worker 无法启动/);
+  });
+
+  it('assign 投递失败且成员反向补偿失败时保留一致的 assigned 权威并报告双重原因', async () => {
+    const created = await service.create({
+      title: '指派补偿也会失败',
+      spec: '任务记录与线程成员不能各退一半。',
+      delegatedBy: 'human',
+    });
+    dispatcher.failNextSend = '注入：Worker 投递失败';
+    const detach = spaces.detachTaskAssigneeForRollback.bind(spaces);
+    spaces.detachTaskAssigneeForRollback = async () => {
+      throw new Error('注入：线程成员反向补偿失败');
+    };
+
+    try {
+      await assert.rejects(
+        service.assign({ taskId: created.id, assignee: 'w1', actor: 'human' }),
+        (error: unknown) => {
+          assert.ok(error instanceof CoagentError);
+          assert.equal(error.code, 'internal');
+          assert.match(error.message, /Worker 投递失败/);
+          assert.match(error.message, /线程成员反向补偿失败/);
+          return true;
+        },
+      );
+    } finally {
+      spaces.detachTaskAssigneeForRollback = detach;
+    }
+
+    const authoritative = await service.get(created.id);
+    assert.equal(authoritative.status, 'assigned');
+    assert.equal(authoritative.assigneeAgentId, 'agt_w1');
+    const detail = await spaces.detail(`task:${created.id}`);
+    assert.ok(
+      detail.members.some((member) => member.type === 'agent' && member.id === 'agt_w1'),
+      '成员补偿失败时任务行必须跟随仍在空间里的执行者，不能单边退回 unassigned',
+    );
+  });
+
+  it('assign 在任何状态副作用前拒绝 Manager：Manager 没有 ack/submit 工具', async () => {
+    dispatcher.agents.push({
+      id: 'agt_manager',
+      name: 'manager',
+      role: 'manager',
+      state: 'sleeping',
+      teamId: null,
+      projectId: null,
+    });
+    const task = await service.create({
+      title: '不能派给 Manager',
+      spec: '验收标准：保持可执行。',
+      delegatedBy: 'human',
+    });
+
+    await assert.rejects(
+      service.assign({
+        taskId: task.id,
+        assignee: 'manager',
+        actor: 'human',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_request');
+        assert.match(error.message, /Manager.*不能承接|ack_task|submit_task/);
+        return true;
+      },
+    );
+    const unchanged = await service.get(task.id);
+    assert.equal(unchanged.status, 'unassigned');
+    assert.equal(unchanged.assigneeAgentId, null);
   });
 });
 
@@ -307,6 +664,57 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
     assert.ok(statuses.includes('revision→assigned'), `实得 ${statuses.join(', ')}`);
   });
 
+  it('打回后的重新投递失败会回滚为 submitted，保留待办且可再次打回', async () => {
+    const task = await delegate({ requiresHumanAcceptance: true });
+    await service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    fs.writeFileSync(taskDirLayout(task.dir).result, '状态：SUCCESS\n\n干完了。', 'utf8');
+    await service.submit({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    assert.equal((await service.inboxProjection().pendingForTask(task.id)).length, 1);
+
+    dispatcher.failNextSend = '返工投递失败';
+    await assert.rejects(
+      service.requestRevision({
+        taskId: task.id,
+        actor: 'human',
+        reason: '证据不足，请补齐。',
+      }),
+      /返工投递失败/,
+    );
+
+    const restored = await service.get(task.id);
+    assert.equal(
+      restored.status,
+      'submitted',
+      '补偿后必须回到人仍可再次验收/打回的状态，不能卡在没有恢复入口的 revision',
+    );
+    assert.equal(restored.revisionCount, 0, 'Worker 没收到返工要求，不能提前消耗一次修订次数');
+    assert.equal(
+      (await service.inboxProjection().pendingForTask(task.id)).length,
+      1,
+      'Worker 没收到返工现场前，旧待办不能被提前清空',
+    );
+    const rollbacks = await eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.redispatchRolledBack],
+    });
+    assert.equal(rollbacks.length, 1);
+    assert.equal(rollbacks[0]!.payload.restoredStatus, 'submitted');
+    assert.match(String(rollbacks[0]!.payload.reason), /返工投递失败/);
+
+    const retried = await service.requestRevision({
+      taskId: task.id,
+      actor: 'human',
+      reason: '投递恢复后再次打回。',
+    });
+    assert.equal(retried.status, 'assigned');
+    assert.equal(retried.revisionCount, 1, '真正投递成功后才计入这一次修订');
+    assert.equal(
+      (await service.inboxProjection().pendingForTask(task.id)).length,
+      0,
+      'Worker 真正收到返工现场后，旧待办才应被处理',
+    );
+  });
+
   it('Agent 改文件改不动状态——状态只在 DB，且只经领域服务迁移', async () => {
     const task = await delegate();
     // Worker 把 result.md 写成 SUCCESS，但没调 submit_task
@@ -394,6 +802,472 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
         return true;
       },
     );
+  });
+
+  it('retry 只重开 blocked；投递失败回滚且待办仍保留', async () => {
+    const task = await delegate();
+    await service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    fs.writeFileSync(taskDirLayout(task.dir).result, '状态：BLOCKED\n\n缺依赖。', 'utf8');
+    await service.submit({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    assert.equal((await service.get(task.id)).status, 'blocked');
+    assert.equal((await service.inboxProjection().pendingForTask(task.id)).length, 1);
+
+    dispatcher.failNextSend = '恢复投递失败';
+    await assert.rejects(
+      service.retry({ taskId: task.id, actor: 'human', note: '依赖已补齐' }),
+      /恢复投递失败/,
+    );
+    assert.equal((await service.get(task.id)).status, 'blocked');
+    assert.equal(
+      (await service.inboxProjection().pendingForTask(task.id)).length,
+      1,
+      '投递失败时不能提前清掉 blocked 待办',
+    );
+
+    const retried = await service.retry({
+      taskId: task.id,
+      actor: 'human',
+      note: '依赖已补齐，再试一次',
+    });
+    assert.equal(retried.status, 'assigned');
+    assert.equal((await service.inboxProjection().pendingForTask(task.id)).length, 0);
+    assert.match(dispatcher.delivered.at(-1)!.text, /重新|依赖已补齐/);
+  });
+
+  it('pause/resume 冻结并恢复任务现场，且每次迁移清零防循环计数', async () => {
+    dispatcher.agents.push({
+      id: 'agt_w2',
+      name: 'w2',
+      role: 'worker',
+      state: 'sleeping',
+      teamId: null,
+      projectId: null,
+    });
+    const task = await delegate();
+    await spaces.createConversationSpace({
+      title: 'w1 与 w2',
+      createdBy: 'human',
+      origin: 'human',
+      members: [
+        { type: 'agent', id: 'agt_w1' },
+        { type: 'agent', id: 'agt_w2' },
+      ],
+    });
+    await service.postTaskMessage({
+      taskId: task.id,
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      text: '先问一个问题',
+      kind: 'request',
+      to: 'w2',
+      requestType: 'question',
+    });
+    const counted = await service.get(task.id);
+    assert.equal(counted.chainDepth, 1);
+    assert.equal(counted.noProgressCount, 1);
+
+    const paused = await service.pause({
+      taskId: task.id,
+      actor: 'human',
+      note: '先停一下，需求要调整',
+    });
+    assert.equal(paused.status, 'paused');
+    assert.equal(paused.chainDepth, 0);
+    assert.equal(paused.noProgressCount, 0);
+    assert.equal((await spaces.resolve(`task:${task.id}`)).status, 'frozen');
+    assert.match(dispatcher.delivered.at(-1)!.text, /暂停|停一下/);
+    await assert.rejects(
+      service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' }),
+      (error: unknown) => error instanceof CoagentError && error.code === 'invalid_transition',
+    );
+
+    const resumed = await service.resume({
+      taskId: task.id,
+      actor: 'human',
+      note: '新要求已经写清，重新接单',
+    });
+    assert.equal(resumed.status, 'assigned');
+    assert.equal((await spaces.resolve(`task:${task.id}`)).status, 'active');
+    assert.match(dispatcher.delivered.at(-1)!.text, /重新接单|恢复/);
+  });
+
+  it('pause 的线程冻结失败时报错并恢复完整任务快照', async () => {
+    const task = await delegate();
+    await testDb.db.query(
+      `UPDATE tasks
+          SET revision_count = 2,
+              last_note = '暂停前的备注',
+              chain_depth = 4,
+              no_progress_count = 3,
+              chain_peer_key = 'agent:pause-peer'
+        WHERE id = $1`,
+      [task.id],
+    );
+    const before = await service.get(task.id);
+    const deliveredBefore = dispatcher.delivered.length;
+    const append = eventLog.append.bind(eventLog);
+    let injected = false;
+    eventLog.append = async (input) => {
+      if (!injected && input.type === SPACE_EVENT_TYPES.statusChanged) {
+        injected = true;
+        throw new Error('注入：任务线程无法写入冻结事件');
+      }
+      return append(input);
+    };
+    try {
+      await assert.rejects(
+        service.pause({ taskId: task.id, actor: 'human', note: '需求先停一下' }),
+        /任务线程无法写入冻结事件/,
+      );
+    } finally {
+      eventLog.append = append;
+    }
+
+    assert.deepEqual(await service.get(task.id), before);
+    assert.equal((await spaces.resolve(`task:${task.id}`)).status, 'active');
+    assert.equal(dispatcher.delivered.length, deliveredBefore, '失败的暂停不应发出已暂停通知');
+    const peer = await testDb.db.query<{ chain_peer_key: string | null }>(
+      'SELECT chain_peer_key FROM tasks WHERE id = $1',
+      [task.id],
+    );
+    assert.equal(peer.rows[0]!.chain_peer_key, 'agent:pause-peer');
+  });
+
+  it('resume 的线程解冻失败时仍保持 paused/frozen，也不通知 Worker 已恢复', async () => {
+    const task = await delegate();
+    await service.pause({
+      taskId: task.id,
+      actor: 'human',
+      note: '先进入稳定的暂停态',
+      notifyAssignee: false,
+    });
+    await testDb.db.query(
+      `UPDATE tasks
+          SET revision_count = 4,
+              last_note = '解冻前的备注',
+              chain_depth = 2,
+              no_progress_count = 5,
+              chain_peer_key = 'agent:resume-peer'
+        WHERE id = $1`,
+      [task.id],
+    );
+    const before = await service.get(task.id);
+    const deliveredBefore = dispatcher.delivered.length;
+    const append = eventLog.append.bind(eventLog);
+    let injected = false;
+    eventLog.append = async (input) => {
+      if (!injected && input.type === SPACE_EVENT_TYPES.statusChanged) {
+        injected = true;
+        throw new Error('注入：任务线程无法写入解冻事件');
+      }
+      return append(input);
+    };
+    try {
+      await assert.rejects(
+        service.resume({ taskId: task.id, actor: 'human', note: '现在恢复' }),
+        /任务线程无法写入解冻事件/,
+      );
+    } finally {
+      eventLog.append = append;
+    }
+
+    assert.deepEqual(await service.get(task.id), before);
+    assert.equal((await spaces.resolve(`task:${task.id}`)).status, 'frozen');
+    assert.equal(dispatcher.delivered.length, deliveredBefore);
+    const peer = await testDb.db.query<{ chain_peer_key: string | null }>(
+      'SELECT chain_peer_key FROM tasks WHERE id = $1',
+      [task.id],
+    );
+    assert.equal(peer.rows[0]!.chain_peer_key, 'agent:resume-peer');
+  });
+
+  it('cooperative pause 通知失败时报错并恢复任务与线程，不谎报已暂停', async () => {
+    const task = await delegate();
+    const before = await service.get(task.id);
+    dispatcher.failNextSend = '执行者暂时收不到暂停通知';
+
+    await assert.rejects(
+      service.pause({
+        taskId: task.id,
+        actor: 'human',
+        note: '需求需要调整',
+      }),
+      /执行者暂时收不到暂停通知/,
+    );
+
+    assert.deepEqual(await service.get(task.id), before);
+    assert.equal((await spaces.resolve(`task:${task.id}`)).status, 'active');
+    const events = await eventLog.query({
+      taskId: task.id,
+    });
+    assert.equal(events.filter((event) => event.type === TASK_EVENT_TYPES.paused).length, 0);
+    assert.equal(
+      events.filter((event) => event.type === 'task.lifecycle.pause_rolled_back').length,
+      1,
+    );
+  });
+
+  it('emergency 使用的 notifyAssignee=false 不走 cooperative 投递，暂停仍立即生效', async () => {
+    const task = await delegate();
+    const deliveredBefore = dispatcher.delivered.length;
+    dispatcher.failNextSend = '若被调用就说明 emergency 路径错误地发了协作通知';
+
+    const paused = await service.pause({
+      taskId: task.id,
+      actor: 'kernel',
+      note: '紧急停止由 Supervisor 硬中断',
+      notifyAssignee: false,
+    });
+
+    assert.equal(paused.status, 'paused');
+    assert.equal((await spaces.resolve(`task:${task.id}`)).status, 'frozen');
+    assert.equal(dispatcher.delivered.length, deliveredBefore);
+  });
+
+  it('reassign 更换唯一执行者、同步任务线程成员，并让新人从 assigned 接手', async () => {
+    dispatcher.agents.push({
+      id: 'agt_w2',
+      name: 'w2',
+      role: 'worker',
+      state: 'sleeping',
+      teamId: null,
+      projectId: null,
+    });
+    const task = await delegate();
+    await service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+
+    const reassigned = await service.reassign({
+      taskId: task.id,
+      actor: 'human',
+      assignee: 'w2',
+      note: '换人接手，保留现有目录',
+    });
+    assert.equal(reassigned.status, 'assigned');
+    assert.equal(reassigned.assigneeAgentId, 'agt_w2');
+
+    const taskSpace = await spaces.resolve(`task:${task.id}`);
+    const memberPage = await spaces.listMembers(taskSpace.id, { limit: 20 });
+    const agentIds = memberPage.members
+      .filter((member) => member.type === 'agent')
+      .map((member) => member.id);
+    assert.ok(agentIds.includes('agt_w2'));
+    assert.ok(!agentIds.includes('agt_w1'));
+
+    const toNewWorker = dispatcher.delivered.find(
+      (message) => message.agentId === 'agt_w2' && message.taskId === task.id,
+    );
+    assert.ok(toNewWorker);
+    assert.match(toNewWorker.text, /换人接手|任务目录|写一份 X 调研报告/);
+    const [reassignedEvent] = await eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.reassigned],
+    });
+    assert.equal(reassignedEvent!.payload.previousAssigneeAgentId, 'agt_w1');
+    assert.equal(reassignedEvent!.payload.nextAssigneeAgentId, 'agt_w2');
+    assert.equal(reassignedEvent!.payload.previousAssigneeNotified, true);
+
+    await assert.rejects(
+      service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' }),
+      (error: unknown) => error instanceof CoagentError && error.code === 'conflict',
+    );
+    const acked = await service.ack({
+      taskId: task.id,
+      agentId: 'agt_w2',
+      actor: 'agent:agt_w2',
+    });
+    assert.equal(acked.status, 'in_progress');
+
+    await assert.rejects(
+      service.reassign({
+        taskId: task.id,
+        actor: 'human',
+        assignee: 'w2',
+        note: '重复改派',
+      }),
+      (error: unknown) => error instanceof CoagentError && error.code === 'conflict',
+    );
+  });
+
+  it('reassign 旧执行者停手通知失败时在通知新人前回滚，避免两人双写', async () => {
+    dispatcher.agents.push({
+      id: 'agt_w2',
+      name: 'w2',
+      role: 'worker',
+      state: 'sleeping',
+      teamId: null,
+      projectId: null,
+    });
+    const task = await delegate();
+    const before = await service.get(task.id);
+    dispatcher.failNextSend = '旧执行者暂时收不到改派通知';
+    dispatcher.failNextSendAgentId = 'agt_w1';
+
+    await assert.rejects(
+      service.reassign({
+        taskId: task.id,
+        actor: 'human',
+        assignee: 'w2',
+        note: '由 w2 接手',
+      }),
+      /旧执行者暂时收不到改派通知/,
+    );
+
+    assert.deepEqual(await service.get(task.id), before);
+    const detail = await spaces.detail(`task:${task.id}`);
+    assert.deepEqual(
+      detail.members
+        .filter((member) => member.type === 'agent')
+        .map((member) => member.id),
+      ['agt_w1'],
+    );
+    assert.equal(
+      dispatcher.delivered.filter((message) => message.agentId === 'agt_w2').length,
+      0,
+      '旧执行者没有确认停手前，新执行者不得收到任务现场',
+    );
+    assert.equal(
+      (await eventLog.query({ taskId: task.id, types: [TASK_EVENT_TYPES.reassigned] })).length,
+      0,
+    );
+    assert.equal(
+      (await eventLog.query({ taskId: task.id, types: [TASK_EVENT_TYPES.reassignRolledBack] }))
+        .length,
+      1,
+    );
+  });
+
+  it('reassign 投递失败时补偿回原状态、原执行者与原线程成员', async () => {
+    dispatcher.agents.push({
+      id: 'agt_w2',
+      name: 'w2',
+      role: 'worker',
+      state: 'sleeping',
+      teamId: null,
+      projectId: null,
+    });
+    const task = await delegate();
+    await service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    await testDb.db.query(
+      `UPDATE tasks
+          SET revision_count = 3,
+              last_note = '改派前的执行上下文',
+              chain_depth = 6,
+              no_progress_count = 2,
+              chain_peer_key = 'agent:reassign-original-peer'
+        WHERE id = $1`,
+      [task.id],
+    );
+    const before = await service.get(task.id);
+    dispatcher.failNextSend = '新人暂时无法启动';
+    dispatcher.failNextSendAgentId = 'agt_w2';
+
+    await assert.rejects(
+      service.reassign({
+        taskId: task.id,
+        actor: 'human',
+        assignee: 'w2',
+        note: '尝试换人',
+      }),
+      /新人暂时无法启动/,
+    );
+
+    const restored = await service.get(task.id);
+    assert.deepEqual(restored, before, '改派补偿必须恢复计数、备注与时间戳等全部权威字段');
+    const peer = await testDb.db.query<{ chain_peer_key: string | null }>(
+      'SELECT chain_peer_key FROM tasks WHERE id = $1',
+      [task.id],
+    );
+    assert.equal(peer.rows[0]!.chain_peer_key, 'agent:reassign-original-peer');
+    const taskSpace = await spaces.resolve(`task:${task.id}`);
+    const members = await spaces.listMembers(taskSpace.id, { limit: 20 });
+    const agentIds = members.members
+      .filter((member) => member.type === 'agent')
+      .map((member) => member.id);
+    assert.ok(agentIds.includes('agt_w1'));
+    assert.ok(!agentIds.includes('agt_w2'));
+    assert.match(
+      dispatcher.delivered.at(-1)!.text,
+      /改派未完成|仍是当前执行者/,
+      '旧执行者先收到停手后，回滚必须明确通知它继续',
+    );
+
+    const rollbacks = await eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.reassignRolledBack],
+    });
+    assert.equal(rollbacks.length, 1);
+  });
+
+  it('reassign 投递失败且成员反向补偿失败时保留一致的新执行者并报告双重原因', async () => {
+    dispatcher.agents.push({
+      id: 'agt_w2',
+      name: 'w2',
+      role: 'worker',
+      state: 'sleeping',
+      teamId: null,
+      projectId: null,
+    });
+    const task = await delegate();
+    dispatcher.failNextSend = '注入：新人投递失败';
+    const replace = spaces.replaceTaskAssignee.bind(spaces);
+    let replacements = 0;
+    spaces.replaceTaskAssignee = async (input) => {
+      replacements += 1;
+      if (replacements === 2) throw new Error('注入：线程成员反向改派失败');
+      return replace(input);
+    };
+
+    try {
+      await assert.rejects(
+        service.reassign({ taskId: task.id, actor: 'human', assignee: 'w2' }),
+        (error: unknown) => {
+          assert.ok(error instanceof CoagentError);
+          assert.equal(error.code, 'internal');
+          assert.match(error.message, /新人投递失败/);
+          assert.match(error.message, /线程成员反向改派失败/);
+          return true;
+        },
+      );
+    } finally {
+      spaces.replaceTaskAssignee = replace;
+    }
+
+    const authoritative = await service.get(task.id);
+    assert.equal(authoritative.status, 'assigned');
+    assert.equal(authoritative.assigneeAgentId, 'agt_w2');
+    const detail = await spaces.detail(`task:${task.id}`);
+    const agentIds = detail.members
+      .filter((member) => member.type === 'agent')
+      .map((member) => member.id);
+    assert.deepEqual(agentIds, ['agt_w2']);
+  });
+
+  it('reassign 在改状态/成员前拒绝 Manager，避免造出必然无法提交的死单', async () => {
+    dispatcher.agents.push({
+      id: 'agt_manager',
+      name: 'manager',
+      role: 'manager',
+      state: 'sleeping',
+      teamId: null,
+      projectId: null,
+    });
+    const task = await delegate();
+    await assert.rejects(
+      service.reassign({
+        taskId: task.id,
+        assignee: 'manager',
+        actor: 'human',
+        note: '错误目标',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_request');
+        return true;
+      },
+    );
+    const unchanged = await service.get(task.id);
+    assert.equal(unchanged.status, 'assigned');
+    assert.equal(unchanged.assigneeAgentId, 'agt_w1');
   });
 
   it('别的 Agent 不能替 Worker 接单/提交', async () => {
@@ -494,6 +1368,81 @@ function addPeer(id: string, name: string): TaskAgentRef {
   dispatcher.agents.push(ref);
   return ref;
 }
+
+describe('任务消息的根会话 lineage（Ticket 19）', () => {
+  it('先 create 后 assign 的首次唤醒也从任务关联恢复根会话', async () => {
+    const root = await service.createConversation({ title: '稍后指派', createdBy: 'human' });
+    const task = await service.create({
+      title: '先建后派',
+      spec: '完成实现并回报。',
+      delegatedBy: 'human',
+      conversationId: root.id,
+    });
+
+    await service.assign({ taskId: task.id, assignee: 'w1', actor: 'human' });
+
+    assert.equal(dispatcher.delivered.at(-1)!.conversationId, root.id);
+  });
+
+  it('request/escalate 后续回合沿用任务最早关联的根会话', async () => {
+    addPeer('agt_mgr', 'manager');
+    const root = await service.createConversation({ title: '根会话', createdBy: 'human' });
+    const task = await delegate({
+      delegatedBy: 'agent:agt_mgr',
+      conversationId: root.id,
+    });
+
+    await service.postTaskMessage({
+      taskId: task.id,
+      text: '请确认接口约束。',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'request',
+      to: 'manager',
+      requestType: 'approval',
+    });
+    assert.equal(dispatcher.delivered.at(-1)!.conversationId, root.id);
+
+    await service.postTaskMessage({
+      taskId: task.id,
+      text: '实现被上游依赖阻塞。',
+      actor: 'agent:agt_w1',
+      agentId: 'agt_w1',
+      kind: 'escalate',
+      reason: 'blocked',
+    });
+    assert.equal(dispatcher.delivered.at(-1)!.conversationId, root.id);
+  });
+
+  it('提交验收与 revision 重派都沿用根会话，供后续审批回合关联 do --wait', async () => {
+    addPeer('agt_mgr', 'manager');
+    const root = await service.createConversation({ title: '深链根会话', createdBy: 'human' });
+    const task = await delegate({
+      delegatedBy: 'agent:agt_mgr',
+      conversationId: root.id,
+    });
+    await service.ack({ taskId: task.id, agentId: 'agt_w1', actor: 'agent:agt_w1' });
+    fs.writeFileSync(taskDirLayout(task.dir).result, '状态：SUCCESS\n\n第一版完成。', 'utf8');
+
+    const submitted = await service.submit({
+      taskId: task.id,
+      agentId: 'agt_w1',
+      actor: 'agent:agt_w1',
+    });
+    assert.equal(submitted.reviewer?.agentId, 'agt_mgr');
+    assert.equal(dispatcher.delivered.at(-1)!.agentId, 'agt_mgr');
+    assert.equal(dispatcher.delivered.at(-1)!.conversationId, root.id);
+
+    await service.requestRevision({
+      taskId: task.id,
+      actor: 'agent:agt_mgr',
+      agentId: 'agt_mgr',
+      reason: '补齐失败分支的测试证据。',
+    });
+    assert.equal(dispatcher.delivered.at(-1)!.agentId, 'agt_w1');
+    assert.equal(dispatcher.delivered.at(-1)!.conversationId, root.id);
+  });
+});
 
 describe('kind 三档：参数校验（21 号票）', () => {
   it('默认 inform：只落日志，不投递、不唤醒——与本票之前的行为一致', async () => {

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { Command } from 'commander';
 import { CoagentError, EXIT_OK } from '../shared/errors.js';
+import { parseTargetRef } from '../shared/ids.js';
 import { printResult, runCommand, type OutputOptions } from './output.js';
 import { addScriptOptions, resolveAutoStart, scriptOptions } from './options.js';
 import {
@@ -13,6 +14,8 @@ import {
 } from './team-render.js';
 import type { ApiClient } from './api-client.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
+import { resolveProjectId, resolveProjectRef } from './project-commands.js';
+import { assertTeamMemberRoleOption, assertVendorOption } from './option-values.js';
 
 /**
  * `coagent team list|show|create|add|remove|spawn`（05 号票；SPEC §9、§13）。
@@ -41,26 +44,16 @@ export interface TeamCommandContext {
 
 const encode = (value: string): string => encodeURIComponent(value);
 
-const VENDORS = ['claude-code', 'codex', 'kimi'] as const;
-
-function assertVendor(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined;
-  if ((VENDORS as readonly string[]).includes(raw)) return raw;
-  throw new CoagentError(
-    'invalid_request',
-    `--vendor 只能是 ${VENDORS.join(' / ')}，实得 "${raw}"。`,
-    { details: { vendor: raw } },
-  );
-}
-
-function assertRole(raw: string | undefined): 'leader' | 'worker' | undefined {
-  if (raw === undefined) return undefined;
-  if (raw === 'leader' || raw === 'worker') return raw;
-  throw new CoagentError(
-    'invalid_request',
-    `--role 只能是 leader / worker，实得 "${raw}"。（Manager 是 Workspace 单例，不属于任何团队模板。）`,
-    { details: { role: raw } },
-  );
+/** 团队命令接受裸名称便利写法；显式前缀一旦给出就必须是 team。 */
+export function resolveTeamRef(raw: string): string {
+  if (!raw.includes(':')) return raw;
+  const target = parseTargetRef(raw);
+  if (target.type !== 'team') {
+    throw new CoagentError('invalid_request', `这里只接受 team 目标，实得 "${raw}"。`, {
+      details: { ref: raw, type: target.type },
+    });
+  }
+  return target.id;
 }
 
 export function registerTeamCommands(program: Command, ctx: TeamCommandContext): void {
@@ -95,8 +88,9 @@ export function registerTeamCommands(program: Command, ctx: TeamCommandContext):
     .action(async (name: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
+        const teamRef = resolveTeamRef(name);
         const { client } = await connect(out, resolveAutoStart(command));
-        const view = await client.get<TeamView>(`/api/teams/${encode(name)}`);
+        const view = await client.get<TeamView>(`/api/teams/${encode(teamRef)}`);
         printResult(view, () => renderTeamDetail(view), out);
         return EXIT_OK;
       });
@@ -123,12 +117,12 @@ export function registerTeamCommands(program: Command, ctx: TeamCommandContext):
       [] as string[],
     )
     .option('--leader <成员>', 'Leader 成员名（一个团队最多一个）')
-    .option('--vendor <厂商>', `这些成员默认用哪家 CLI：${VENDORS.join(' / ')}`)
+    .option('--vendor <厂商>', '这些成员默认用哪家 CLI：claude-code / codex / kimi')
     .action(async (name: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
-        const opts = command.opts();
-        const vendor = assertVendor(opts.vendor ? String(opts.vendor) : undefined);
+        const opts = command.optsWithGlobals();
+        const vendor = assertVendorOption(opts.vendor);
         const workers: string[] = opts.member ?? [];
         const members = [
           ...(opts.leader ? [{ name: String(opts.leader), role: 'leader' as const }] : []),
@@ -172,26 +166,25 @@ export function registerTeamCommands(program: Command, ctx: TeamCommandContext):
     .argument('<团队>', '团队名')
     .argument('<成员>', '成员名，同时是身份提示词的文件名')
     .option('--role <角色>', 'leader / worker，默认 worker')
-    .option('--vendor <厂商>', `用哪家 CLI：${VENDORS.join(' / ')}，默认 claude-code`)
+    .option('--vendor <厂商>', '用哪家 CLI：claude-code / codex / kimi，默认 claude-code')
     .option('--model <模型>', '指定模型，默认用该 CLI 自己的默认')
     .option('--desc <职责>', '一句话说清这个成员干什么（会进队友看到的成员名单）')
     .action(async (teamName: string, member: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
-        const opts = command.opts();
+        const opts = command.optsWithGlobals();
+        const teamRef = resolveTeamRef(teamName);
+        const role = assertTeamMemberRoleOption(opts.role);
+        const vendor = assertVendorOption(opts.vendor);
         const { client } = await connect(out, resolveAutoStart(command));
         const result = await client.post<{
           team: TeamView;
           member: TeamMemberView;
           promptCreated: boolean;
-        }>(`/api/teams/${encode(teamName)}/members`, {
+        }>(`/api/teams/${encode(teamRef)}/members`, {
           name: member,
-          ...(assertRole(opts.role ? String(opts.role) : undefined) !== undefined
-            ? { role: assertRole(String(opts.role)) }
-            : {}),
-          ...(assertVendor(opts.vendor ? String(opts.vendor) : undefined) !== undefined
-            ? { vendor: assertVendor(String(opts.vendor)) }
-            : {}),
+          ...(role !== undefined ? { role } : {}),
+          ...(vendor !== undefined ? { vendor } : {}),
           ...(opts.model ? { model: String(opts.model) } : {}),
           ...(opts.desc ? { description: String(opts.desc) } : {}),
         });
@@ -222,13 +215,18 @@ export function registerTeamCommands(program: Command, ctx: TeamCommandContext):
     .action(async (teamName: string, member: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
+        const teamRef = resolveTeamRef(teamName);
         const { client } = await connect(out, resolveAutoStart(command));
         const result = await client.request<{
           team: TeamView;
           removed: string;
           promptFileKept: string;
           liveInstances: Array<{ id: string; name: string; state: string }>;
-        }>('DELETE', `/api/teams/${encode(teamName)}/members/${encode(member)}`, {});
+        }>(
+          'DELETE',
+          `/api/teams/${encode(teamRef)}/members/${encode(member)}`,
+          {},
+        );
         printResult(
           result,
           () =>
@@ -268,21 +266,28 @@ export function registerTeamCommands(program: Command, ctx: TeamCommandContext):
     .action(async (teamName: string, member: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
-        const opts = command.opts();
+        const opts = command.optsWithGlobals();
         // cwd 在 CLI 侧就地 resolve：把相对路径原样发给内核的话，它会按守护进程
         // 的当前目录解析，而那与你敲命令的地方毫无关系（同 agent create 的纪律）。
         const cwd = path.resolve(opts.cwd ? String(opts.cwd) : process.cwd());
+        const teamRef = resolveTeamRef(teamName);
+        const projectRef =
+          opts.project === undefined ? undefined : resolveProjectRef(String(opts.project));
         const { client } = await connect(out, resolveAutoStart(command));
+        const projectId =
+          projectRef === undefined
+            ? undefined
+            : await resolveProjectId(client, projectRef);
         const result = await client.post<{
           agent: { id: string; name: string; vendor: string; role: string; state: string; cwd: string };
           team: string;
           member: string;
           promptFile: string;
-        }>(`/api/teams/${encode(teamName)}/instantiate`, {
+        }>(`/api/teams/${encode(teamRef)}/instantiate`, {
           member,
           cwd,
           ...(opts.name ? { name: String(opts.name) } : {}),
-          ...(opts.project ? { projectId: String(opts.project) } : {}),
+          ...(projectId === undefined ? {} : { projectId }),
           ...(opts.start === false ? { autoStart: false } : {}),
         });
         printResult(
@@ -294,7 +299,7 @@ export function registerTeamCommands(program: Command, ctx: TeamCommandContext):
               `  工作目录：${result.agent.cwd}`,
               `  身份提示词取自 ${result.promptFile}——改那个文件，下次拉起它就生效。`,
               '',
-              `  派活：coagent do "…" --direct --assignee ${result.agent.name}`,
+              `  派活：coagent do "…" --direct --agent ${result.agent.name}`,
             ].join('\n'),
           out,
         );

@@ -171,6 +171,37 @@ describe('coagent project（SPEC §13）', () => {
     assert.equal(json<{ status: string }>(created).status, 'active');
   });
 
+  it('create/list 的 --leader 对 agent: 前缀与裸名称采用同一套别名解析', async () => {
+    const agentResult = await runCli([
+      'agent',
+      'create',
+      'guide',
+      '--vendor',
+      'codex',
+      '--cwd',
+      dataRoot,
+      '--no-start',
+      '--json',
+    ]);
+    assert.equal(agentResult.code, 0, agentResult.stderr);
+    const agent = json<{ id: string }>(agentResult);
+
+    for (const [name, leader] of [
+      ['typed-leader', 'agent:guide'],
+      ['bare-leader', 'guide'],
+    ] as const) {
+      const created = await runCli(['project', 'create', name, '--leader', leader, '--json']);
+      assert.equal(created.code, 0, created.stderr);
+      assert.equal(json<{ leaderAgentId: string | null }>(created).leaderAgentId, agent.id);
+    }
+
+    for (const leader of ['agent:guide', 'guide']) {
+      const listed = await runCli(['project', 'list', '--leader', leader, '--json']);
+      assert.equal(listed.code, 0, listed.stderr);
+      assert.equal(json<{ count: number }>(listed).count, 2);
+    }
+  });
+
   /**
    * 升格的**正路**在领域服务 / REST / MCP 三个 seam 上都验过了（见
    * project-service / project-api / project-mcp）。这里只钉住 CLI 这一层的两件事：

@@ -22,7 +22,8 @@ import type { VendorId } from '../adapters/types.js';
  */
 
 /** 成员在团队里的角色。Manager 是 Workspace 单例，不属于任何团队模板。 */
-export type TeamMemberRole = 'leader' | 'worker';
+export const TEAM_MEMBER_ROLES = ['leader', 'worker'] as const;
+export type TeamMemberRole = (typeof TEAM_MEMBER_ROLES)[number];
 
 /**
  * 模板作者为成员声明的额外 MCP 工具（SPEC §9.3：差异全在模板层——

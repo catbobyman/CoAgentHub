@@ -5,6 +5,7 @@ import { actorForAgent } from '../events/types.js';
 import { taskDirLayout } from '../tasks/directory.js';
 import { RESULT_STATUSES } from '../tasks/result-document.js';
 import { ESCALATE_REASONS, MESSAGE_KINDS, REQUEST_TYPES, type TaskRecord } from '../tasks/types.js';
+import { QUERY_MCP_TOOLS, registerTaskQueryTools } from './query-tools.js';
 import {
   describeMessageDelivery,
   describeTaskForTool,
@@ -20,7 +21,7 @@ import {
  *
  * | 角色 | 工具 |
  * |---|---|
- * | 通用 | `send_message` `get_task`（`list_tasks` `read_thread` 见派单方面，Worker 侧待 19 号票） |
+ * | 通用 | `send_message` `get_task` `list_tasks` `read_thread` |
  * | Worker | `ack_task` `submit_task` |
  * | 派单方 | `delegate_task` `accept_result` … —— 见 delegator-tools.ts，**刻意不给 Worker** |
  *
@@ -35,7 +36,13 @@ import {
  */
 
 /** Worker 能看到的工具全集。测试据此钉住"派单方工具没漏给 Worker"。 */
-export const WORKER_MCP_TOOLS = ['get_task', 'ack_task', 'send_message', 'submit_task'] as const;
+export const WORKER_MCP_TOOLS = [
+  'get_task',
+  ...QUERY_MCP_TOOLS,
+  'ack_task',
+  'send_message',
+  'submit_task',
+] as const;
 
 /**
  * **承接方那一对**：接单与交付（SPEC §10 的 Worker 行）。
@@ -97,6 +104,8 @@ export function registerWorkerTools(server: McpServer, ctx: WorkerToolContext): 
     async ({ taskId }) =>
       guard(async () => ok(describeTaskForTool(ctx, await resolveTask(ctx, taskId)))),
   );
+
+  registerTaskQueryTools(server, ctx, 'assignee');
 
   registerAssigneeTools(server, ctx);
 

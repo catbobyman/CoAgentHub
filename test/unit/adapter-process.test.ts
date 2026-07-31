@@ -6,10 +6,68 @@ import path from 'node:path';
 import { createLineSplitter } from '../../src/kernel/adapters/jsonl.js';
 import {
   buildCmdShellInvocation,
+  forceKillProcessTree,
   needsCmdShell,
+  posixProcessGroupTarget,
   resolveExecutable,
   spawnCli,
 } from '../../src/kernel/adapters/spawn.js';
+
+describe('POSIX 进程树边界', () => {
+  it('急停向独立进程组发信号，而不是只杀直接子进程', () => {
+    assert.equal(posixProcessGroupTarget(4321), -4321);
+  });
+
+  it('真实急停会连同 CLI 派生的孙进程一起终止', { skip: process.platform === 'win32' }, async () => {
+    const child = spawnCli({
+      command: process.execPath,
+      args: [
+        '-e',
+        "const {spawn}=require('node:child_process');" +
+          "const tool=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});" +
+          "process.stdout.write(String(tool.pid)+'\\n');setInterval(()=>{},1000);",
+      ],
+      cwd: process.cwd(),
+      env: process.env,
+      installHint: '测试 Node 进程',
+    });
+    let output = '';
+    const grandchildPid = await new Promise<number>((resolve, reject) => {
+      child.once('error', reject);
+      child.stdout!.setEncoding('utf8');
+      child.stdout!.on('data', (chunk: string) => {
+        output += chunk;
+        const line = output.split('\n')[0];
+        if (line !== undefined && /^\d+$/.test(line)) resolve(Number(line));
+      });
+    });
+
+    try {
+      const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+      await forceKillProcessTree(child);
+      await closed;
+      let alive = true;
+      for (let attempt = 0; attempt < 40 && alive; attempt += 1) {
+        try {
+          process.kill(grandchildPid, 0);
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        } catch (error) {
+          alive = (error as NodeJS.ErrnoException).code !== 'ESRCH';
+        }
+      }
+      assert.equal(alive, false, `孙进程 ${grandchildPid} 不应在急停后存活`);
+    } finally {
+      try {
+        process.kill(grandchildPid, 'SIGKILL');
+      } catch {
+        // 已随进程组退出。
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        await forceKillProcessTree(child).catch(() => undefined);
+      }
+    }
+  });
+});
 
 /**
  * 子进程外壳的两块通用逻辑（三家适配器共用，12/14 号票直接复用）。

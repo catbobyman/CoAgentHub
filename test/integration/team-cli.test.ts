@@ -323,6 +323,21 @@ describe('文件为真相（票上第 1 条）', () => {
 });
 
 describe('coagent team spawn：人这一侧的按模板实例化', () => {
+  it('成功提示使用真实存在的 do --agent 选项', async () => {
+    const spawned = await runCli([
+      'team',
+      'spawn',
+      'coding',
+      'dev',
+      '--cwd',
+      dataRoot,
+      '--no-start',
+    ]);
+    assert.equal(spawned.code, 0, spawned.stderr);
+    assert.match(spawned.stdout, /coagent do .* --direct --agent coding-dev/);
+    assert.doesNotMatch(spawned.stdout, /--assignee/);
+  });
+
   it('按模板起一个 Agent，身份来自文件，团队归属落库', async () => {
     // 注意别在这之前手工建出 teams/research —— `team create` 遇到已存在的目录会
     // 正确地拒绝（"团队目录里可能有你自己的内容，平台不覆盖它"）。
@@ -433,8 +448,9 @@ describe('coagent watch team:<名字>：团队频道 = 同一条事件流按 tea
       type: string;
     };
     assert.equal(first.teamId, 'coding', '团队频道里的每一条都带着 team_id');
-    // 「正在监听 team:coding（…）」这句进度提示走 stderr，说明目标解析成功
-    assert.match(watched.stderr, /team:coding/);
+    // 机器协议只让 stdout 承载逐行事件，并压制非必要进度；目标解析成功已由上面的
+    // teamId 与真实事件证明，不应再要求一条污染自动化诊断通道的提示。
+    assert.equal(watched.stderr, '');
   });
 
   it('团队不存在时立刻报 not_found（退出码 3），不订一条永远没事件的流', async () => {

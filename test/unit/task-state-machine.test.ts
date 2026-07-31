@@ -5,6 +5,8 @@ import {
   TASK_STATUSES,
   allowedTriggers,
   assertTransition,
+  isSettledStatus,
+  isTaskSettled,
   isTerminalStatus,
 } from '../../src/kernel/tasks/state-machine.js';
 
@@ -15,7 +17,7 @@ import {
  * 任何调用路径（MCP 工具、REST、人工验收）都得先过它。
  */
 describe('任务状态机 (SPEC §8.3)', () => {
-  it('状态全集 = 规格 §8.3 那六个 + 撤单终态', () => {
+  it('状态全集包含先建后派的 unassigned 与暂停/撤单扩展态', () => {
     assert.deepEqual([...TASK_STATUSES].sort(), [
       'assigned',
       'blocked',
@@ -24,9 +26,67 @@ describe('任务状态机 (SPEC §8.3)', () => {
       'cancelled',
       'completed',
       'in_progress',
+      'paused',
       'revision',
       'submitted',
+      'unassigned',
     ]);
+  });
+
+  it('unassigned 只能被指派或取消，且尚未进入 Worker 工期', () => {
+    assert.equal(assertTransition('unassigned', 'assign_task'), 'assigned');
+    assert.equal(assertTransition('unassigned', 'cancel_task'), 'cancelled');
+    assert.deepEqual(allowedTriggers('unassigned'), ['assign_task', 'cancel_task']);
+    assert.equal(isSettledStatus('unassigned'), true);
+    assert.equal(isTaskSettled('unassigned'), false);
+    assert.equal(isTerminalStatus('unassigned'), false);
+  });
+
+  it('暂停只切执行阶段；恢复重新待接单，retry 只重开 blocked', () => {
+    assert.equal(assertTransition('assigned', 'pause_task'), 'paused');
+    assert.equal(assertTransition('in_progress', 'pause_task'), 'paused');
+    assert.equal(assertTransition('paused', 'resume_task'), 'assigned');
+    assert.equal(assertTransition('blocked', 'retry_task'), 'assigned');
+
+    for (const from of ['submitted', 'revision', 'blocked', 'completed', 'cancelled'] as const) {
+      assert.throws(() => assertTransition(from, 'pause_task'), CoagentError);
+    }
+    for (const from of [
+      'assigned',
+      'in_progress',
+      'submitted',
+      'revision',
+      'completed',
+      'cancelled',
+    ] as const) {
+      assert.throws(() => assertTransition(from, 'resume_task'), CoagentError);
+    }
+    for (const from of [
+      'assigned',
+      'in_progress',
+      'submitted',
+      'revision',
+      'paused',
+      'completed',
+      'cancelled',
+    ] as const) {
+      assert.throws(() => assertTransition(from, 'retry_task'), CoagentError);
+    }
+
+    assert.equal(isSettledStatus('paused'), true, 'do --wait 遇到人为暂停应当收口');
+    assert.equal(isTaskSettled('paused'), false, '暂停任务仍占项目工期');
+    assert.equal(isTerminalStatus('paused'), false);
+  });
+
+  it('改派保留 paused，但其余可改派执行态都回到 assigned', () => {
+    assert.equal(assertTransition('assigned', 'reassign_task'), 'assigned');
+    assert.equal(assertTransition('in_progress', 'reassign_task'), 'assigned');
+    assert.equal(assertTransition('blocked', 'reassign_task'), 'assigned');
+    assert.equal(assertTransition('paused', 'reassign_task'), 'paused');
+
+    for (const from of ['submitted', 'revision', 'completed', 'cancelled'] as const) {
+      assert.throws(() => assertTransition(from, 'reassign_task'), CoagentError);
+    }
   });
 
   it('执行者异常 → 任务转阻塞，且只有还在它手上时才允许（SPEC §6 的收口）', () => {
@@ -58,7 +118,14 @@ describe('任务状态机 (SPEC §8.3)', () => {
   });
 
   it('撤单：任何未终结的状态都能取消，终态不能', () => {
-    for (const from of ['assigned', 'in_progress', 'submitted', 'revision', 'blocked'] as const) {
+    for (const from of [
+      'assigned',
+      'in_progress',
+      'submitted',
+      'revision',
+      'blocked',
+      'paused',
+    ] as const) {
       assert.equal(assertTransition(from, 'cancel_task'), 'cancelled');
     }
     assert.throws(() => assertTransition('completed', 'cancel_task'), CoagentError);

@@ -45,18 +45,21 @@ export interface InboxItemView {
   detail: string;
   hint: string | null;
   taskId: string | null;
+  conversationId: string | null;
   agentId: string | null;
   task?: TaskView | null;
   result?: { status: string; summary: string } | null;
 }
 
 const TASK_STATUS_LABEL: Record<string, string> = {
+  unassigned: '待指派',
   assigned: '待接单',
   in_progress: '进行中',
   submitted: '待验收',
   completed: '已完成',
   revision: '待重派',
   blocked: '已阻塞',
+  paused: '已暂停',
   cancelled: '已撤单',
 };
 
@@ -122,6 +125,36 @@ export function renderTaskDetail(task: TaskView): string {
   if (task.lastNote) fields.push(['最近附注', task.lastNote]);
   fields.push(['创建于', task.createdAt]);
   return formatFields(fields);
+}
+
+export function renderTaskTable(tasks: TaskView[], nextCursor: string | null): string {
+  if (tasks.length === 0) return '没有匹配的任务。';
+
+  const headers = ['任务 id', '状态', '执行者', '标题'];
+  const rows = tasks.map((task) => [
+    task.id,
+    taskStatusLabel(task.status),
+    task.assigneeAgentId ?? '（无）',
+    task.title,
+  ]);
+  const widths = headers.map((header, index) =>
+    Math.max(displayWidth(header), ...rows.map((row) => displayWidth(row[index]!))),
+  );
+  const line = (cells: string[]): string =>
+    cells
+      .map((cell, index) => cell + ' '.repeat(widths[index]! - displayWidth(cell)))
+      .join('  ')
+      .trimEnd();
+  return [
+    line(headers),
+    ...rows.map(line),
+    ...(nextCursor === null
+      ? []
+      : [
+          '',
+          `下一页游标：task:${nextCursor}（沿用本次筛选并加 --after task:${nextCursor}）`,
+        ]),
+  ].join('\n');
 }
 
 export function renderInboxTable(items: InboxItemView[]): string {
@@ -218,6 +251,18 @@ export function renderTaskEventLine(event: KernelEvent): string | null {
       return (
         `${head} 状态 ${taskStatusLabel(str(payload.from))} → ${taskStatusLabel(str(payload.to))}` +
         `（${str(payload.label)}）${payload.note ? `：${clip(str(payload.note), 200)}` : ''}`
+      );
+    case TASK_EVENT_TYPES.paused:
+      return (
+        `${head} 已暂停执行者 ${str(payload.assigneeAgentId) || '（未分配）'}` +
+        `${payload.note ? `：${clip(str(payload.note), 200)}` : ''}` +
+        (payload.notified === false ? '（执行者未收到通知）' : '')
+      );
+    case TASK_EVENT_TYPES.reassigned:
+      return (
+        `${head} 已改派 ${str(payload.previousAssigneeAgentId)} → ${str(payload.nextAssigneeAgentId)}` +
+        `${payload.note ? `：${clip(str(payload.note), 200)}` : ''}` +
+        (payload.previousAssigneeNotified === false ? '（旧执行者未收到通知）' : '')
       );
     case TASK_EVENT_TYPES.resultSubmitted:
       return (

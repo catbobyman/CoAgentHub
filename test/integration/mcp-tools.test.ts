@@ -90,6 +90,199 @@ describe('MCP 工具面：Worker 侧 (SPEC §10)', () => {
     }
   });
 
+  it('list_tasks defaults to the Worker own assignments and read_thread reads their events', async () => {
+    const mine = await delegate();
+    const mineToo = await delegate();
+    const other = await env.createAgent({ name: 'w2' });
+    const theirs = await env.taskService.delegate({
+      title: 'another worker task',
+      spec: 's',
+      assignee: other.id,
+      delegatedBy: 'human',
+    });
+    const client = await connect();
+
+    const listed = textOf(await client.callTool({ name: 'list_tasks', arguments: {} }));
+    assert.match(listed, new RegExp(mine.id));
+    assert.match(listed, new RegExp(mineToo.id));
+    assert.doesNotMatch(listed, new RegExp(theirs.id));
+
+    const firstPage = textOf(
+      await client.callTool({ name: 'list_tasks', arguments: { limit: 1 } }),
+    );
+    const firstTaskId = [mine.id, mineToo.id].find((id) => firstPage.includes(id));
+    assert.ok(firstTaskId);
+    const expectedNextId = firstTaskId === mine.id ? mineToo.id : mine.id;
+    const nextPage = textOf(
+      await client.callTool({
+        name: 'list_tasks',
+        arguments: { limit: 1, afterId: firstTaskId },
+      }),
+    );
+    assert.match(nextPage, new RegExp(expectedNextId));
+    assert.doesNotMatch(nextPage, new RegExp(firstTaskId));
+
+    const markerEvent = await env.eventLog.append({
+      type: TASK_EVENT_TYPES.message,
+      actor: 'human',
+      taskId: mine.id,
+      payload: { text: 'pagination marker' },
+    });
+    const threadResult = await client.callTool({
+      name: 'read_thread',
+      arguments: { taskId: mine.id, limit: 1 },
+    });
+    assert.equal(threadResult.isError, undefined, textOf(threadResult));
+    assert.match(textOf(threadResult), /\[\d+\].*\.created/);
+    const firstSeq = Number(textOf(threadResult).match(/\[(\d+)\]/)?.[1]);
+    assert.ok(Number.isSafeInteger(firstSeq));
+    const nextThreadPage = textOf(
+      await client.callTool({
+        name: 'read_thread',
+        arguments: { taskId: mine.id, limit: 1, since: markerEvent.seq - 1 },
+      }),
+    );
+    assert.match(nextThreadPage, /pagination marker/);
+  });
+
+  it('Worker cannot widen list_tasks to the whole workspace', async () => {
+    const other = await env.createAgent({ name: 'w2' });
+    const theirs = await env.taskService.delegate({
+      title: 'another worker task',
+      spec: 's',
+      assignee: other.id,
+      delegatedBy: 'human',
+    });
+    const client = await connect();
+
+    const result = await client.callTool({
+      name: 'list_tasks',
+      arguments: { scope: 'all' },
+    });
+
+    assert.equal(result.isError, true, textOf(result));
+    assert.doesNotMatch(textOf(result), new RegExp(theirs.id));
+  });
+
+  it('Worker cannot read a task thread whose collaboration space never included them', async () => {
+    const other = await env.createAgent({ name: 'w2' });
+    const theirs = await env.taskService.delegate({
+      title: 'private task',
+      spec: 's',
+      assignee: other.id,
+      delegatedBy: 'human',
+    });
+    const client = await connect();
+
+    const result = await client.callTool({
+      name: 'read_thread',
+      arguments: { taskId: theirs.id },
+    });
+
+    assert.equal(result.isError, true, textOf(result));
+    assert.match(textOf(result), /unauthorized|协作空间|成员/);
+  });
+
+  it('A former task-space member can still read the frozen history after reassignment', async () => {
+    const task = await delegate();
+    const replacement = await env.createAgent({ name: 'w2' });
+    await env.taskService.reassign({
+      taskId: task.id,
+      assignee: replacement.id,
+      actor: 'human',
+    });
+    const client = await connect();
+
+    const result = await client.callTool({
+      name: 'read_thread',
+      arguments: { taskId: task.id },
+    });
+
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.match(textOf(result), /task\.lifecycle\.created/);
+  });
+
+  it('Worker cannot read a conversation whose collaboration space never included them', async () => {
+    const other = await env.createAgent({ name: 'w2' });
+    const { conversation } = await env.spaceService.createConversationSpace({
+      title: 'private conversation',
+      createdBy: 'human',
+      members: [{ type: 'agent', id: other.id }],
+    });
+    const client = await connect();
+
+    const result = await client.callTool({
+      name: 'read_thread',
+      arguments: { conversationId: conversation.id },
+    });
+
+    assert.equal(result.isError, true, textOf(result));
+    assert.match(textOf(result), /协作空间|成员/);
+  });
+
+  it('A former conversation-space member retains read-only access to its history', async () => {
+    const { conversation, space } = await env.spaceService.createConversationSpace({
+      title: 'former conversation',
+      createdBy: 'human',
+      members: [{ type: 'agent', id: worker.id }],
+    });
+    await env.spaceService.removeMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: worker.id },
+      actor: 'human',
+    });
+    const client = await connect();
+
+    const result = await client.callTool({
+      name: 'read_thread',
+      arguments: { conversationId: conversation.id },
+    });
+
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.match(textOf(result), /space\.lifecycle\.created/);
+  });
+
+  it('An Agent retains history that it previously saw through a removed team identity', async () => {
+    const team = 'query-history-team';
+    env.writeTeam(team, {
+      'team.yaml': [
+        `name: ${team}`,
+        'title: 查询历史团队',
+        'members:',
+        '  - name: reader',
+        '    role: worker',
+        '    vendor: claude-code',
+        '',
+      ].join('\n'),
+      'prompts/reader.md': '# 历史读取者\n',
+    });
+    const instantiated = await env.teamService.instantiate({
+      team,
+      member: 'reader',
+      cwd: env.tasksRoot,
+    });
+    const token = await env.agentStore.mcpTokenOf(instantiated.agent.id);
+    const { conversation, space } = await env.spaceService.createConversationSpace({
+      title: '曾向整个团队开放的会话',
+      createdBy: 'human',
+      members: [{ type: 'team', id: team }],
+    });
+    await env.spaceService.removeMember({
+      spaceRef: space.id,
+      member: { type: 'team', id: team },
+      actor: 'human',
+    });
+    const client = await connect(token);
+
+    const result = await client.callTool({
+      name: 'read_thread',
+      arguments: { conversationId: conversation.id },
+    });
+
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.match(textOf(result), /space\.lifecycle\.created/);
+  });
+
   it('get_task 不给 taskId 时返回它当前那个任务，并带上需求正文与目录', async () => {
     const task = await delegate();
     const client = await connect();

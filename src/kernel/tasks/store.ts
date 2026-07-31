@@ -37,6 +37,10 @@ interface TaskRow {
   updated_at: Date | string;
 }
 
+interface TaskSnapshotRow extends TaskRow {
+  chain_peer_key: string | null;
+}
+
 const COLUMNS = `id, title, status, dir, delegated_by, assignee_agent_id, team_id, project_id,
        requires_human_acceptance, result_status, result_summary, revision_count, last_note,
        chain_depth, no_progress_count, created_at, updated_at`;
@@ -69,6 +73,7 @@ function toRecord(row: TaskRow): TaskRecord {
 export interface CreateTaskInput {
   id: string;
   title: string;
+  status: TaskStatus;
   dir: string;
   delegatedBy: string;
   assigneeAgentId: string | null;
@@ -87,6 +92,17 @@ export interface TransitionPatch {
   assigneeAgentId?: string | null;
 }
 
+/**
+ * 状态迁移跨越“任务行 + 事件日志”两个写点时使用的补偿快照。
+ *
+ * `chainPeerKey` 没有暴露在 TaskRecord 上，却会被每次 transition 清空；若事件写入
+ * 失败，只恢复公开字段仍会悄悄截断因果链，所以它也必须进快照。
+ */
+export interface TaskCompensationSnapshot {
+  record: TaskRecord;
+  chainPeerKey: string | null;
+}
+
 export class TaskStore {
   constructor(private readonly db: Queryable) {}
 
@@ -95,11 +111,12 @@ export class TaskStore {
       `INSERT INTO tasks
          (id, title, status, dir, delegated_by, assignee_agent_id, team_id, project_id,
           requires_human_acceptance)
-       VALUES ($1,$2,'assigned',$3,$4,$5,$6,$7,$8)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
        RETURNING ${COLUMNS}`,
       [
         input.id,
         input.title,
+        input.status,
         input.dir,
         input.delegatedBy,
         input.assigneeAgentId,
@@ -201,6 +218,107 @@ export class TaskStore {
     const { rows } = await this.db.query<TaskRow>(
       `UPDATE tasks SET ${sets.join(', ')} WHERE id = $1 AND status = $2 RETURNING ${COLUMNS}`,
       params,
+    );
+    return rows.length > 0 ? toRecord(rows[0]!) : null;
+  }
+
+  /** 在跨存储写入前保存任务行的完整旧值；仅供失败补偿。 */
+  async snapshotForCompensation(id: string): Promise<TaskCompensationSnapshot> {
+    const { rows } = await this.db.query<TaskSnapshotRow>(
+      `SELECT ${COLUMNS}, chain_peer_key FROM tasks WHERE id = $1`,
+      [id],
+    );
+    if (rows.length === 0) {
+      throw new CoagentError('task_not_found', `找不到任务 "${id}"`, { details: { taskId: id } });
+    }
+    return {
+      record: toRecord(rows[0]!),
+      chainPeerKey: rows[0]!.chain_peer_key,
+    };
+  }
+
+  /**
+   * 恢复一次刚完成但事件未落库的迁移。
+   *
+   * WHERE 不使用 `updated_at` 作并发令牌：PostgreSQL 保留微秒，而 node-postgres
+   * 往返 `Date` 只剩毫秒，本来没有第二个写者也会误判为冲突。并发保护改由
+   * 迁移后的权威字段承担（下方 WHERE）。
+   */
+  async restoreCompensationSnapshot(
+    snapshot: TaskCompensationSnapshot,
+    expectedCurrent: TaskRecord,
+  ): Promise<TaskRecord | null> {
+    const old = snapshot.record;
+    const { rows } = await this.db.query<TaskRow>(
+      `UPDATE tasks
+          SET title = $2,
+              status = $3,
+              dir = $4,
+              delegated_by = $5,
+              assignee_agent_id = $6,
+              team_id = $7,
+              project_id = $8,
+              requires_human_acceptance = $9,
+              result_status = $10,
+              result_summary = $11,
+              revision_count = $12,
+              last_note = $13,
+              chain_depth = $14,
+              no_progress_count = $15,
+              chain_peer_key = $16,
+              created_at = $17,
+              updated_at = $18
+        WHERE id = $1
+          AND status = $19
+          AND title = $20
+          AND dir = $21
+          AND delegated_by = $22
+          AND assignee_agent_id IS NOT DISTINCT FROM $23
+          AND team_id IS NOT DISTINCT FROM $24
+          AND project_id IS NOT DISTINCT FROM $25
+          AND requires_human_acceptance = $26
+          AND result_status IS NOT DISTINCT FROM $27
+          AND result_summary IS NOT DISTINCT FROM $28
+          AND revision_count = $29
+          AND last_note IS NOT DISTINCT FROM $30
+          AND chain_depth = $31
+          AND no_progress_count = $32
+          AND chain_peer_key IS NULL
+        RETURNING ${COLUMNS}`,
+      [
+        old.id,
+        old.title,
+        old.status,
+        old.dir,
+        old.delegatedBy,
+        old.assigneeAgentId,
+        old.teamId,
+        old.projectId,
+        old.requiresHumanAcceptance,
+        old.resultStatus,
+        old.resultSummary,
+        old.revisionCount,
+        old.lastNote,
+        old.chainDepth,
+        old.noProgressCount,
+        snapshot.chainPeerKey,
+        old.createdAt,
+        old.updatedAt,
+        expectedCurrent.status,
+        expectedCurrent.title,
+        expectedCurrent.dir,
+        expectedCurrent.delegatedBy,
+        expectedCurrent.assigneeAgentId,
+        expectedCurrent.teamId,
+        expectedCurrent.projectId,
+        expectedCurrent.requiresHumanAcceptance,
+        expectedCurrent.resultStatus,
+        expectedCurrent.resultSummary,
+        expectedCurrent.revisionCount,
+        expectedCurrent.lastNote,
+        expectedCurrent.chainDepth,
+        expectedCurrent.noProgressCount,
+      ],
     );
     return rows.length > 0 ? toRecord(rows[0]!) : null;
   }

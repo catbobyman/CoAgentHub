@@ -320,6 +320,29 @@ export class AgentStore {
   }
 
   /**
+   * 单调推进消息消费游标。
+   *
+   * 急停会把当时仍待投递的消息整体作废，而正常投递也会推进同一游标；两条路径
+   * 可以并发，因此必须在 SQL 内取 GREATEST。先读后写或普通 update 都可能让较晚
+   * 的旧写把游标倒退，导致已经取消的消息在守护重启后复活。
+   */
+  async advanceDeliveredSeq(id: string, deliveredSeq: number): Promise<AgentRecord> {
+    const { rows } = await this.db.query<AgentRow>(
+      `UPDATE agents
+          SET delivered_seq = GREATEST(delivered_seq, $2), updated_at = now()
+        WHERE id = $1
+        RETURNING ${COLUMNS}`,
+      [id, deliveredSeq],
+    );
+    if (rows.length === 0) {
+      throw new CoagentError('agent_not_found', `找不到 Agent "${id}"`, {
+        details: { agentId: id },
+      });
+    }
+    return toRecord(rows[0]!);
+  }
+
+  /**
    * 状态迁移的**唯一**写入口：带 expected 的条件更新。
    *
    * 返回 null 表示"读到判定之间状态被别人改了"（并发的休眠 / 停用 / 崩溃重试），

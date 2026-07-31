@@ -10,11 +10,17 @@ import { EXIT_OK, toCoagentError } from '../shared/errors.js';
 export interface OutputOptions {
   /** --json：stdout 输出单个 JSON 对象 */
   json?: boolean;
+  /** --jsonl：有限结果为一行，流式结果每项一行 */
+  jsonl?: boolean;
   /** --quiet：压制非必要的人类可读输出 */
   quiet?: boolean;
 }
 
 export function printResult(data: unknown, human: () => string, options: OutputOptions): void {
+  if (options.jsonl) {
+    process.stdout.write(JSON.stringify(data) + '\n');
+    return;
+  }
   if (options.json) {
     process.stdout.write(JSON.stringify(data, null, 2) + '\n');
     return;
@@ -31,12 +37,12 @@ export function printResult(data: unknown, human: () => string, options: OutputO
  * `--quiet` 的含义是"少说废话"，不是"别干活"。JSON 形态优先，便于 `| jq`。
  */
 export function printStreamItem(data: unknown, human: () => string, options: OutputOptions): void {
-  process.stdout.write((options.json ? JSON.stringify(data) : human()) + '\n');
+  process.stdout.write((options.json || options.jsonl ? JSON.stringify(data) : human()) + '\n');
 }
 
 /** 进度/提示信息，永远走 stderr。 */
 export function printProgress(message: string, options: OutputOptions = {}): void {
-  if (options.quiet || options.json) return;
+  if (options.quiet || options.json || options.jsonl) return;
   process.stderr.write(message + '\n');
 }
 
@@ -49,7 +55,17 @@ export function printProgress(message: string, options: OutputOptions = {}): voi
 export function reportError(error: unknown, options: OutputOptions = {}): number {
   const coagentError = toCoagentError(error);
 
-  if (options.json) {
+  if (options.jsonl) {
+    process.stdout.write(
+      JSON.stringify({
+        error: {
+          code: coagentError.code,
+          message: coagentError.message,
+          details: coagentError.details,
+        },
+      }) + '\n',
+    );
+  } else if (options.json) {
     process.stdout.write(
       JSON.stringify(
         { error: { code: coagentError.code, message: coagentError.message, details: coagentError.details } },

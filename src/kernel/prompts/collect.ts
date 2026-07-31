@@ -92,6 +92,7 @@ const UNFINISHED_STATUSES: readonly TaskStatus[] = [
   'in_progress',
   'revision',
   'blocked',
+  'paused',
   'submitted',
 ];
 

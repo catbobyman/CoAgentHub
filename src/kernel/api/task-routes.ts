@@ -6,28 +6,32 @@ import type { TaskService } from '../tasks/service.js';
 import type { ApprovalService } from '../approvals/service.js';
 import { readResultDocument } from '../tasks/directory.js';
 import {
+  assignTaskSchema,
   cancelTaskSchema,
   conversationEventsQuerySchema,
   conversationMessageSchema,
   createConversationSchema,
+  createTaskSchema,
   inboxApproveSchema,
   inboxQuerySchema,
   inboxRejectSchema,
   listConversationsQuerySchema,
   listTasksQuerySchema,
   parseOrThrow,
+  reassignTaskSchema,
   startWorkSchema,
   taskEventsQuerySchema,
   taskMessageSchema,
+  taskTransitionSchema,
 } from './schemas.js';
 
 /**
  * 任务 / 会话 / 收件箱的 REST 面（SPEC §13：CLI 与 GUI 共享同一套 Kernel API）。
  *
- * **这里没有"设置任务状态"的端点，这是故意的。** 状态迁移只有三个入口：
- * Worker 的 MCP 工具、派单方（Manager/Leader）的 MCP 工具、人的收件箱放行/打回——
- * 三者都落在 {@link TaskService} 的同一批方法上。开一个 `PATCH /api/tasks/:id`
- * 就等于给状态机开了一扇不过状态机的后门。
+ * **这里没有"设置任务状态"的通用端点，这是故意的。** 每个状态动作都有显式、
+ * 严格校验的入口（pause / resume / retry / reassign / cancel），与 Worker MCP、
+ * 派单方 MCP、人的收件箱放行/打回一起落在 {@link TaskService} 的同一批方法上。
+ * 开一个 `PATCH /api/tasks/:id {status}` 才会成为绕过状态机的后门，因此始终拒绝。
  */
 export interface TaskRoutesOptions {
   taskService: TaskService;
@@ -66,6 +70,7 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
           ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
           : {}),
         ...(input.direct !== undefined ? { direct: input.direct } : {}),
+        ...(input.requireManager !== undefined ? { requireManager: input.requireManager } : {}),
       });
       // 201 的含义在两条路上不同：直派创建了任务，manager 模式只创建了会话
       // （任务要等 Manager 判断可以开工才存在，SPEC §4）。两者都确实创建了对象，
@@ -78,12 +83,46 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
   // 任务
   // -------------------------------------------------------------------------
 
+  app.post(
+    '/api/tasks',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(createTaskSchema, req.body ?? {}, '创建任务');
+      const task = await taskService.create({
+        title: input.title,
+        spec: input.spec,
+        delegatedBy: input.actor ?? ACTOR_HUMAN,
+        teamId: input.teamId ?? null,
+        projectId: input.projectId ?? null,
+        conversationId: input.conversationId ?? null,
+        ...(input.requiresHumanAcceptance !== undefined
+          ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
+          : {}),
+      });
+      res.status(201).json(task);
+    }),
+  );
+
   app.get(
     '/api/tasks',
     wrap(async (req: Request, res: Response) => {
       const filter = parseOrThrow(listTasksQuerySchema, req.query, '任务查询');
-      const tasks = await taskService.list(filter);
-      res.json({ tasks, count: tasks.length });
+      const pageSize = filter.limit ?? 50;
+      const tasks = await taskService.list({ ...filter, limit: pageSize });
+      const last = tasks.at(-1);
+
+      // count 若只是 tasks.length，很容易被 CLI/GUI 当成总数；但 list 有 limit，
+      // 那个数字只代表本页。这里显式返回 keyset 游标，并用下一条探测区分
+      // “恰好满一页”与“后面确实还有”，无需扫描或聚合全表。
+      let nextCursor: string | null = null;
+      if (tasks.length === pageSize && last !== undefined) {
+        const next = await taskService.list({
+          ...filter,
+          afterId: last.id,
+          limit: 1,
+        });
+        if (next.length > 0) nextCursor = last.id;
+      }
+      res.json({ tasks, nextCursor });
     }),
   );
 
@@ -109,6 +148,21 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
     }),
   );
 
+  app.post(
+    '/api/tasks/:id/assign',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(assignTaskSchema, req.body ?? {}, '指派任务');
+      const task = await taskService.assign({
+        taskId: String(req.params.id),
+        actor: input.actor ?? ACTOR_HUMAN,
+        assignee: input.assignee,
+        note: input.note ?? null,
+        idempotencyKey: input.idempotencyKey ?? null,
+      });
+      res.json(task);
+    }),
+  );
+
   /**
    * 撤单（SPEC §7 的人类介入原语之一："暂停/恢复/取消任务"）。
    *
@@ -124,6 +178,63 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
         taskId: String(req.params.id),
         actor: input.actor ?? ACTOR_HUMAN,
         reason: input.reason,
+      });
+      res.json(task);
+    }),
+  );
+
+  app.post(
+    '/api/tasks/:id/pause',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(taskTransitionSchema, req.body ?? {}, '暂停任务');
+      const task = await taskService.pause({
+        taskId: String(req.params.id),
+        actor: input.actor ?? ACTOR_HUMAN,
+        note: input.note ?? null,
+        idempotencyKey: input.idempotencyKey ?? null,
+      });
+      res.json(task);
+    }),
+  );
+
+  app.post(
+    '/api/tasks/:id/resume',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(taskTransitionSchema, req.body ?? {}, '恢复任务');
+      const task = await taskService.resume({
+        taskId: String(req.params.id),
+        actor: input.actor ?? ACTOR_HUMAN,
+        note: input.note ?? null,
+        idempotencyKey: input.idempotencyKey ?? null,
+      });
+      res.json(task);
+    }),
+  );
+
+  app.post(
+    '/api/tasks/:id/retry',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(taskTransitionSchema, req.body ?? {}, '重试任务');
+      const task = await taskService.retry({
+        taskId: String(req.params.id),
+        actor: input.actor ?? ACTOR_HUMAN,
+        note: input.note ?? null,
+        idempotencyKey: input.idempotencyKey ?? null,
+      });
+      res.json(task);
+    }),
+  );
+
+  app.post(
+    '/api/tasks/:id/reassign',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(reassignTaskSchema, req.body ?? {}, '改派任务');
+      const task = await taskService.reassign({
+        taskId: String(req.params.id),
+        actor: input.actor ?? ACTOR_HUMAN,
+        assignee: input.assignee,
+        note: input.note ?? null,
+        idempotencyKey: input.idempotencyKey ?? null,
       });
       res.json(task);
     }),
@@ -261,8 +372,15 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
     '/api/inbox',
     wrap(async (req: Request, res: Response) => {
       const query = parseOrThrow(inboxQuerySchema, req.query, '收件箱查询');
-      const items = await inbox.list(query);
-      res.json({ items, count: items.length });
+      // 没有 cursor 的时候，省略 limit 就是“全部可达”；显式 limit 只是展示窗口。
+      // 先在同一份完整投影上计数再裁窗口，避免 count 假装成总数。
+      const allItems = await inbox.list(
+        query.includeResolved === undefined
+          ? {}
+          : { includeResolved: query.includeResolved },
+      );
+      const items = query.limit === undefined ? allItems : allItems.slice(0, query.limit);
+      res.json({ items, count: allItems.length });
     }),
   );
 
@@ -317,7 +435,7 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
       message: settled.stale
         ? `这条审批已经没有在等的操作了（内核重启过，或它早已超时按拒绝收口）。` +
           `条目已从收件箱清掉，但 Agent 那一步**不会**因此继续。`
-        : outcome === 'approved'
+        : settled.outcome === 'approved'
           ? '已放行，该 Agent 的这一步操作正在继续。'
           : '已拒绝，该 Agent 会收到拒绝理由并可继续对话。',
     };

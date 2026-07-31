@@ -11,6 +11,9 @@ import { toolsForRole } from '../../src/kernel/mcp/tools.js';
 import { INBOX_RESOLVED_EVENT_TYPE } from '../../src/kernel/inbox/projection.js';
 import { AUTH_HEADER, TEST_AUTH } from '../helpers/api-auth.js';
 import type { ApprovalPolicy } from '../../src/shared/config.js';
+import type { AgentTurnCorrelation } from '../../src/kernel/agents/supervisor.js';
+import { EventLog } from '../../src/kernel/events/event-log.js';
+import type { Queryable } from '../../src/kernel/db/queryable.js';
 
 /**
  * 逐操作审批的端到端（15 号票；SPEC §2 约束 5、§4、§13）。
@@ -30,8 +33,10 @@ let approvals: ApprovalService;
 let baseUrl: string;
 let worker: { id: string; name: string; token: string };
 let clients: Client[] = [];
+let approvalCorrelation: AgentTurnCorrelation | null = null;
 
 async function boot(options: { policy?: ApprovalPolicy; timeoutMs?: number } = {}): Promise<void> {
+  approvalCorrelation = null;
   env = await createTaskTestEnv();
   approvals = new ApprovalService({
     eventLog: env.eventLog,
@@ -56,6 +61,7 @@ async function boot(options: { policy?: ApprovalPolicy; timeoutMs?: number } = {
     agentStore: env.agentStore,
     approvalGate: gate,
     approvalService: approvals,
+    turnCorrelationFor: () => approvalCorrelation,
   });
   const address = await api.listen({ host: '127.0.0.1', port: 0 });
   baseUrl = `http://127.0.0.1:${address.port}`;
@@ -141,9 +147,72 @@ describe('逐操作审批：审批桥的注册条件（15 号票）', () => {
     assert.ok(!names.includes(APPROVAL_TOOL_NAME));
     assert.deepEqual([...names].sort(), [...toolsForRole('worker')].sort());
   });
+
+  it('审批桥、收件箱决定服务、回合关联必须三件成套，缺一件启动即报错', () => {
+    const gate = createApprovalGate({
+      policy: 'required',
+      service: approvals,
+      capabilitiesOf: () => ({ perOperationApproval: true }),
+      permissionMode: 'default',
+      serverName: 'coagenthub',
+    });
+    assert.throws(
+      () =>
+        createApiServer({
+          eventLog: env.eventLog,
+          version: 'test',
+          auth: TEST_AUTH,
+          taskService: env.taskService,
+          projectService: env.projectService,
+          spaceService: env.spaceService,
+          teamService: env.teamService,
+          lifecycle: env.lifecycle,
+          agentStore: env.agentStore,
+          approvalGate: gate,
+          turnCorrelationFor: () => null,
+        }),
+      /approvalService|审批/,
+    );
+  });
 });
 
 describe('逐操作审批：批准 / 拒绝的完整链路（15 号票）', () => {
+  it('真 MCP 审批沿当前回合关联到会话，但不挂 taskId 以免被任务 Inbox 清理', async () => {
+    approvalCorrelation = {
+      messageSeq: 42,
+      taskId: 'tsk_source',
+      conversationId: 'cnv_source',
+    };
+    const client = await connect();
+    const call = client.callTool({
+      name: APPROVAL_TOOL_NAME,
+      arguments: {
+        tool_name: 'Bash',
+        input: { command: 'git push --force-with-lease' },
+        tool_use_id: 'toolu_correlated',
+      },
+    });
+
+    const item = await waitForApprovalItem();
+    assert.equal(item.conversationId, 'cnv_source');
+    assert.equal(item.taskId, null, '审批事件不能进入任务待办的批量 resolve 范围');
+    assert.equal(item.payload.sourceTaskId, 'tsk_source');
+    assert.equal(item.payload.sourceMessageSeq, 42);
+
+    await rest(`/api/inbox/${item.id}/reject`, { reason: '先不要推送' });
+    assert.equal(decisionOf(await call).behavior, 'deny');
+
+    const events = await env.eventLog.query({ conversationId: 'cnv_source', limit: 200 });
+    const requested = events.find((event) => event.type === APPROVAL_EVENT_TYPES.requested)!;
+    const decided = events.find((event) => event.type === APPROVAL_EVENT_TYPES.decided)!;
+    assert.ok(requested);
+    assert.ok(decided);
+    assert.equal(decided.taskId, null);
+    assert.equal(decided.payload.sourceTaskId, 'tsk_source');
+    assert.equal(decided.payload.sourceMessageSeq, 42);
+    assert.equal(decided.payload.outcome, 'rejected');
+  });
+
   /**
    * 票面第 4 条那条完整链路。**必须并发**：审批桥的语义就是"挂起等人"，
    * 顺序执行的写法（先调工具再去批）会永远卡住——这条测试要是能顺序写出来，
@@ -218,6 +287,38 @@ describe('逐操作审批：批准 / 拒绝的完整链路（15 号票）', () =
     assert.notEqual((await call as any).isError, true);
   });
 
+  it('竞态中已有相反权威结论时，REST outcome 与文案都必须忠于该结论', async () => {
+    const client = await connect();
+    const call = client.callTool({
+      name: APPROVAL_TOOL_NAME,
+      arguments: { tool_name: 'Bash', input: { command: 'git push --force' } },
+    });
+    const item = await waitForApprovalItem();
+
+    // 模拟另一个已读到同一条审批的决定者抢先落下 approved。本服务仍持有在途等待者，
+    // 随后收到 reject 时必须复用幂等键下的首个结论，不能用这次请求的动词写文案。
+    const competing = new ApprovalService({ eventLog: env.eventLog, timeoutMs: 60_000 });
+    try {
+      const first = await competing.decideByInboxRef(item.id, {
+        outcome: 'approved',
+        actor: 'human',
+        note: '抢先放行',
+      });
+      assert.equal(first?.outcome, 'approved');
+
+      const response = await rest(`/api/inbox/${item.id}/reject`, { reason: '后到的拒绝' });
+      const toolDecision = decisionOf(await call);
+      assert.equal(response.status, 200);
+      assert.equal(response.json.outcome, 'approved');
+      assert.equal(response.json.stale, false, '原 MCP 请求仍在本服务等待该权威结论');
+      assert.match(String(response.json.message), /已放行/);
+      assert.doesNotMatch(String(response.json.message), /已拒绝/);
+      assert.equal(toolDecision.behavior, 'allow');
+    } finally {
+      await competing.shutdown().catch(() => undefined);
+    }
+  });
+
   it('同一次工具调用重试两次，收件箱里只有一条待办，两次都拿到同一个结论', async () => {
     const client = await connect();
     const args = {
@@ -239,6 +340,333 @@ describe('逐操作审批：批准 / 拒绝的完整链路（15 号票）', () =
     // 两个等待者都要收到答复；漏掉一个的话那次调用会一直挂到超时
     assert.equal(decisionOf(await first).behavior, 'deny');
     assert.equal(decisionOf(await second).behavior, 'deny');
+  });
+
+  it('同一次工具调用在已有结论后重试，立即复用历史结论且不生成幽灵 pending', async () => {
+    const client = await connect();
+    const args = {
+      tool_name: 'Bash',
+      input: { command: 'git push --force-with-lease' },
+      tool_use_id: 'toolu_retry_after_decision',
+    };
+
+    const first = client.callTool({ name: APPROVAL_TOOL_NAME, arguments: args });
+    const item = await waitForApprovalItem();
+    await rest(`/api/inbox/${item.id}/reject`, { reason: '这个决定要稳定复用' });
+    assert.equal(decisionOf(await first).behavior, 'deny');
+
+    const replay = await Promise.race([
+      client.callTool({ name: APPROVAL_TOOL_NAME, arguments: args }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('已决定审批的幂等重试不应再次挂起')), 1_000),
+      ),
+    ]);
+    const replayedDecision = decisionOf(replay);
+    assert.equal(replayedDecision.behavior, 'deny');
+    assert.match(String(replayedDecision.message), /这个决定要稳定复用/);
+    assert.equal(approvals.pendingCount(), 0, '历史决定不能重新制造一个收件箱不可见的 pending');
+
+    const events = await env.eventLog.query({ limit: 200 });
+    assert.equal(
+      events.filter((event) => event.type === APPROVAL_EVENT_TYPES.requested).length,
+      1,
+      '请求事件仍应保持幂等',
+    );
+    assert.equal(
+      events.filter((event) => event.type === APPROVAL_EVENT_TYPES.decided).length,
+      1,
+      '重放历史决定不能追加第二条决定事件',
+    );
+  });
+
+  it('幂等重试与决定落库竞态时仍只复用该决定，不留下无可见 pending', async () => {
+    let releaseDecision!: () => void;
+    let decisionInsertStarted!: () => void;
+    const decisionGate = new Promise<void>((resolve) => {
+      releaseDecision = resolve;
+    });
+    const decisionStarted = new Promise<void>((resolve) => {
+      decisionInsertStarted = resolve;
+    });
+    let gateUsed = false;
+    const gatedDb: Queryable = {
+      async query<R = any>(sql: string, params?: readonly unknown[]): Promise<{ rows: R[] }> {
+        if (
+          !gateUsed &&
+          sql.includes('INSERT INTO events') &&
+          params?.[2] === APPROVAL_EVENT_TYPES.decided
+        ) {
+          gateUsed = true;
+          decisionInsertStarted();
+          await decisionGate;
+        }
+        return env.testDb.db.query<R>(sql, params);
+      },
+    };
+    const eventLog = new EventLog(gatedDb);
+    const racingApprovals = new ApprovalService({ eventLog, timeoutMs: 60_000 });
+    const input = {
+      agent: {
+        id: worker.id,
+        name: worker.name,
+        teamId: null,
+        projectId: null,
+      },
+      toolName: 'Bash',
+      toolInput: { command: 'git push --force-with-lease' },
+      toolUseId: 'toolu_retry_during_decision',
+      conversationId: 'cnv_decision_race',
+      sourceMessageSeq: 303,
+    };
+
+    try {
+      const first = racingApprovals.request(input);
+      let requested = (await eventLog.query({ types: [APPROVAL_EVENT_TYPES.requested] }))[0];
+      const deadline = Date.now() + 5_000;
+      while (requested === undefined && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        requested = (await eventLog.query({ types: [APPROVAL_EVENT_TYPES.requested] }))[0];
+      }
+      assert.ok(requested, '首个审批请求必须先落库');
+
+      const deciding = racingApprovals.decideByInboxRef(requested.id, {
+        outcome: 'rejected',
+        actor: 'human',
+        note: '竞态中也只能复用这个拒绝',
+      });
+      await decisionStarted;
+
+      const retry = racingApprovals.request(input);
+      // 让重试走过“请求事件幂等命中 → 查决定/登记等待者”的路径，再放开决定落库。
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      releaseDecision();
+      await deciding;
+      assert.equal((await first).outcome, 'rejected');
+
+      const replay = await Promise.race([
+        retry,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('决定竞态产生了无人能处理的 pending')), 1_000),
+        ),
+      ]);
+      assert.deepEqual(replay, {
+        outcome: 'rejected',
+        note: '竞态中也只能复用这个拒绝',
+        itemId: requested.id,
+      });
+      assert.equal(racingApprovals.pendingCount(), 0);
+    } finally {
+      releaseDecision();
+      await racingApprovals.shutdown().catch(() => undefined);
+    }
+  });
+
+  it('请求已落库但 pending 尚未登记时提前决定，决定仍继承请求的会话与来源关联', async () => {
+    let releaseRequested!: () => void;
+    let requestedPersisted!: () => void;
+    const requestedGate = new Promise<void>((resolve) => {
+      releaseRequested = resolve;
+    });
+    const persisted = new Promise<void>((resolve) => {
+      requestedPersisted = resolve;
+    });
+    let gateUsed = false;
+    const gatedDb: Queryable = {
+      async query<R = any>(sql: string, params?: readonly unknown[]): Promise<{ rows: R[] }> {
+        const result = await env.testDb.db.query<R>(sql, params);
+        if (
+          !gateUsed &&
+          sql.includes('INSERT INTO events') &&
+          params?.[2] === APPROVAL_EVENT_TYPES.requested
+        ) {
+          gateUsed = true;
+          requestedPersisted();
+          await requestedGate;
+        }
+        return result;
+      },
+    };
+    const eventLog = new EventLog(gatedDb);
+    const racingApprovals = new ApprovalService({ eventLog, timeoutMs: 60_000 });
+    const input = {
+      agent: {
+        id: worker.id,
+        name: worker.name,
+        teamId: 'team_approval_history',
+        projectId: 'prj_approval_history',
+      },
+      toolName: 'Bash',
+      toolInput: { command: 'git push --force-with-lease' },
+      toolUseId: 'toolu_decided_before_pending',
+      conversationId: 'cnv_decided_before_pending',
+      sourceTaskId: 'tsk_decided_before_pending',
+      sourceMessageSeq: 404,
+    };
+
+    try {
+      const request = racingApprovals.request(input);
+      await persisted;
+      const [requested] = await eventLog.query({ types: [APPROVAL_EVENT_TYPES.requested] });
+      assert.ok(requested, '请求事件必须已经可供 Inbox 决定');
+
+      const decided = await racingApprovals.decideByInboxRef(requested.id, {
+        outcome: 'rejected',
+        actor: 'human',
+        note: '在 pending 登记前拒绝',
+      });
+      assert.equal(decided?.stale, true, '此刻确实还没有内存等待者');
+
+      releaseRequested();
+      assert.deepEqual(await request, {
+        outcome: 'rejected',
+        note: '在 pending 登记前拒绝',
+        itemId: requested.id,
+      });
+      assert.equal(racingApprovals.pendingCount(), 0);
+
+      const [decisionEvent] = await eventLog.query({
+        types: [APPROVAL_EVENT_TYPES.decided],
+      });
+      assert.ok(decisionEvent);
+      assert.equal(decisionEvent.agentId, worker.id);
+      assert.equal(decisionEvent.teamId, input.agent.teamId);
+      assert.equal(decisionEvent.projectId, input.agent.projectId);
+      assert.equal(decisionEvent.conversationId, input.conversationId);
+      assert.equal(decisionEvent.payload.agentName, worker.name);
+      assert.equal(decisionEvent.payload.toolName, input.toolName);
+      assert.equal(decisionEvent.payload.sourceTaskId, input.sourceTaskId);
+      assert.equal(decisionEvent.payload.sourceMessageSeq, input.sourceMessageSeq);
+    } finally {
+      releaseRequested();
+      await racingApprovals.shutdown().catch(() => undefined);
+    }
+  });
+
+  it('shutdown 等待正在 admission 的请求完成登记，并把它按 kernel_shutdown 收口', async () => {
+    let releaseRequested!: () => void;
+    let requestedPersisted!: () => void;
+    const requestedGate = new Promise<void>((resolve) => {
+      releaseRequested = resolve;
+    });
+    const persisted = new Promise<void>((resolve) => {
+      requestedPersisted = resolve;
+    });
+    let gateUsed = false;
+    const gatedDb: Queryable = {
+      async query<R = any>(sql: string, params?: readonly unknown[]): Promise<{ rows: R[] }> {
+        const result = await env.testDb.db.query<R>(sql, params);
+        if (
+          !gateUsed &&
+          sql.includes('INSERT INTO events') &&
+          params?.[2] === APPROVAL_EVENT_TYPES.requested
+        ) {
+          gateUsed = true;
+          requestedPersisted();
+          await requestedGate;
+        }
+        return result;
+      },
+    };
+    const eventLog = new EventLog(gatedDb);
+    const racingApprovals = new ApprovalService({ eventLog, timeoutMs: 60_000 });
+    let shutdownFinished = false;
+
+    try {
+      const request = racingApprovals.request({
+        agent: {
+          id: worker.id,
+          name: worker.name,
+          teamId: null,
+          projectId: null,
+        },
+        toolName: 'Bash',
+        toolInput: { command: 'git push' },
+        toolUseId: 'toolu_shutdown_during_admission',
+        conversationId: 'cnv_shutdown_during_admission',
+        sourceTaskId: 'tsk_shutdown_during_admission',
+        sourceMessageSeq: 505,
+      });
+      await persisted;
+
+      const shuttingDown = racingApprovals.shutdown().then(() => {
+        shutdownFinished = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const finishedBeforeAdmission = shutdownFinished;
+
+      releaseRequested();
+      const result = await Promise.race([
+        request,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('shutdown 漏掉 admission，留下了永不收口的 pending')), 1_000),
+        ),
+      ]);
+      await shuttingDown;
+
+      assert.equal(
+        finishedBeforeAdmission,
+        false,
+        'shutdown 必须等待已开始的请求 setup，不能只快照空 pending',
+      );
+      assert.deepEqual(result, {
+        outcome: 'kernel_shutdown',
+        note: '内核停机，这条审批没有等到人的结论，按拒绝收口。重启后可以让 Agent 重新尝试这一步。',
+        itemId: result.itemId,
+      });
+      assert.equal(racingApprovals.pendingCount(), 0);
+      const [decision] = await eventLog.query({ types: [APPROVAL_EVENT_TYPES.decided] });
+      assert.equal(decision?.payload.outcome, 'kernel_shutdown');
+    } finally {
+      releaseRequested();
+      await racingApprovals.shutdown().catch(() => undefined);
+    }
+  });
+
+  it('不同会话复用同一个 tool_use_id 不会串审批，两个决定各自只放行自己的调用', async () => {
+    const client = await connect();
+    const args = {
+      tool_name: 'Bash',
+      input: { command: 'git push' },
+      tool_use_id: 'toolu_reused_by_vendor',
+    };
+
+    approvalCorrelation = {
+      messageSeq: 101,
+      taskId: 'tsk_a',
+      conversationId: 'cnv_a',
+    };
+    const first = client.callTool({ name: APPROVAL_TOOL_NAME, arguments: args });
+    const firstItem = await waitForApprovalItem();
+
+    approvalCorrelation = {
+      messageSeq: 202,
+      taskId: 'tsk_b',
+      conversationId: 'cnv_b',
+    };
+    const second = client.callTool({ name: APPROVAL_TOOL_NAME, arguments: args });
+
+    let approvalItems: any[] = [];
+    const deadline = Date.now() + 5_000;
+    while (approvalItems.length < 2 && Date.now() < deadline) {
+      const inbox: any = await (
+        await fetch(`${baseUrl}/api/inbox`, { headers: AUTH_HEADER })
+      ).json();
+      approvalItems = inbox.items.filter(
+        (item: any) => item.type === APPROVAL_EVENT_TYPES.requested,
+      );
+      if (approvalItems.length < 2) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(approvalItems.length, 2, '跨会话的两次调用必须各有自己的审批条目');
+
+    const secondItem = approvalItems.find((item) => item.id !== firstItem.id);
+    assert.ok(secondItem);
+    assert.equal(firstItem.conversationId, 'cnv_a');
+    assert.equal(secondItem.conversationId, 'cnv_b');
+
+    await rest(`/api/inbox/${firstItem.id}/reject`, { reason: 'A 不放行' });
+    await rest(`/api/inbox/${secondItem.id}/approve`, { note: 'B 可以' });
+    assert.equal(decisionOf(await first).behavior, 'deny');
+    assert.equal(decisionOf(await second).behavior, 'allow');
   });
 });
 
@@ -280,6 +708,95 @@ describe('逐操作审批：没人处理时的两种收口（15 号票）', () =
     assert.equal(decision.behavior, 'deny');
     assert.match(String(decision.message), /停机/);
     assert.match(String(decision.message), /不要重试/);
+  });
+
+  it('停机决定审计落库失败时仍拒绝收口，且不伪造持久化成功', async () => {
+    const auditFailure = new Error('注入：停机决定事件写入失败');
+    let failedDecisionAppend = false;
+    const failingDb: Queryable = {
+      async query<R = any>(sql: string, params?: readonly unknown[]): Promise<{ rows: R[] }> {
+        if (
+          !failedDecisionAppend &&
+          sql.includes('INSERT INTO events') &&
+          params?.[2] === APPROVAL_EVENT_TYPES.decided
+        ) {
+          failedDecisionAppend = true;
+          throw auditFailure;
+        }
+        return env.testDb.db.query<R>(sql, params);
+      },
+    };
+    const eventLog = new EventLog(failingDb);
+    const reportedErrors: unknown[] = [];
+    const failingApprovals = new ApprovalService({
+      eventLog,
+      timeoutMs: 150,
+      onError: (error) => reportedErrors.push(error),
+    });
+    const gate = createApprovalGate({
+      policy: 'required',
+      service: failingApprovals,
+      capabilitiesOf: (vendor) => ({ perOperationApproval: vendor === 'claude-code' }),
+      permissionMode: 'default',
+      serverName: 'coagenthub',
+    });
+    const failingApi = createApiServer({
+      eventLog,
+      version: 'test',
+      auth: TEST_AUTH,
+      taskService: env.taskService,
+      projectService: env.projectService,
+      spaceService: env.spaceService,
+      teamService: env.teamService,
+      lifecycle: env.lifecycle,
+      agentStore: env.agentStore,
+      approvalGate: gate,
+      approvalService: failingApprovals,
+      turnCorrelationFor: () => null,
+    });
+    const address = await failingApi.listen({ host: '127.0.0.1', port: 0 });
+    const client = new Client({ name: 'coagenthub-test-audit-failure', version: '0.0.0' });
+
+    try {
+      await client.connect(
+        new StreamableHTTPClientTransport(
+          new URL(`http://127.0.0.1:${address.port}/mcp/${worker.token}`),
+        ),
+      );
+      const call = client.callTool({
+        name: APPROVAL_TOOL_NAME,
+        arguments: { tool_name: 'Bash', input: { command: 'sleep 1' } },
+      });
+      const deadline = Date.now() + 5_000;
+      while (failingApprovals.pendingCount() === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(failingApprovals.pendingCount(), 1, '前置条件：MCP 请求已挂进审批等待');
+
+      await failingApprovals.shutdown();
+      const decision = decisionOf(
+        await Promise.race([
+          call,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('审计落库失败后 MCP 请求未被停机拒绝收口')), 1_000),
+          ),
+        ]),
+      );
+      assert.equal(decision.behavior, 'deny');
+      assert.match(String(decision.message), /停机/);
+      assert.equal(failingApprovals.pendingCount(), 0, '失败的审计写入不能留下 pending');
+      assert.deepEqual(reportedErrors, [auditFailure], '审计写入失败必须通过 onError 暴露');
+
+      // 等超过原定时器：若 shutdown 只删 pending 却没 clearTimeout，它会偷写一条 timeout 决定。
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const decisions = await eventLog.query({ types: [APPROVAL_EVENT_TYPES.decided] });
+      assert.equal(decisions.length, 0, '内存拒绝收口不能装作决定已落库');
+      assert.deepEqual(reportedErrors, [auditFailure], '定时器必须随停机收口一起清理');
+    } finally {
+      await client.close().catch(() => undefined);
+      await failingApprovals.shutdown().catch(() => undefined);
+      await failingApi.close();
+    }
   });
 
   it('对一条已经没人在等的审批点放行，如实说"这不会让操作继续"', async () => {

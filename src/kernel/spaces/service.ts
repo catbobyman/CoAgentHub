@@ -216,6 +216,17 @@ export class CollaborationSpaceService {
     return teamId ? [canonical, { type: 'team', id: teamId }] : [canonical];
   }
 
+  /**
+   * 查询侧的规范身份集合。线程历史门禁也必须复用这一条规则，否则一个 Agent
+   * 通过 `team:<name>` 进入空间时能收消息，team 成员行移除后却会被历史拒之门外。
+   *
+   * 团队历史的 v1 口径是 Agent 记录上的 `teamId`：实例化后的 Agent 归属稳定，
+   * 团队模板文件后来增删成员不会追溯改写既有 Agent 记录。
+   */
+  identitiesForMember(member: SpaceMemberRef): Promise<SpaceMemberRef[]> {
+    return this.identitiesOf(member);
+  }
+
   /** 成员枚举，keyset 分页。**没有"取全部"的对外接口**——理由见 SpaceStore 类注释。 */
   listMembers(
     spaceId: string,
@@ -676,6 +687,234 @@ export class CollaborationSpaceService {
     });
   }
 
+  /**
+   * 任务从 unassigned 首次进入 assigned 时，把执行者写入 derived task_thread。
+   * 返回 false 表示该 Agent 已因派单方身份在成员表里，调用方回滚时不得误删它。
+   */
+  async attachTaskAssignee(input: {
+    taskId: string;
+    agentId: string;
+    reason: string;
+  }): Promise<boolean> {
+    const space = await this.spaces.requireBySubject('task', input.taskId);
+    if (space.kind !== 'task_thread') {
+      throw new CoagentError('conflict', `任务 ${input.taskId} 的协作空间不是 task_thread`, {
+        details: { taskId: input.taskId, spaceId: space.id, kind: space.kind },
+      });
+    }
+    return this.withSpaceLock(space.id, async () => {
+      const member = await this.validateMember({ type: 'agent', id: input.agentId });
+      const added = await this.spaces.addMember(space.id, member, ACTOR_KERNEL);
+      if (!added) return false;
+      try {
+        const memberCount = await this.spaces.countMembers(space.id);
+        await this.options.eventLog.append({
+          type: SPACE_EVENT_TYPES.memberAdded,
+          actor: ACTOR_KERNEL,
+          ...this.correlationOf(space),
+          agentId: member.id,
+          payload: {
+            spaceId: space.id,
+            spaceTitle: space.title,
+            member: formatMemberRef(member),
+            memberType: member.type,
+            addedBy: ACTOR_KERNEL,
+            note: input.reason,
+            memberCount,
+          },
+        });
+        await this.syncProjections(space, ACTOR_KERNEL);
+        return true;
+      } catch (error) {
+        await this.spaces.removeMember(space.id, member).catch(() => undefined);
+        throw error;
+      }
+    });
+  }
+
+  /** 仅供 TaskService 的 assign 补偿路径使用；普通调用方仍不能编辑 derived 成员。 */
+  async detachTaskAssigneeForRollback(input: {
+    taskId: string;
+    agentId: string;
+    reason: string;
+  }): Promise<void> {
+    const space = await this.spaces.requireBySubject('task', input.taskId);
+    if (space.kind !== 'task_thread') {
+      throw new CoagentError('conflict', `任务 ${input.taskId} 的协作空间不是 task_thread`, {
+        details: { taskId: input.taskId, spaceId: space.id, kind: space.kind },
+      });
+    }
+    await this.withSpaceLock(space.id, async () => {
+      const member: SpaceMemberRef = { type: 'agent', id: input.agentId };
+      const removed = await this.spaces.removeMember(space.id, member);
+      if (!removed) return;
+      try {
+        const memberCount = await this.spaces.countMembers(space.id);
+        await this.options.eventLog.append({
+          type: SPACE_EVENT_TYPES.memberRemoved,
+          actor: ACTOR_KERNEL,
+          ...this.correlationOf(space),
+          agentId: member.id,
+          payload: {
+            spaceId: space.id,
+            spaceTitle: space.title,
+            member: formatMemberRef(member),
+            memberType: member.type,
+            removedBy: ACTOR_KERNEL,
+            note: input.reason,
+            memberCount,
+          },
+        });
+        await this.syncProjections(space, ACTOR_KERNEL);
+      } catch (error) {
+        try {
+          await this.spaces.addMember(space.id, member, ACTOR_KERNEL);
+          await this.syncProjections(space, ACTOR_KERNEL);
+        } catch (rollbackError) {
+          throw new CoagentError(
+            'internal',
+            `任务 ${input.taskId} 的执行者移除失败，且成员恢复也失败：` +
+              `${error instanceof Error ? error.message : String(error)}；` +
+              `补偿：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+            {
+              details: {
+                taskId: input.taskId,
+                spaceId: space.id,
+                agentId: member.id,
+                cause: error instanceof Error ? error.message : String(error),
+                rollbackError:
+                  rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+              },
+              cause: rollbackError,
+            },
+          );
+        }
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * 任务域改派时替换 task_thread 的承接方。
+   *
+   * 这是 derived 成员表唯一允许的后续写入口，刻意不复用通用 add/remove：
+   * 外部调用方仍然不能手工编辑任务线程；只有任务状态与 assignee 已受控迁移后，
+   * TaskService 才会调用这条窄 seam 同步权威事实。
+   */
+  async replaceTaskAssignee(input: {
+    taskId: string;
+    previousAgentId: string;
+    nextAgentId: string;
+    reason: string;
+  }): Promise<SpaceRecord> {
+    const space = await this.spaces.requireBySubject('task', input.taskId);
+    if (space.kind !== 'task_thread') {
+      throw new CoagentError('conflict', `任务 ${input.taskId} 的协作空间不是 task_thread`, {
+        details: { taskId: input.taskId, spaceId: space.id, kind: space.kind },
+      });
+    }
+
+    return this.withSpaceLock(space.id, async () => {
+      const previous: SpaceMemberRef = { type: 'agent', id: input.previousAgentId };
+      const next = await this.validateMember({ type: 'agent', id: input.nextAgentId });
+      const existingPrevious = await this.spaces.findMember(space.id, previous);
+      if (existingPrevious === null) {
+        throw new CoagentError(
+          'conflict',
+          `任务 ${input.taskId} 的线程成员里没有旧执行者 ${input.previousAgentId}，无法安全改派。`,
+          { details: { taskId: input.taskId, spaceId: space.id, previousAgentId: input.previousAgentId } },
+        );
+      }
+
+      // 先加后删：进程若在两步之间退出，最多暂时两人可见，不会让任务线程无人可见。
+      const added = await this.spaces.addMember(space.id, next, ACTOR_KERNEL);
+      const removed = await this.spaces.removeMember(space.id, previous);
+      if (!removed) {
+        if (added) await this.spaces.removeMember(space.id, next).catch(() => undefined);
+        throw new CoagentError('conflict', `任务 ${input.taskId} 的旧执行者成员刚被并发移除，改派已放弃。`, {
+          details: { taskId: input.taskId, spaceId: space.id, previousAgentId: input.previousAgentId },
+        });
+      }
+
+      try {
+        const memberCount = await this.spaces.countMembers(space.id);
+        await this.options.eventLog.append({
+          type: SPACE_EVENT_TYPES.memberRemoved,
+          actor: ACTOR_KERNEL,
+          ...this.correlationOf(space),
+          agentId: previous.id,
+          payload: {
+            spaceId: space.id,
+            spaceTitle: space.title,
+            member: formatMemberRef(previous),
+            memberType: previous.type,
+            removedBy: ACTOR_KERNEL,
+            note: input.reason,
+            memberCount,
+          },
+        });
+        if (added) {
+          await this.options.eventLog.append({
+            type: SPACE_EVENT_TYPES.memberAdded,
+            actor: ACTOR_KERNEL,
+            ...this.correlationOf(space),
+            agentId: next.id,
+            payload: {
+              spaceId: space.id,
+              spaceTitle: space.title,
+              member: formatMemberRef(next),
+              memberType: next.type,
+              addedBy: ACTOR_KERNEL,
+              note: input.reason,
+              memberCount,
+            },
+          });
+        }
+        await this.syncProjections(space, ACTOR_KERNEL);
+        return space;
+      } catch (error) {
+        // 成员替换是本方法自己的小事务；不能让上层猜 add/remove 做到了哪一步。
+        try {
+          await this.spaces.addMember(space.id, previous, ACTOR_KERNEL);
+          if (added) await this.spaces.removeMember(space.id, next);
+          await this.syncProjections(space, ACTOR_KERNEL);
+        } catch (rollbackError) {
+          throw new CoagentError(
+            'internal',
+            `任务 ${input.taskId} 改派失败，且协作空间成员补偿也失败。`,
+            {
+              details: {
+                taskId: input.taskId,
+                spaceId: space.id,
+                previousAgentId: previous.id,
+                nextAgentId: next.id,
+                cause: error instanceof Error ? error.message : String(error),
+                rollbackError:
+                  rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+              },
+              cause: rollbackError,
+            },
+          );
+        }
+        await this.options.eventLog
+          .append({
+            type: SPACE_EVENT_TYPES.memberReplacementRolledBack,
+            actor: ACTOR_KERNEL,
+            ...this.correlationOf(space),
+            payload: {
+              spaceId: space.id,
+              taskId: input.taskId,
+              previousAgentId: previous.id,
+              nextAgentId: next.id,
+              reason: error instanceof Error ? error.message : String(error),
+            },
+          })
+          .catch((auditError) => this.options.onError?.(auditError));
+        throw error;
+      }
+    });
+  }
+
   /** 移除一个成员。分权与 {@link addMember} 完全一致。 */
   async removeMember(input: {
     spaceRef: string;
@@ -815,22 +1054,51 @@ export class CollaborationSpaceService {
         { details: { spaceId: space.id, expected: space.status, actual: current.status, trigger } },
       );
     }
-    await this.options.eventLog.append({
-      type: SPACE_EVENT_TYPES.statusChanged,
-      actor: options.actor,
-      ...this.correlationOf(updated),
-      payload: {
-        spaceId: updated.id,
-        spaceTitle: updated.title,
-        from: space.status,
-        to,
-        trigger,
-        label: spaceTransitionLabel(trigger),
-        note: options.note,
-        // 是"因为任务做完了"还是"有人手工冻的"，事后一定会被问到
-        driver: options.driver,
-      },
-    });
+    try {
+      await this.options.eventLog.append({
+        type: SPACE_EVENT_TYPES.statusChanged,
+        actor: options.actor,
+        ...this.correlationOf(updated),
+        payload: {
+          spaceId: updated.id,
+          spaceTitle: updated.title,
+          from: space.status,
+          to,
+          trigger,
+          label: spaceTransitionLabel(trigger),
+          note: options.note,
+          // 是"因为任务做完了"还是"有人手工冻的"，事后一定会被问到
+          driver: options.driver,
+        },
+      });
+    } catch (eventError) {
+      try {
+        const restored = await this.spaces.restoreTransition(space, updated);
+        if (restored === null) throw new Error('空间行已被再次修改，条件恢复未命中');
+      } catch (compensationError) {
+        const eventReason = eventError instanceof Error ? eventError.message : String(eventError);
+        const compensationReason =
+          compensationError instanceof Error ? compensationError.message : String(compensationError);
+        throw new CoagentError(
+          'internal',
+          `协作空间 ${space.id} 的 ${trigger} 状态事件写入失败，且旧状态补偿也失败：` +
+            `${eventReason}；补偿：${compensationReason}`,
+          {
+            details: {
+              spaceId: space.id,
+              trigger,
+              eventError: eventReason,
+              compensationError: compensationReason,
+              // 上层任务 saga 据此保留新任务状态，避免两个权威各退一半。
+              spaceCompensationFailed: true,
+              retainedSpaceStatus: updated.status,
+            },
+            cause: compensationError,
+          },
+        );
+      }
+      throw eventError;
+    }
     return updated;
   }
 

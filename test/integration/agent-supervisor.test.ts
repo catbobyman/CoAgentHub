@@ -38,6 +38,8 @@ interface Behavior {
   emitToolUse?: boolean;
   emitRateLimit?: 'retry' | 'exhausted';
   ignoreStdinEnd?: boolean;
+  turnDelayMs?: number;
+  turnDelayMsByTurn?: Record<string, number>;
 }
 
 async function makeSupervisor(behavior: Behavior = {}, overrides: Record<string, unknown> = {}) {
@@ -183,6 +185,92 @@ describe('Agent 监督者：创建与对话', () => {
     const text = mine.find((e) => e.type === AGENT_EVENT_TYPES.messageText)!;
     assert.match(String(text.payload.text), /你好/);
     assert.equal(text.actor, `agent:${agent.id}`, 'Agent 说的话 actor 必须是它自己');
+  });
+
+  it('回合关联固定在真正执行的消息上，排队消息不能提前覆盖', async () => {
+    supervisor = await makeSupervisor({ turnDelayMs: 700 });
+    const agent = await createAgent();
+
+    await supervisor.send(agent.id, {
+      text: '处理 A',
+      taskId: 'tsk_a',
+      conversationId: 'cnv_a',
+    });
+    const correlationA = supervisor.currentTurnCorrelation(agent.id);
+    assert.ok(correlationA !== null && correlationA.messageSeq > 0);
+    assert.equal(correlationA.taskId, 'tsk_a');
+    assert.equal(correlationA.conversationId, 'cnv_a');
+
+    await supervisor.send(agent.id, {
+      text: '处理 B',
+      taskId: 'tsk_b',
+      conversationId: 'cnv_b',
+    });
+    assert.equal(
+      supervisor.currentTurnCorrelation(agent.id)?.conversationId,
+      'cnv_a',
+      'B 仍在队列里时，审批必须继续归到正在执行的 A 回合',
+    );
+
+    const deadline = Date.now() + 5_000;
+    while (
+      supervisor.currentTurnCorrelation(agent.id)?.conversationId !== 'cnv_b' &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const correlationB = supervisor.currentTurnCorrelation(agent.id);
+    assert.ok(correlationB !== null && correlationB.messageSeq > correlationA.messageSeq);
+    assert.equal(correlationB.taskId, 'tsk_b');
+    assert.equal(correlationB.conversationId, 'cnv_b');
+
+    await waitForEvents(
+      (events) =>
+        events.filter((event) => event.type === AGENT_EVENT_TYPES.turnEnded).length >= 2,
+      '两个回合都结束',
+    );
+    assert.equal(supervisor.currentTurnCorrelation(agent.id), null);
+  });
+
+  it('--interrupt 在旧回合结束前仍关联旧消息，旧 turn_end 再把关联原子交给新回合', async () => {
+    supervisor = await makeSupervisor({
+      turnDelayMsByTurn: { '1': 150, '2': 900 },
+    });
+    const agent = await createAgent();
+
+    await supervisor.send(agent.id, {
+      text: '处理 A',
+      taskId: 'tsk_interrupt_a',
+      conversationId: 'cnv_interrupt_a',
+    });
+    await supervisor.send(agent.id, {
+      text: '立即改做 B',
+      taskId: 'tsk_interrupt_b',
+      conversationId: 'cnv_interrupt_b',
+      interrupt: true,
+    });
+
+    assert.equal(
+      supervisor.currentTurnCorrelation(agent.id)?.conversationId,
+      'cnv_interrupt_a',
+      'A 尚未发出 turn_end 时，它的迟到审批不能错挂到 B',
+    );
+
+    await waitForEvents(
+      (events) => events.filter((event) => event.type === AGENT_EVENT_TYPES.turnEnded).length >= 1,
+      '被打断的 A 回合结束',
+    );
+    assert.equal(
+      supervisor.currentTurnCorrelation(agent.id)?.conversationId,
+      'cnv_interrupt_b',
+      'A 的 turn_end 应把关联交给 B，而不是把 B 清成 null',
+    );
+
+    await waitForEvents(
+      (events) => events.filter((event) => event.type === AGENT_EVENT_TYPES.turnEnded).length >= 2,
+      'B 回合结束',
+    );
+    assert.equal(supervisor.currentTurnCorrelation(agent.id), null);
   });
 
   it('额度事件落库为可辨识的类型（11 号票据此冻结厂商池）', async () => {

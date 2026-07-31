@@ -10,6 +10,7 @@ import { cliEnv } from '../helpers/cli-env.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
 import { daemonFetch } from '../helpers/api-auth.js';
+import { ERROR_EXIT_CODE } from '../../src/shared/errors.js';
 
 /**
  * SPEC §14 的完整流程，全程经 CLI：
@@ -189,8 +190,9 @@ describe('Manager 全链路 (SPEC §14)', () => {
     assert.equal(started.task, null, '澄清阶段不该有任务');
     assert.match(started.conversation.id, /^cnv_/);
 
-    const tasksNow = await api<{ count: number }>('/api/tasks');
-    assert.equal(tasksNow.count, 0, '此刻库里不该有任何任务');
+    const tasksNow = await api<{ tasks: unknown[]; nextCursor: string | null }>('/api/tasks');
+    assert.deepEqual(tasksNow.tasks, [], '此刻库里不该有任何任务');
+    assert.equal(tasksNow.nextCursor, null, '空任务页不应声称还有下一页');
 
     // 2. Manager 在人机频道里问了一句
     const question = await until('Manager 的澄清提问', 60_000, async () => {
@@ -252,7 +254,8 @@ describe('Manager 全链路 (SPEC §14)', () => {
       '--timeout',
       '8',
     ]);
-    assert.equal(watched.code, 0, watched.stderr);
+    assert.equal(watched.code, ERROR_EXIT_CODE.timeout, watched.stderr);
+    assert.match(watched.stderr, /等待事件流超时/);
     for (const expected of [/你 → 写一份 X 调研报告/, /Manager → /, /已物化为任务/, /已关单/]) {
       assert.match(watched.stdout, expected, `人机频道时间流缺内容：${watched.stdout}`);
     }

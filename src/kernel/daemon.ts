@@ -33,6 +33,7 @@ import { ensureBuiltinTeams } from './teams/builtin.js';
 import { buildDynamicContext, type DynamicFactSources } from './prompts/collect.js';
 import { buildMcpConfig, type ExtraMcpServer } from './mcp/config.js';
 import { writeDaemonState, clearDaemonState } from './daemon-state.js';
+import { EmergencyService } from './emergency/service.js';
 
 export interface StartKernelOptions {
   config: KernelConfig;
@@ -92,6 +93,8 @@ export interface RunningKernel {
    * 让 REST 面、Manager 的 `spawn_worker`、动态层提示词三处共用同一个入口。
    */
   teamService: TeamAssetService;
+  /** 人类范围急停的统一编排入口。 */
+  emergencyService: EmergencyService;
   /** Manager 单例（SPEC §5）：人机频道的对面，也是派单与总验收的那一层 */
   managerService: ManagerService;
   host: string;
@@ -451,6 +454,14 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       onError: (error) => logger.error('项目服务出错', error),
     });
 
+    const emergencyService = new EmergencyService({
+      eventLog,
+      tasks: taskService,
+      projects: projectService,
+      teams: teamService,
+      agents: supervisor,
+    });
+
     // 三个域都就位了，动态层的事实来源可以填上（在此之前不可能有 Agent 被拉起）
     dynamicSources = { teams: teamService, spaces: spaceService, tasks: taskService };
 
@@ -553,10 +564,12 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       projectService,
       spaceService,
       teamService,
+      emergencyService,
       agentStore,
       managerService,
       approvalGate,
       approvalService,
+      turnCorrelationFor: (agentId) => supervisor.currentTurnCorrelation(agentId),
       statusProviders,
       onError: (error) => logger.error('API 内部错误', error),
       onStopRequest: async () => {
@@ -605,6 +618,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       projectService,
       spaceService,
       teamService,
+      emergencyService,
       managerService,
       host: address.host,
       port: address.port,

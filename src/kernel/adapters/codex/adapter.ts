@@ -4,7 +4,7 @@ import { CoagentError } from '../../../shared/errors.js';
 import { configFilePath } from '../../../shared/paths.js';
 import { approvalRefusalError, decideApprovalTool } from '../approval.js';
 import { createLineSplitter } from '../jsonl.js';
-import { execCli, killProcessTree, resolveExecutable, spawnCli } from '../spawn.js';
+import { execCli, forceKillProcessTree, killProcessTree, resolveExecutable, spawnCli } from '../spawn.js';
 import { MCP_SERVER_NAME } from '../../mcp/config.js';
 import { createCodexNormalizer } from './normalize.js';
 import type {
@@ -714,7 +714,7 @@ class CodexSession implements AgentSession {
    * 所以策略是：给正在跑的回合一小段时间自己跑完，超时就**精确按 pid 杀掉整棵进程树**
    * （见 spawn.ts 的 killProcessTree：只杀这一个 pid 及其子孙，绝不批量杀进程）。
    */
-  async stop(options: { timeoutMs?: number } = {}): Promise<SessionExit> {
+  async stop(options: { timeoutMs?: number; force?: boolean } = {}): Promise<SessionExit> {
     if (this.settled) return this.exited;
     this.stopping = true;
 
@@ -736,6 +736,18 @@ class CodexSession implements AgentSession {
 
     const closed = new Promise<void>((resolve) => child.on('close', () => resolve()));
     const graceMs = options.timeoutMs ?? DEFAULT_STOP_GRACE_MS;
+
+    if (options.force === true) {
+      await forceKillProcessTree(child);
+      if ((await raceWithTimeout(closed, options.timeoutMs ?? KILL_GRACE_MS)) === 'timeout') {
+        throw new CoagentError(
+          'internal',
+          `Agent ${this.agentId} 的进程树在强制终止后仍未退出。`,
+          { details: { agentId: this.agentId, pid: child.pid } },
+        );
+      }
+      return finish();
+    }
 
     if ((await raceWithTimeout(closed, graceMs)) === 'timeout') {
       killProcessTree(child);

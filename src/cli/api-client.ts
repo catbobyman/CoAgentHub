@@ -23,6 +23,8 @@ export interface ApiClient {
    * 读两遍就有两个"读不到怎么办"的分支。
    */
   kernelToken: string;
+  /** 派生一个共享绝对截止时间的客户端；轮询的每次请求只能使用剩余预算。 */
+  withDeadline(deadlineAt: number): ApiClient;
   request<T>(method: string, path: string, body?: unknown): Promise<T>;
   get<T>(path: string): Promise<T>;
   post<T>(path: string, body?: unknown): Promise<T>;
@@ -36,16 +38,29 @@ export interface ApiClientOptions {
   /** 内核本地凭据；由调用方从令牌文件读出（cli/index.ts 的 connectToKernel）。 */
   token: string;
   timeoutMs?: number;
+  /** 命令级绝对截止时间（Unix 毫秒）；与单请求上限取较小者。 */
+  deadlineAt?: number;
 }
 
 export function createApiClient(state: DaemonState, options: ApiClientOptions): ApiClient {
   const baseUrl = `http://${state.host}:${state.port}`;
-  const timeoutMs = options.timeoutMs ?? 30_000;
+  const requestTimeoutMs = options.timeoutMs ?? 30_000;
 
   const request = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+    const remainingMs =
+      options.deadlineAt === undefined ? requestTimeoutMs : options.deadlineAt - Date.now();
+    const timeoutMs = Math.min(requestTimeoutMs, remainingMs);
+    if (timeoutMs <= 0) {
+      throw new CoagentError(
+        'timeout',
+        `命令总时限已耗尽，未再请求内核：${method} ${path}`,
+        { details: { baseUrl, timeoutMs: 0, method, path, deadlineAt: options.deadlineAt } },
+      );
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let response: Response;
+    let text: string;
     try {
       response = await fetch(`${baseUrl}${path}`, {
         method,
@@ -59,7 +74,17 @@ export function createApiClient(state: DaemonState, options: ApiClientOptions): 
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
+      // fetch 在收到响应头时就会 resolve；body 仍可能永远不结束。
+      // 与 fetch 共用同一个 AbortController，用户的 --timeout 才覆盖完整请求。
+      text = await response.text();
     } catch (error) {
+      if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        throw new CoagentError(
+          'timeout',
+          `请求内核超时（${timeoutMs} 毫秒）：${method} ${path}`,
+          { details: { baseUrl, timeoutMs, method, path }, cause: error },
+        );
+      }
       // 连不上：守护进程刚好停了，或端口被别人占了。给可操作的中文提示而非 fetch 的
       // "TypeError: fetch failed"——这是 01 票"报清晰错误而非堆栈"在客户端侧的对应点。
       throw new CoagentError(
@@ -71,7 +96,6 @@ export function createApiClient(state: DaemonState, options: ApiClientOptions): 
       clearTimeout(timer);
     }
 
-    const text = await response.text();
     if (response.ok) return (text.length > 0 ? JSON.parse(text) : undefined) as T;
 
     let payload: ErrorBody = {};
@@ -90,6 +114,7 @@ export function createApiClient(state: DaemonState, options: ApiClientOptions): 
   return {
     baseUrl,
     kernelToken: options.token,
+    withDeadline: (deadlineAt: number) => createApiClient(state, { ...options, deadlineAt }),
     request,
     get: <T>(path: string) => request<T>('GET', path),
     post: <T>(path: string, body?: unknown) => request<T>('POST', path, body),
