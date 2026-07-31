@@ -83,6 +83,69 @@ describe('POSIX 进程树边界', () => {
       }
     }
   });
+
+  it(
+    '初检后孩子自然退出：进程组 ESRCH 且直接子进程 kill 返回 true 时按成功收口',
+    async () => {
+      // 全部走 fake OS 边界（与 Windows 急停竞态用例同款注入方式）：
+      // 模拟竞态窗口——exitCode 初检之后、进程组信号之前孩子自然退出，此时
+      // 进程组已散（ESRCH），而已死未回收（zombie）的直接子进程 kill 仍返回
+      // true。修复前这里会误报 internal；修复后由 processExists 复核确认进程
+      // 已不存在，按“急停目的已达成”收口。
+      // 说明：kill(2) 的真实行为（ESRCH/zombie 返回 true）在此由注入推导，未在
+      // Windows 上实测真实信号路径；真实 POSIX 行为由上方 POSIX gated 用例覆盖。
+      const zombieView = {
+        pid: 4321,
+        exitCode: null,
+        signalCode: null,
+        kill: () => true,
+      } as unknown as ChildProcess;
+
+      let groupSignalAttempts = 0;
+      await forceKillProcessTree(zombieView, {
+        platform: 'linux',
+        processGroupSignaler: () => {
+          groupSignalAttempts += 1;
+          const error = new Error('kill ESRCH') as NodeJS.ErrnoException;
+          error.code = 'ESRCH';
+          throw error;
+        },
+        processExists: () => false,
+      });
+      assert.equal(groupSignalAttempts, 1, '进程组信号必须只发一次');
+    },
+  );
+
+  it(
+    '进程组 ESRCH 但直接子进程仍存活（无独立进程组的孩子）时维持显式失败',
+    async () => {
+      // 非 spawnCli 起的孩子不是进程组组长：向负 pid 发信号得 ESRCH 只说明
+      // 没有这个进程组，并不证明树已死。此时绝不能谎报急停成功。
+      const groupLessChild = {
+        pid: 4321,
+        exitCode: null,
+        signalCode: null,
+        kill: () => true,
+      } as unknown as ChildProcess;
+
+      await assert.rejects(
+        forceKillProcessTree(groupLessChild, {
+          platform: 'linux',
+          processGroupSignaler: () => {
+            const error = new Error('kill ESRCH') as NodeJS.ErrnoException;
+            error.code = 'ESRCH';
+            throw error;
+          },
+          processExists: () => true,
+        }),
+        (error: unknown) => {
+          assert.equal((error as { code?: unknown }).code, 'internal');
+          assert.match((error as Error).message, /POSIX 进程组/);
+          return true;
+        },
+      );
+    },
+  );
 });
 
 describe('Windows 急停竞态', () => {

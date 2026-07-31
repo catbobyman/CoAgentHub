@@ -585,4 +585,155 @@ describe('task assignee space compensation', () => {
       .sort();
     assert.deepEqual(agentIds, [previous.id]);
   });
+
+  it('keeps next authority unreconciled when old membership is unknown, next is absent, and the fallback re-add of next fails', async () => {
+    // 补偿矩阵 (previous=unknown, next=absent)：旧成员复核抛错、新成员确认不在时，
+    // spaces/service.ts 的“新成员兜底恢复”分支会尽力把 next 补回；这里让兜底也失败，
+    // 直接锁定该分支留下的 unreconciled 权威与收敛异常记录。
+    const previous = await env.createAgent({ name: 'unknown-old-absent-new-previous-worker' });
+    const next = await env.createAgent({ name: 'unknown-old-absent-new-next-worker' });
+    const task = await env.taskService.delegate({
+      title: 'early replacement unknown old absent new',
+      spec: 'unknown old state must keep next authority even when the fallback restore fails',
+      assignee: previous.id,
+      delegatedBy: 'human',
+    });
+    const cleanup = new Error('simulated next delete acknowledgement failure');
+    const verify = new Error('simulated old member verification failure');
+    const restore = new Error('simulated next fallback restore failure');
+    const originalQuery = env.testDb.db.query.bind(env.testDb.db);
+    let previousRemovalIntercepted = false;
+    let nextRemovalIntercepted = false;
+    let previousFindCount = 0;
+    let nextInsertCount = 0;
+    env.testDb.db.query = (async <R>(sql: string, params?: readonly unknown[]) => {
+      if (/SELECT member_type, member_id, added_by, added_at/.test(sql) && params?.[2] === previous.id) {
+        previousFindCount += 1;
+        if (previousFindCount > 1) throw verify;
+      }
+      if (/INSERT INTO collaboration_space_members/.test(sql) && params?.[2] === next.id) {
+        nextInsertCount += 1;
+        if (nextInsertCount > 1) throw restore;
+      }
+      if (/DELETE FROM collaboration_space_members/.test(sql)) {
+        const agentId = params?.[2];
+        if (agentId === previous.id && !previousRemovalIntercepted) {
+          previousRemovalIntercepted = true;
+          await originalQuery<R>(sql, params);
+          return { rows: [] };
+        }
+        if (agentId === next.id && !nextRemovalIntercepted) {
+          nextRemovalIntercepted = true;
+          await originalQuery<R>(sql, params);
+          throw cleanup;
+        }
+      }
+      return originalQuery<R>(sql, params);
+    }) as typeof env.testDb.db.query;
+
+    try {
+      await assert.rejects(
+        env.taskService.reassign({ taskId: task.id, assignee: next.id, actor: 'human' }),
+        (error: unknown) => {
+          assert.ok(error instanceof CoagentError);
+          assert.equal(error.code, 'internal');
+          assert.equal(error.details?.previousMemberState, 'unknown');
+          assert.equal(error.details?.nextMemberState, 'absent');
+          assert.equal(error.details?.retainedAssigneeAgentId, next.id);
+          assert.equal(error.details?.authorityState, 'unreconciled');
+          assert.match(
+            (error.details?.convergenceErrors as string[] | undefined)?.join('；') ?? '',
+            /新成员兜底恢复：simulated next fallback restore failure/,
+          );
+          return true;
+        },
+      );
+    } finally {
+      env.testDb.db.query = originalQuery;
+    }
+
+    assert.equal((await env.taskService.get(task.id)).assigneeAgentId, next.id);
+    const detail = await env.spaceService.detail(`task:${task.id}`);
+    const agentIds = detail.members
+      .filter((member) => member.type === 'agent')
+      .map((member) => member.id);
+    assert.ok(
+      !agentIds.includes(previous.id) && !agentIds.includes(next.id),
+      '兜底恢复失败后线程里不得残留任何一方成员',
+    );
+  });
+
+  it('reports unreconciled authority with both verification errors when old and next membership are both unknown', async () => {
+    // 补偿矩阵 (previous=unknown, next=unknown)：两次复核都抛错时，任何收敛分支都
+    // 没有依据启动；必须明写 unreconciled，并把两个复核异常都留在错误详情里。
+    const previous = await env.createAgent({ name: 'unknown-unknown-previous-worker' });
+    const next = await env.createAgent({ name: 'unknown-unknown-next-worker' });
+    const task = await env.taskService.delegate({
+      title: 'early replacement unknown unknown',
+      spec: 'unverifiable membership must never be dressed up as a safe rollback',
+      assignee: previous.id,
+      delegatedBy: 'human',
+    });
+    const cleanup = new Error('simulated next delete acknowledgement failure');
+    const previousVerify = new Error('simulated old member verification failure');
+    const nextVerify = new Error('simulated new member verification failure');
+    const originalQuery = env.testDb.db.query.bind(env.testDb.db);
+    let previousRemovalIntercepted = false;
+    let nextRemovalIntercepted = false;
+    let previousFindCount = 0;
+    env.testDb.db.query = (async <R>(sql: string, params?: readonly unknown[]) => {
+      if (/SELECT member_type, member_id, added_by, added_at/.test(sql)) {
+        if (params?.[2] === previous.id) {
+          previousFindCount += 1;
+          if (previousFindCount > 1) throw previousVerify;
+        }
+        if (params?.[2] === next.id) throw nextVerify;
+      }
+      if (/DELETE FROM collaboration_space_members/.test(sql)) {
+        const agentId = params?.[2];
+        if (agentId === previous.id && !previousRemovalIntercepted) {
+          previousRemovalIntercepted = true;
+          await originalQuery<R>(sql, params);
+          return { rows: [] };
+        }
+        if (agentId === next.id && !nextRemovalIntercepted) {
+          nextRemovalIntercepted = true;
+          await originalQuery<R>(sql, params);
+          throw cleanup;
+        }
+      }
+      return originalQuery<R>(sql, params);
+    }) as typeof env.testDb.db.query;
+
+    try {
+      await assert.rejects(
+        env.taskService.reassign({ taskId: task.id, assignee: next.id, actor: 'human' }),
+        (error: unknown) => {
+          assert.ok(error instanceof CoagentError);
+          assert.equal(error.code, 'internal');
+          assert.equal(error.details?.previousMemberState, 'unknown');
+          assert.equal(error.details?.nextMemberState, 'unknown');
+          assert.equal(error.details?.retainedAssigneeAgentId, next.id);
+          assert.equal(error.details?.authorityState, 'unreconciled');
+          const verificationErrors =
+            (error.details?.verificationErrors as string[] | undefined)?.join('；') ?? '';
+          assert.match(verificationErrors, /旧成员复核/);
+          assert.match(verificationErrors, /新成员复核/);
+          return true;
+        },
+      );
+    } finally {
+      env.testDb.db.query = originalQuery;
+    }
+
+    assert.equal((await env.taskService.get(task.id)).assigneeAgentId, next.id);
+    const detail = await env.spaceService.detail(`task:${task.id}`);
+    const agentIds = detail.members
+      .filter((member) => member.type === 'agent')
+      .map((member) => member.id);
+    assert.ok(
+      !agentIds.includes(previous.id) && !agentIds.includes(next.id),
+      '两次删除实际都已提交，线程里不得残留任何一方成员',
+    );
+  });
 });

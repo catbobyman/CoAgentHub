@@ -1137,7 +1137,12 @@ describe('人机频道与"聊两句不生成任务" (SPEC §4)', () => {
     }
 
     assert.deepEqual(await env.taskService.listConversations(), []);
-    assert.deepEqual(await env.spaceService.list({ kind: 'conversation', limit: 20 }), []);
+    // 空集断言红线：不用 list API 断 []（查不出非空时它也在"说谎"），
+    // 直接对表做 SQL 聚合 count（对齐 do-direct-atomicity 的范式）。
+    const remainingSpaces = await env.testDb.db.query<{ n: number }>(
+      `select count(*)::int as n from collaboration_spaces where kind = 'conversation'`,
+    );
+    assert.equal(Number(remainingSpaces.rows[0]!.n), 0, '回收后不应残留任何 Conversation 空间');
     assert.deepEqual(env.delivered, []);
   });
 
@@ -1283,7 +1288,11 @@ describe('人机频道与"聊两句不生成任务" (SPEC §4)', () => {
     }
 
     assert.equal((await env.taskService.listConversations()).length, 1);
-    assert.deepEqual(await env.spaceService.list({ kind: 'conversation', limit: 20 }), []);
+    // 空集断言红线：不用 list API 断 []，直接对表做 SQL 聚合 count。
+    const remainingSpaces = await env.testDb.db.query<{ n: number }>(
+      `select count(*)::int as n from collaboration_spaces where kind = 'conversation'`,
+    );
+    assert.equal(Number(remainingSpaces.rows[0]!.n), 0, '空间回收成功后不应残留 Conversation 空间');
     assert.deepEqual(env.delivered, []);
   });
 

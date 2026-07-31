@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { VENDOR_IDS, type VendorId } from '../kernel/adapters/types.js';
 import { AGENT_ROLES, AGENT_STATES, type AgentRole, type AgentState } from '../kernel/agents/types.js';
 import {
@@ -53,3 +54,23 @@ export const assertSpaceKindOption = (raw: unknown): SpaceKind | undefined =>
 
 export const assertSpaceStatusOption = (raw: unknown): SpaceStatus | undefined =>
   assertOptionValue('--status', raw, SPACE_STATUSES);
+
+/**
+ * 上送 daemon 前的 cwd 收敛：realpath 消除符号链接/大小写别名。
+ *
+ * 调用目录刚被（别的终端）删除时，process.cwd()/realpath 会抛原生 ENOENT；
+ * 那是用法现场问题而非内核故障，必须包成 invalid_request（退出码 2），
+ * 并写明可诊断原因，而不是甩一个系统调用堆栈。
+ */
+export function readableCwdRealpath(): string {
+  try {
+    return fs.realpathSync.native(process.cwd());
+  } catch (error) {
+    throw new CoagentError(
+      'invalid_request',
+      `当前目录已不存在或不可读，无法确定工作目录：请先 cd 到一个现存目录再执行。` +
+        `（${error instanceof Error ? error.message : String(error)}）`,
+      { cause: error },
+    );
+  }
+}

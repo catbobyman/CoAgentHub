@@ -2157,7 +2157,7 @@ export class TaskService {
     const unreadable =
       resolution.unreadableTeams.length === 0
         ? ''
-        : `；另有读不进来的团队配置未参与匹配：${resolution.unreadableTeams
+        : `；另有团队配置读坏（其仓库登记仍参与最深/并列判定）：${resolution.unreadableTeams
             .map((team) => team.name)
             .join('、')}`;
     if (resolution.match === null) {

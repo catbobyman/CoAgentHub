@@ -355,6 +355,8 @@ export interface ForceKillProcessTreeOptions {
   taskkillSpawner?: (command: string, args: string[]) => ChildProcess;
   /** OS 存活探针的测试注入点；生产调用不传。 */
   processExists?: (pid: number) => boolean;
+  /** POSIX 进程组信号的测试注入点；生产调用不传。 */
+  processGroupSignaler?: (processGroup: number) => void;
 }
 
 export interface ConfirmedProcessTreeTerminationOptions {
@@ -375,12 +377,16 @@ export async function forceKillProcessTree(
 
   if ((options.platform ?? process.platform) !== 'win32') {
     try {
-      process.kill(posixProcessGroupTarget(pid), 'SIGKILL');
+      const signalGroup =
+        options.processGroupSignaler ??
+        ((processGroup: number): void => {
+          process.kill(processGroup, 'SIGKILL');
+        });
+      signalGroup(posixProcessGroupTarget(pid));
       return;
     } catch (error) {
-      let directSignalSent = false;
       try {
-        directSignalSent = child.kill('SIGKILL');
+        child.kill('SIGKILL');
       } catch {
         // 下面统一报告原始的进程组失败；直接子进程兜底也失败只会加强该结论。
       }
@@ -388,7 +394,12 @@ export async function forceKillProcessTree(
         typeof error === 'object' && error !== null && 'code' in error
           ? String((error as { code?: unknown }).code)
           : null;
-      if (!directSignalSent && code === 'ESRCH') return;
+      // 初检与发信号之间孩子可能恰好自然退出：此时进程组已散（ESRCH），而对已死
+      // 未回收的直接子进程 child.kill 仍返回 true，不能据此认定兜底成功、也不能
+      // 直接误报失败——必须再问一次 OS。只有进程确实不存在，急停目的才算已达成。
+      // 反之，非 spawnCli 起的孩子没有独立进程组，ESRCH 不证明树已死：进程仍在时
+      // 维持显式失败，绝不谎报急停成功。
+      if (code === 'ESRCH' && !(options.processExists ?? processStillExists)(pid)) return;
       throw new CoagentError(
         'internal',
         `无法确认 pid ${pid} 的 POSIX 进程组已终止：${error instanceof Error ? error.message : String(error)}。`,

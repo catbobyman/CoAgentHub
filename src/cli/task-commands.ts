@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import type { Command } from 'commander';
 import { CoagentError, EXIT_OK, EXIT_REJECTED } from '../shared/errors.js';
 import { parseTargetRef } from '../shared/ids.js';
@@ -36,7 +35,7 @@ import {
   agentIdOfActor,
   type KernelEvent,
 } from '../kernel/events/types.js';
-import { assertTaskOrderOption, assertTaskStatusOption } from './option-values.js';
+import { assertTaskOrderOption, assertTaskStatusOption, readableCwdRealpath } from './option-values.js';
 
 /**
  * `--wait` 停下来之后，人该做什么。
@@ -439,7 +438,7 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
           request,
           // daemon 的 cwd 是它自己的安装/启动目录，不能拿来猜用户当前站在哪个仓库。
           // 现存目录 realpath 后再上送，repos.yaml 的符号链接/大小写别名只在内核收敛一次。
-          cwd: fs.realpathSync.native(process.cwd()),
+          cwd: readableCwdRealpath(),
           ...(opts.title ? { title: String(opts.title) } : {}),
           ...(agentRef === undefined ? {} : { agent: agentRef }),
           // 前缀在这里剥掉，id 与名称原样透传给内核解析（SPEC §13：名称仅作便利别名）

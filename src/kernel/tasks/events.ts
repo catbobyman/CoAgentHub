@@ -55,7 +55,12 @@ export const TASK_EVENT_TYPES = {
   reassigned: 'task.lifecycle.reassigned',
   /** 改派权威落库后，旧 Worker 停手与新 Worker 接手通知已全部投递。 */
   reassignNotificationsCompleted: 'task.lifecycle.reassign_notifications_completed',
-  /** 改派投递/成员同步失败后的补偿回滚；payload 保留新旧执行者与原因 */
+  /** 改派投递/成员同步失败后的补偿回滚；payload 保留新旧执行者与原因。
+   *
+   * 读取契约：reassigned 若带 notificationState:'pending'，其后只会二选一收口——
+   * reassign_notifications_completed（通知全部送达）或本事件（已回滚）。
+   * 因此消费方见到 pending + reassign_rolled_back 即应判定“改派已撤销”，
+   * 不得继续等待 reassign_notifications_completed，它不会再来。 */
   reassignRolledBack: 'task.lifecycle.reassign_rolled_back',
   /** 首次指派失败后的补偿回滚；任务重新变为 unassigned。 */
   assignRolledBack: 'task.lifecycle.assign_rolled_back',
