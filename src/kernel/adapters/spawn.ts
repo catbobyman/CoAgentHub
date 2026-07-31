@@ -191,6 +191,22 @@ export interface ExecCliResult {
   stderr: string;
 }
 
+export type ProcessTreeKiller = (child: ChildProcess) => Promise<void>;
+
+export interface ExecCliOptions {
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  cwd?: string;
+  timeoutMs?: number;
+  /** 外部进程边界的测试注入点；生产调用不传。 */
+  spawnProcess?: (options: SpawnCliOptions) => ChildProcess;
+  /** 进程树终止边界的测试注入点；生产调用不传。 */
+  processTreeKiller?: ProcessTreeKiller;
+  /** 强杀后等待 close 的宽限；仅测试缩短，生产默认 3 秒。 */
+  killGraceMs?: number;
+}
+
 /**
  * 跑一条**一次性**的 CLI 命令并收集输出（探测版本、查登录态这类）。
  *
@@ -204,17 +220,11 @@ export interface ExecCliResult {
  * 这个函数复用 {@link spawnCli} 的解析与垫片逻辑，所以三家一致。
  * **绝不能拿它去发模型调用**（SPEC §2 约束 2：探测不许烧额度）。
  */
-export function execCli(options: {
-  command: string;
-  args: string[];
-  env: NodeJS.ProcessEnv;
-  cwd?: string;
-  timeoutMs?: number;
-}): Promise<ExecCliResult> {
+export function execCli(options: ExecCliOptions): Promise<ExecCliResult> {
   return new Promise((resolve, reject) => {
     let child: ChildProcess;
     try {
-      child = spawnCli({
+      child = (options.spawnProcess ?? spawnCli)({
         command: options.command,
         args: options.args,
         cwd: options.cwd ?? process.cwd(),
@@ -228,38 +238,74 @@ export function execCli(options: {
 
     let stdout = '';
     let stderr = '';
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
+    const onStdout = (chunk: string): void => {
       stdout += chunk;
-    });
-    child.stderr?.setEncoding('utf8');
-    child.stderr?.on('data', (chunk: string) => {
+    };
+    const onStderr = (chunk: string): void => {
       stderr += chunk;
-    });
+    };
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', onStdout);
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', onStderr);
     child.stdin?.end();
 
     // 超时要能与"跑完了但退出码非 0"区分开：两者的排查方向完全不同
     // （前者是 CLI 卡住/网络问题，后者是命令本身不认），而杀掉之后从 close 拿到的
     // 退出码长得一模一样。
+    let settled = false;
     let timedOut = false;
+    let resolveClosed!: () => void;
+    const closed = new Promise<void>((resolveClose) => {
+      resolveClosed = resolveClose;
+    });
     const timeoutMs = options.timeoutMs ?? 20_000;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child);
-    }, timeoutMs);
+    let timer: NodeJS.Timeout | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      child.off('error', onError);
+      child.off('close', onClose);
+      child.stdout?.off('data', onStdout);
+      child.stderr?.off('data', onStderr);
+    };
+    const settle = (
+      outcome: { ok: true; code: number | null } | { ok: false; error: unknown },
+    ): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (outcome.ok) resolve({ code: outcome.code, stdout, stderr });
+      else reject(outcome.error);
+    };
+    const onError = (error: Error): void => {
+      resolveClosed();
+      if (timedOut) return;
+      settle({ ok: false, error });
+    };
+    const onClose = (code: number | null): void => {
+      resolveClosed();
+      if (timedOut) return;
+      settle({ ok: true, code });
+    };
 
-    child.on('error', (error) => {
+    child.once('error', onError);
+    child.once('close', onClose);
+    timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
       clearTimeout(timer);
-      reject(error);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (timedOut) {
-        reject(new Error(`执行超时（${timeoutMs}ms）后已终止`));
-        return;
-      }
-      resolve({ code, stdout, stderr });
-    });
+      void terminateProcessTreeAndWait(child, closed, {
+        exitTimeoutMs: options.killGraceMs ?? 3_000,
+        ...(options.processTreeKiller === undefined
+          ? {}
+          : { kill: options.processTreeKiller }),
+        failureMessage: `执行 ${options.command} 超时，强制终止后进程仍未退出。`,
+        details: { command: options.command, timeoutMs },
+      }).then(
+        () => settle({ ok: false, error: new Error(`执行超时（${timeoutMs}ms）后已终止`) }),
+        (error: unknown) => settle({ ok: false, error }),
+      );
+    }, timeoutMs);
   });
 }
 
@@ -280,42 +326,54 @@ export function posixProcessGroupTarget(pid: number): number {
   return -pid;
 }
 
-export function killProcessTree(child: ChildProcess): void {
-  const pid = child.pid;
-  // 已经退了就别再对这个 pid 动手：pid 会被系统回收，晚一步的 taskkill /T
-  // 有可能打在一个刚好复用了同一个号的无关进程上
-  if (pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-
-  if (process.platform === 'win32') {
-    // 控制台程序不响应 WM_CLOSE，不加 /F 的 taskkill 对它们等于没发生
-    const args = ['/pid', String(pid), '/T', '/F'];
-    const killer = spawn('taskkill', args, { windowsHide: true, stdio: 'ignore' });
-    // taskkill 起不来（PATH 被改坏、系统精简版）时 spawn **不会同步抛**，
-    // 只发一个异步 error 事件。吞掉它就等于"停机成功了，但那个还在烧订阅额度的
-    // CLI 进程仍然活着"——这正是本函数存在的理由。所以这里必须退回单进程强杀，
-    // 至少把我们直接持有的那个 pid 干掉。
-    killer.on('error', () => child.kill('SIGKILL'));
-    return;
-  }
-
+/**
+ * taskkill 报错后的二次存活确认。只有 ESRCH 才能证明目标已经不存在；EPERM 等其余
+ * 错误都按“仍可能存活”处理，宁可明确报失败，也不能在沙箱/权限拒绝时谎报急停成功。
+ */
+function processStillExists(pid: number): boolean {
   try {
-    process.kill(posixProcessGroupTarget(pid), 'SIGKILL');
-  } catch {
-    // 极窄竞态里进程可能在检查后自行退出；自定义适配器也可能没有经 spawnCli
-    // 建组。普通超时路径尽力杀直接子进程，急停路径则会把“不确定”显式报错。
-    child.kill('SIGKILL');
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
   }
 }
 
 /**
- * 急停专用的进程树强杀：Windows 上等待 taskkill 给出结果，并对启动失败、非零退出或
- * 卡住做直接子进程兜底。普通优雅停机仍使用上面的 fire-and-forget 版本。
+ * 需要确认结果的进程树强杀：Windows 上等待 taskkill 给出结果，并对启动失败、
+ * 非零退出或卡住做直接子进程兜底。普通 stop 与急停都应经
+ * {@link terminateProcessTreeAndWait} 再确认直接子进程已经 close。
  */
-export async function forceKillProcessTree(child: ChildProcess): Promise<void> {
+export interface ForceKillProcessTreeOptions {
+  /** 测试 OS 边界；生产调用不传。 */
+  platform?: NodeJS.Platform;
+  /** 测试 taskkill 启动失败；生产调用不传。 */
+  taskkillCommand?: string;
+  /** taskkill 自身的上限；仅测试缩短，生产默认 3 秒。 */
+  taskkillTimeoutMs?: number;
+  /** OS 进程边界的测试注入点；生产调用不传。 */
+  taskkillSpawner?: (command: string, args: string[]) => ChildProcess;
+  /** OS 存活探针的测试注入点；生产调用不传。 */
+  processExists?: (pid: number) => boolean;
+}
+
+export interface ConfirmedProcessTreeTerminationOptions {
+  /** 发出整树强杀后，等待直接子进程 close 的上限。 */
+  exitTimeoutMs: number;
+  /** 外部进程边界的测试注入点；生产调用不传。 */
+  kill?: ProcessTreeKiller;
+  failureMessage: string;
+  details?: Record<string, unknown>;
+}
+
+export async function forceKillProcessTree(
+  child: ChildProcess,
+  options: ForceKillProcessTreeOptions = {},
+): Promise<void> {
   const pid = child.pid;
   if (pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
 
-  if (process.platform !== 'win32') {
+  if ((options.platform ?? process.platform) !== 'win32') {
     try {
       process.kill(posixProcessGroupTarget(pid), 'SIGKILL');
       return;
@@ -343,40 +401,113 @@ export async function forceKillProcessTree(child: ChildProcess): Promise<void> {
     { ok: true } | { ok: false; reason: string; exitCode?: number | null }
   >((resolve) => {
     let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    let killer: ChildProcess | null = null;
+    const cleanup = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      killer?.off('error', onError);
+      killer?.off('close', onClose);
+    };
     const finish = (
       result: { ok: true } | { ok: false; reason: string; exitCode?: number | null },
+      terminateKiller = false,
     ): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      resolve(result);
+      cleanup();
+      if (!terminateKiller || killer === null) {
+        resolve(result);
+        return;
+      }
+
+      let terminationFailure: string | null = null;
+      try {
+        if (!killer.kill('SIGKILL')) terminationFailure = '终止 taskkill 自身时未能发出信号';
+      } catch (error) {
+        terminationFailure =
+          `终止 taskkill 自身失败：${error instanceof Error ? error.message : String(error)}`;
+      }
+      resolve(
+        terminationFailure === null || result.ok
+          ? result
+          : { ...result, reason: `${result.reason}；${terminationFailure}` },
+      );
     };
-    const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
-      windowsHide: true,
-      stdio: 'ignore',
-    });
-    killer.once('error', (error) => finish({ ok: false, reason: error.message }));
-    killer.once('close', (code) =>
+    const onError = (error: Error): void => finish({ ok: false, reason: error.message });
+    const onClose = (code: number | null): void =>
       finish(
         code === 0
           ? { ok: true }
           : { ok: false, reason: `taskkill 退出码 ${String(code)}`, exitCode: code },
-      ),
+      );
+    const command = options.taskkillCommand ?? 'taskkill';
+    const args = ['/pid', String(pid), '/T', '/F'];
+    try {
+      killer = options.taskkillSpawner
+        ? options.taskkillSpawner(command, args)
+        : spawn(command, args, { windowsHide: true, stdio: 'ignore' });
+    } catch (error) {
+      finish({
+        ok: false,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+    killer.once('error', onError);
+    killer.once('close', onClose);
+    timer = setTimeout(
+      () => finish({ ok: false, reason: 'taskkill 超时' }, true),
+      Math.max(1, options.taskkillTimeoutMs ?? 3_000),
     );
-    const timer = setTimeout(
-      () => finish({ ok: false, reason: 'taskkill 超时' }),
-      3_000,
-    );
-    timer.unref();
   });
 
-  // taskkill 已先拿到 /T 目标；再杀直接子进程只做兜底，不会抢先破坏树枚举。
+  if (outcome.ok) return;
+
+  // 初检与 taskkill 之间目标可能自然退出；taskkill 此时会以非零退出，但急停目的已经
+  // 达成。必须重新问 OS，而不能把这个正常竞态误报为内部故障。
+  if (!(options.processExists ?? processStillExists)(pid)) return;
+
+  // 目标仍活着时，直接子进程强杀只做资源兜底，不能把“整棵树未确认”洗成成功。
+  // 尤其 taskkill 因沙箱/权限被拒绝时，孙进程仍可能在后台运行并继续消耗额度。
   child.kill('SIGKILL');
-  if (!outcome.ok) {
-    throw new CoagentError(
-      'internal',
-      `无法确认 pid ${pid} 的整棵进程树已终止：${outcome.reason}。`,
-      { details: { pid, ...outcome } },
-    );
+  throw new CoagentError(
+    'internal',
+    `无法确认 pid ${pid} 的整棵进程树已终止：${outcome.reason}。`,
+    { details: { pid, ...outcome } },
+  );
+}
+
+/**
+ * 强杀整棵进程树，并确认直接子进程在有界时间内真正退出。
+ *
+ * `taskkill`/`kill(2)` 接受了信号不等于 ChildProcess 已 close；调用方只有经过这道
+ * 确认，才可以把会话标成已停。强杀本身失败时保留原错误，等待超时才生成统一错误。
+ */
+export async function terminateProcessTreeAndWait(
+  child: ChildProcess,
+  exited: Promise<unknown>,
+  options: ConfirmedProcessTreeTerminationOptions,
+): Promise<void> {
+  await (options.kill ?? forceKillProcessTree)(child);
+
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const outcome = await Promise.race([
+      exited.then(() => 'exited' as const),
+      new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), Math.max(1, options.exitTimeoutMs));
+      }),
+    ]);
+    if (outcome === 'timeout') {
+      throw new CoagentError('internal', options.failureMessage, {
+        details: {
+          pid: child.pid,
+          exitTimeoutMs: options.exitTimeoutMs,
+          ...(options.details ?? {}),
+        },
+      });
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }

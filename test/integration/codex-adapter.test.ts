@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { ChildProcess } from 'node:child_process';
 import {
   buildPermissionArgs,
   codexCapabilities,
@@ -14,6 +15,7 @@ import {
 } from '../../src/kernel/adapters/codex/adapter.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
 import type { AgentSession, AgentSpawnSpec, NormalizedEvent } from '../../src/kernel/adapters/types.js';
+import { CoagentError } from '../../src/shared/errors.js';
 
 /**
  * Codex 适配器：一次性进程形态、消息注入、resume 续接、优雅终止、能力缺口如实声明。
@@ -814,6 +816,28 @@ describe('Codex 会话终止的语义（12/14 号票最容易写错的一条）'
     const exit = await session.stop({ timeoutMs: 300 });
     assert.equal(exit.intentional, true);
     assert.ok(Date.now() - before < 8000, `stop 花了 ${Date.now() - before}ms，说明升级路径没生效`);
+  });
+
+  it('普通 stop 的整树终止无法确认时显式失败，不得仍 finish 成功', async () => {
+    const injected = new CoagentError('internal', 'simulated codex process-tree failure');
+    const { sink } = collector();
+    const session = await adapterWith(
+      { ignoreStdinEnd: true, ignoreSigterm: true },
+      {
+        processTreeKiller: async (child: ChildProcess) => {
+          child.kill('SIGKILL');
+          throw injected;
+        },
+        killGraceMs: 20,
+      },
+    ).start(spec(), sink);
+    openSessions.push(session);
+
+    await session.send({ text: '会卡住的一条' });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(session.pid !== null, '卡住的回合应当有活进程');
+
+    await assert.rejects(session.stop({ timeoutMs: 20 }), (error: unknown) => error === injected);
   });
 
   it('起不来（CLI 没装）时 send 当场报前置依赖错误', async () => {

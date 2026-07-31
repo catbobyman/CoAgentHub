@@ -1,6 +1,8 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
 import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
@@ -106,6 +108,84 @@ describe('任务 REST 面', () => {
     assert.equal(created.body.routing.agentName, 'w1');
     assert.match(String(created.body.routing.reason), /w1/);
   });
+
+  it('POST /api/work 把绝对 cwd 接到 repos.yaml 团队路由；相对 cwd 在 API 边界拒绝', async () => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-api-route-'));
+    try {
+      env.writeTeam('backend', {
+        'team.yaml': [
+          'members:',
+          '  - name: dev',
+          '    role: worker',
+          '    vendor: claude-code',
+        ].join('\n'),
+        'prompts/dev.md': '# dev\n',
+        'repos.yaml': [
+          'repos:',
+          '  - name: orders',
+          `    path: ${repoRoot.replace(/\\/g, '/')}`,
+        ].join('\n'),
+      });
+      const teamWorker = await env.agentStore.create({
+        name: 'backend-dev',
+        vendor: 'claude-code',
+        role: 'worker',
+        cwd: repoRoot,
+        teamId: 'backend',
+        sessionId: 'session-backend-dev',
+      });
+
+      const created = await call('POST', '/api/work', {
+        request: '修复订单服务',
+        cwd: repoRoot,
+        direct: true,
+      });
+      assert.equal(created.status, 201);
+      assert.equal(created.body.routing.agentId, teamWorker.id);
+      assert.equal(created.body.task.teamId, 'backend');
+      assert.match(String(created.body.routing.reason), /orders/);
+
+      const relative = await call('POST', '/api/work', {
+        request: '不能按 daemon 目录猜',
+        cwd: './relative',
+      });
+      assert.equal(relative.status, 400);
+      assert.equal(relative.body.error.code, 'invalid_request');
+      assert.match(String(relative.body.error.message), /cwd.*绝对路径/);
+    } finally {
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it(
+    'POST /api/work 在 Windows 边界拒绝根相对 cwd，但接受完整 UNC',
+    { skip: process.platform !== 'win32' },
+    async () => {
+      const rooted = await call('POST', '/api/work', {
+        request: '不能继承 daemon 的驱动器',
+        cwd: '\\repo',
+        agent: worker.name,
+        direct: true,
+      });
+      assert.equal(rooted.status, 400);
+      assert.equal(rooted.body.error.code, 'invalid_request');
+      assert.ok(
+        rooted.body.error.details.issues.some(
+          (issue: { field?: unknown }) => issue.field === 'cwd',
+        ),
+        'rooted cwd 应在 schema 边界被拒绝',
+      );
+
+      const unc = await call('POST', '/api/work', {
+        request: '完整 UNC 不应被格式校验误杀',
+        cwd: '\\\\server\\share\\repo',
+        agent: worker.name,
+        direct: true,
+      });
+      assert.equal(unc.status, 201);
+      assert.equal(unc.body.routing.agentId, worker.id);
+    },
+  );
 
   it('requireManager=true 时 Manager 不可用会在建会话、建任务和投递前失败', async () => {
     const attempted = await call('POST', '/api/work', {

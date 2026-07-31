@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { createInterface } from 'node:readline';
 import { agentIdOfActor, type KernelEvent } from '../kernel/events/types.js';
 import { CONVERSATION_EVENT_TYPES } from '../kernel/tasks/events.js';
@@ -148,6 +149,8 @@ export async function enterManagerChat(input: {
           const started = await input.client.post<StartInteractiveWorkResponse>('/api/work', {
             request: line,
             requireManager: true,
+            // 裸 coagent 的首句话复用同一个工作入口；仓库路由也必须看到调用者 cwd。
+            cwd: fs.realpathSync.native(process.cwd()),
           });
           conversationId = started.conversation.id;
           printProgress(

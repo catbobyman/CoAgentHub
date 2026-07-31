@@ -726,7 +726,59 @@ export class CollaborationSpaceService {
         await this.syncProjections(space, ACTOR_KERNEL);
         return true;
       } catch (error) {
-        await this.spaces.removeMember(space.id, member).catch(() => undefined);
+        try {
+          await this.spaces.removeMember(space.id, member);
+        } catch (rollbackError) {
+          let memberStillPresent: boolean | null = null;
+          let verificationError: unknown = null;
+          try {
+            memberStillPresent = (await this.spaces.findMember(space.id, member)) !== null;
+          } catch (verifyError) {
+            verificationError = verifyError;
+          }
+          const primary = error instanceof Error ? error.message : String(error);
+          const compensation =
+            rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          throw new CoagentError(
+            'internal',
+            `任务 ${input.taskId} 的执行者成员同步失败，且新成员清理也失败：` +
+              `${primary}；补偿：${compensation}` +
+              (verificationError === null
+                ? ''
+                : `；成员现状复核也失败：${
+                    verificationError instanceof Error
+                      ? verificationError.message
+                      : String(verificationError)
+                  }`),
+            {
+              details: {
+                taskId: input.taskId,
+                spaceId: space.id,
+                agentId: member.id,
+                primaryError: primary,
+                compensationError: compensation,
+                memberState:
+                  memberStillPresent === null
+                    ? 'unknown'
+                    : memberStillPresent
+                      ? 'present'
+                      : 'absent',
+                ...(memberStillPresent !== false
+                  ? { retainedAssigneeAgentId: member.id }
+                  : {}),
+                ...(verificationError === null
+                  ? {}
+                  : {
+                      verificationError:
+                        verificationError instanceof Error
+                          ? verificationError.message
+                          : String(verificationError),
+                    }),
+              },
+              cause: rollbackError,
+            },
+          );
+        }
         throw error;
       }
     });
@@ -830,10 +882,166 @@ export class CollaborationSpaceService {
       const added = await this.spaces.addMember(space.id, next, ACTOR_KERNEL);
       const removed = await this.spaces.removeMember(space.id, previous);
       if (!removed) {
-        if (added) await this.spaces.removeMember(space.id, next).catch(() => undefined);
-        throw new CoagentError('conflict', `任务 ${input.taskId} 的旧执行者成员刚被并发移除，改派已放弃。`, {
-          details: { taskId: input.taskId, spaceId: space.id, previousAgentId: input.previousAgentId },
-        });
+        const primary = new CoagentError(
+          'conflict',
+          `任务 ${input.taskId} 的旧执行者成员刚被并发移除，改派已放弃。`,
+          {
+            details: {
+              taskId: input.taskId,
+              spaceId: space.id,
+              previousAgentId: input.previousAgentId,
+            },
+          },
+        );
+        if (added) {
+          try {
+            await this.spaces.removeMember(space.id, next);
+          } catch (rollbackError) {
+            let previousStillPresent: boolean | null = null;
+            let nextStillPresent: boolean | null = null;
+            let verificationErrors: string[] = [];
+            const verifyMembers = async (): Promise<void> => {
+              previousStillPresent = null;
+              nextStillPresent = null;
+              verificationErrors = [];
+              try {
+                previousStillPresent =
+                  (await this.spaces.findMember(space.id, previous)) !== null;
+              } catch (verifyError) {
+                verificationErrors.push(
+                  `旧成员复核：${verifyError instanceof Error ? verifyError.message : String(verifyError)}`,
+                );
+              }
+              try {
+                nextStillPresent = (await this.spaces.findMember(space.id, next)) !== null;
+              } catch (verifyError) {
+                verificationErrors.push(
+                  `新成员复核：${verifyError instanceof Error ? verifyError.message : String(verifyError)}`,
+                );
+              }
+            };
+            await verifyMembers();
+
+            const convergenceErrors: string[] = [];
+            // DELETE 可能已经提交、只是驱动在回 ACK 时抛错。若复核确认旧、新都不在，
+            // 此刻上层绝不能直接把 task 快照退回旧执行者；先恢复旧成员，才有资格回旧。
+            if (previousStillPresent === false && nextStillPresent === false) {
+              try {
+                await this.spaces.addMember(space.id, previous, ACTOR_KERNEL);
+              } catch (restoreError) {
+                convergenceErrors.push(
+                  `旧成员恢复：${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+                );
+              }
+              await verifyMembers();
+            }
+
+            // 旧成员未能确认存在而新成员确认不在时，尽力把当前 task 快照指向的 next
+            // 补回。包括 old=unknown/new=absent：unknown 绝不能被伪装成“已安全回旧”。
+            if (previousStillPresent !== true && nextStillPresent === false) {
+              try {
+                await this.spaces.addMember(space.id, next, ACTOR_KERNEL);
+              } catch (restoreError) {
+                convergenceErrors.push(
+                  `新成员兜底恢复：${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+                );
+              }
+              await verifyMembers();
+            }
+
+            // 两人都在也不是“已回滚”：next 是本次 add 的额外权限。再做一次幂等删除；
+            // 若仍失败，保留当前 next task 权威，并把 both-present 明写进错误详情。
+            if (previousStillPresent === true && nextStillPresent === true) {
+              try {
+                await this.spaces.removeMember(space.id, next);
+              } catch (retryError) {
+                convergenceErrors.push(
+                  `新成员再次撤销：${retryError instanceof Error ? retryError.message : String(retryError)}`,
+                );
+              }
+              await verifyMembers();
+            }
+
+            const compensation =
+              rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+            const mayRollbackTaskToPrevious =
+              previousStillPresent === true && nextStillPresent === false;
+            throw new CoagentError(
+              'internal',
+              `${primary.message}且新执行者成员撤销也失败：${compensation}` +
+                (convergenceErrors.length === 0
+                  ? ''
+                  : `；成员权威收敛异常：${convergenceErrors.join('；')}`) +
+                (verificationErrors.length === 0
+                  ? ''
+                  : `；成员现状复核异常：${verificationErrors.join('；')}`),
+              {
+                details: {
+                  taskId: input.taskId,
+                  spaceId: space.id,
+                  previousAgentId: previous.id,
+                  nextAgentId: next.id,
+                  primaryError: primary.message,
+                  compensationError: compensation,
+                  previousMemberState:
+                    previousStillPresent === null
+                      ? 'unknown'
+                      : previousStillPresent
+                        ? 'present'
+                        : 'absent',
+                  nextMemberState:
+                    nextStillPresent === null
+                      ? 'unknown'
+                      : nextStillPresent
+                      ? 'present'
+                      : 'absent',
+                  ...(!mayRollbackTaskToPrevious
+                    ? { retainedAssigneeAgentId: next.id }
+                    : {}),
+                  authorityState: mayRollbackTaskToPrevious
+                    ? 'previous_restored'
+                    : nextStillPresent === true
+                      ? previousStillPresent === true
+                        ? 'next_retained_with_extra_previous'
+                        : 'next_retained'
+                      : 'unreconciled',
+                  ...(convergenceErrors.length === 0
+                    ? {}
+                    : { convergenceErrors }),
+                  ...(verificationErrors.length === 0
+                    ? {}
+                    : { verificationErrors }),
+                },
+                cause: rollbackError,
+              },
+            );
+          }
+        }
+        try {
+          // remove=false 只说明本次 DELETE 没删到，并不推翻锁内稍早已经
+          // 读到旧成员的事实；它可能恰好被另一写者移走。既然本次改派
+          // 被拒绝，就必须把旧成员补回，才能让上层安全恢复旧 task 快照。
+          await this.spaces.addMember(space.id, previous, ACTOR_KERNEL);
+        } catch (rollbackError) {
+          const compensation =
+            rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          throw new CoagentError(
+            'internal',
+            `${primary.message}且旧执行者成员恢复也失败：${compensation}`,
+            {
+              details: {
+                taskId: input.taskId,
+                spaceId: space.id,
+                previousAgentId: previous.id,
+                nextAgentId: next.id,
+                primaryError: primary.message,
+                compensationError: compensation,
+              },
+              cause: rollbackError,
+            },
+          );
+        }
+        throw primary;
       }
 
       try {
@@ -879,18 +1087,56 @@ export class CollaborationSpaceService {
           if (added) await this.spaces.removeMember(space.id, next);
           await this.syncProjections(space, ACTOR_KERNEL);
         } catch (rollbackError) {
+          let previousStillPresent: boolean | null = null;
+          let nextStillPresent: boolean | null = null;
+          const verificationErrors: string[] = [];
+          try {
+            previousStillPresent = (await this.spaces.findMember(space.id, previous)) !== null;
+          } catch (verifyError) {
+            verificationErrors.push(
+              `旧成员复核：${verifyError instanceof Error ? verifyError.message : String(verifyError)}`,
+            );
+          }
+          try {
+            nextStillPresent = (await this.spaces.findMember(space.id, next)) !== null;
+          } catch (verifyError) {
+            verificationErrors.push(
+              `新成员复核：${verifyError instanceof Error ? verifyError.message : String(verifyError)}`,
+            );
+          }
+          const primary = error instanceof Error ? error.message : String(error);
+          const compensation =
+            rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          const safelyRestored = previousStillPresent === true && nextStillPresent === false;
           throw new CoagentError(
             'internal',
-            `任务 ${input.taskId} 改派失败，且协作空间成员补偿也失败。`,
+            `任务 ${input.taskId} 改派失败，且协作空间成员补偿也失败：` +
+              `${primary}；补偿：${compensation}` +
+              (verificationErrors.length === 0
+                ? ''
+                : `；成员现状复核异常：${verificationErrors.join('；')}`),
             {
               details: {
                 taskId: input.taskId,
                 spaceId: space.id,
                 previousAgentId: previous.id,
                 nextAgentId: next.id,
-                cause: error instanceof Error ? error.message : String(error),
-                rollbackError:
-                  rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+                primaryError: primary,
+                compensationError: compensation,
+                previousMemberState:
+                  previousStillPresent === null
+                    ? 'unknown'
+                    : previousStillPresent
+                      ? 'present'
+                      : 'absent',
+                nextMemberState:
+                  nextStillPresent === null
+                    ? 'unknown'
+                    : nextStillPresent
+                      ? 'present'
+                      : 'absent',
+                ...(!safelyRestored ? { retainedAssigneeAgentId: next.id } : {}),
+                ...(verificationErrors.length === 0 ? {} : { verificationErrors }),
               },
               cause: rollbackError,
             },

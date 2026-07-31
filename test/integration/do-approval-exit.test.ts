@@ -16,6 +16,7 @@ let port: number;
 let dataRoot: string;
 let activeScenario: 'normal' | 'paged' | 'racy' | 'paused' = 'normal';
 let racyRejectionReady = false;
+let lastInvocationCwd: string | null = null;
 
 const conversationId = 'cnv_rejected_do';
 const task = {
@@ -122,7 +123,11 @@ before(async () => {
       const chunks: Buffer[] = [];
       request.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
       request.on('end', () => {
-        const input = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { request: string };
+        const input = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          request: string;
+          cwd?: string;
+        };
+        lastInvocationCwd = input.cwd ?? null;
         activeScenario = input.request.includes('paged')
           ? 'paged'
           : input.request.includes('racy')
@@ -227,6 +232,23 @@ after(async () => {
 });
 
 describe('coagent do --wait 的审批拒绝退出码', () => {
+  it('把 CLI 调用时的绝对 cwd 传给内核做 repos.yaml 路由', async () => {
+    lastInvocationCwd = null;
+    const result = await runCli([
+      'do',
+      'cwd route request',
+      '--agent',
+      'worker',
+      '--direct',
+      '--no-wait',
+      '--no-daemon-start',
+      '--json',
+    ]);
+
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+    assert.equal(lastInvocationCwd, fs.realpathSync(ROOT));
+  });
+
   it('任务暂停时按 paused 终态收口，不误报为已提交', async () => {
     const result = await runCli([
       'do',

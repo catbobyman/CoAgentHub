@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { CoagentError } from '../../shared/errors.js';
 // 措辞唯一实现（起 Leader 的三条路共用同一句话，见 agents/types.ts 的说明）
 import { teamLeaderConflict } from '../agents/types.js';
@@ -5,11 +7,13 @@ import type { AgentRecord, CreateAgentInput, ListAgentsFilter } from '../agents/
 import type { EventLog } from '../events/event-log.js';
 import { ACTOR_HUMAN } from '../events/types.js';
 import { TEAM_EVENT_TYPES } from './events.js';
+import { canonicalPathContains, isFullyQualifiedAbsolutePath } from './paths.js';
 import { assertMemberName, assertTeamName, type TeamYamlDoc } from './schema.js';
 import {
   createTeamDir,
   defaultPromptFile,
   loadAllTeamAssets,
+  loadAllTeamRepositoryAssets,
   loadTeamAsset,
   writePromptIfAbsent,
   writeTeamYaml,
@@ -20,6 +24,7 @@ import type {
   TeamAssetLookup,
   TeamMemberAsset,
   TeamMemberRole,
+  TeamRepositoryResolution,
 } from './types.js';
 
 /**
@@ -141,6 +146,117 @@ export class TeamAssetService implements TeamAssetLookup {
   /** {@link TeamAssetLookup}：协作空间域用它验 `team:<name>` 成员真的存在。 */
   async requireTeamName(name: string): Promise<string> {
     return (await this.require(name)).name;
+  }
+
+  /**
+   * 当前目录 → 管辖团队（SPEC §13）。
+   *
+   * 这里用路径边界而不是字符串前缀：`C:\shop-old` 不能命中 `C:\shop`。调用 cwd
+   * 必须存在且严格 realpath；登记根只在尚未 clone（ENOENT）时保留 resolve 后的
+   * 词法路径。已存在路径经 realpath 统一链接别名，同时保留文件系统实际 casing。
+   */
+  async resolveRepositoryRoute(directory: string): Promise<TeamRepositoryResolution> {
+    if (!isFullyQualifiedAbsolutePath(directory)) {
+      throw new CoagentError(
+        'invalid_request',
+        `仓库路由的调用目录必须是完整绝对路径，实得「${directory}」。` +
+          '相对路径会落到 daemon 自己的 cwd；Windows 的根相对路径还会继承 daemon 当前驱动器。' +
+          '请传完整驱动器路径或 UNC 路径。',
+        { details: { directory } },
+      );
+    }
+
+    const displayDirectory = path.resolve(directory);
+    const canonicalDirectory = canonicalInvocationDirectory(displayDirectory);
+    const { broken } = await this.list();
+    const repositories = loadAllTeamRepositoryAssets(this.options.teamsRoot);
+    if (repositories.broken.length > 0) {
+      throw new CoagentError(
+        'precondition_failed',
+        '无法可靠完成仓库团队路由：以下团队的 repos.yaml 读取或校验失败：' +
+          repositories.broken
+            .map((team) => `${team.name}（${team.message}）`)
+            .join('、') +
+          '。修正这些注册表后重试；内核不会在候选集不完整时猜一个团队。',
+        {
+          details: {
+            directory: displayDirectory,
+            unreadableRepositoryTeams: repositories.broken,
+          },
+        },
+      );
+    }
+    const candidates = repositories.teams.flatMap((team) =>
+      team.repos.flatMap((repo) => {
+        const canonicalRoot = canonicalRepositoryPath(repo.path, {
+          teamName: team.name,
+          repositoryName: repo.name,
+        });
+        return canonicalPathContains(canonicalRoot, canonicalDirectory)
+          ? [{
+              teamName: team.name,
+              repositoryName: repo.name,
+              repositoryPath: repo.path,
+              canonicalRoot,
+            }]
+          : [];
+      }),
+    );
+
+    if (candidates.length === 0) {
+      return { directory: displayDirectory, match: null, unreadableTeams: broken };
+    }
+
+    // monorepo 根与更深的 service 根同时登记时，最具体的那个才是管辖边界。
+    const deepestLength = Math.max(...candidates.map((candidate) => candidate.canonicalRoot.length));
+    const deepest = candidates.filter((candidate) => candidate.canonicalRoot.length === deepestLength);
+    const teamNames = [...new Set(deepest.map((candidate) => candidate.teamName))].sort();
+    if (teamNames.length > 1) {
+      throw new CoagentError(
+        'conflict',
+        `当前目录「${displayDirectory}」在同一最深仓库根上同时命中多个团队：` +
+          `${teamNames.join('、')}。内核不会按目录顺序猜选；请用 --team 明确指定，` +
+          '并修正重复的 repos.yaml 登记。',
+        {
+          details: {
+            directory: displayDirectory,
+            candidates: deepest.map(({ canonicalRoot: _canonicalRoot, ...candidate }) => candidate),
+          },
+        },
+      );
+    }
+
+    const unavailableTeam = broken.find((team) => team.name === teamNames[0]);
+    if (unavailableTeam !== undefined) {
+      throw new CoagentError(
+        'precondition_failed',
+        `当前目录应由团队「${unavailableTeam.name}」管辖，其 repos.yaml 可读且是最深登记，` +
+          `但该团队配置本身已损坏：${unavailableTeam.message}。` +
+          '请修正团队资产后重试；内核不会退回较浅仓库的其他团队。',
+        {
+          details: {
+            directory: displayDirectory,
+            team: unavailableTeam,
+            candidates: deepest.map(({ canonicalRoot: _canonicalRoot, ...candidate }) => candidate),
+          },
+        },
+      );
+    }
+
+    // 同一团队可以给同一路径保留多个便利名称；团队归属没有歧义时按名称稳定选一个
+    // 仅用于展示，绝不影响实际路由目标。
+    const selected = [...deepest].sort((a, b) =>
+      a.repositoryName.localeCompare(b.repositoryName, 'zh-CN'),
+    )[0]!;
+    return {
+      directory: displayDirectory,
+      match: {
+        teamName: selected.teamName,
+        repositoryName: selected.repositoryName,
+        repositoryPath: selected.repositoryPath,
+      },
+      unreadableTeams: broken,
+    };
   }
 
   /** 团队里已经实例化出来的 Agent（动态层的成员名单要它，`team show` 也要）。 */
@@ -500,6 +616,111 @@ export class TeamAssetService implements TeamAssetLookup {
     const live = await this.options.agents.liveLeaders(team.name);
     if (live.length > 0) throw teamLeaderConflict(team.name, live);
   }
+}
+
+/** 路径比较专用规范化；展示仍保留 repos.yaml 原文。 */
+function canonicalInvocationDirectory(value: string): string {
+  let resolved: string;
+  try {
+    resolved = fs.realpathSync.native(value);
+  } catch (error) {
+    throw new CoagentError(
+      'invalid_request',
+      `仓库路由的调用 cwd 必须是已存在且可解析的真实目录，实得「${value}」。`,
+      { details: { directory: value }, cause: error },
+    );
+  }
+  let isDirectory: boolean;
+  try {
+    isDirectory = fs.statSync(resolved).isDirectory();
+  } catch (error) {
+    throw new CoagentError(
+      'invalid_request',
+      `仓库路由的调用 cwd 在真实路径确认后已无法读取，实得「${value}」。`,
+      { details: { directory: value }, cause: error },
+    );
+  }
+  if (!isDirectory) {
+    throw new CoagentError(
+      'invalid_request',
+      `仓库路由的调用 cwd 必须指向目录，实得「${value}」。`,
+      { details: { directory: value } },
+    );
+  }
+  return resolved;
+}
+
+function canonicalRepositoryPath(
+  value: string,
+  context: { teamName: string; repositoryName: string },
+): string {
+  let resolved = path.resolve(value);
+  let exists = false;
+  try {
+    resolved = fs.realpathSync.native(resolved);
+    exists = true;
+  } catch (error) {
+    const code = filesystemErrorCode(error);
+    if (code !== 'ENOENT') {
+      throw new CoagentError(
+        'precondition_failed',
+        `团队「${context.teamName}」的仓库「${context.repositoryName}」无法解析真实路径` +
+          `（${value}，${code ?? '未知文件系统错误'}）。` +
+          '只有尚未 clone 导致的 ENOENT 可以保留词法路径；权限错误或符号链接循环不会被静默忽略。',
+        {
+          details: {
+            teamName: context.teamName,
+            repositoryName: context.repositoryName,
+            repositoryPath: value,
+            filesystemCode: code,
+          },
+          cause: error,
+        },
+      );
+    }
+    // 可携带团队资产允许仓库尚未 clone；只有 ENOENT 退回词法路径。
+  }
+  if (exists) {
+    let isDirectory: boolean;
+    try {
+      isDirectory = fs.statSync(resolved).isDirectory();
+    } catch (error) {
+      throw new CoagentError(
+        'precondition_failed',
+        `团队「${context.teamName}」的仓库「${context.repositoryName}」在真实路径确认后已无法读取` +
+          `（${value}，${filesystemErrorCode(error) ?? '未知文件系统错误'}）。`,
+        {
+          details: {
+            teamName: context.teamName,
+            repositoryName: context.repositoryName,
+            repositoryPath: value,
+            filesystemCode: filesystemErrorCode(error),
+          },
+          cause: error,
+        },
+      );
+    }
+    if (!isDirectory) {
+      throw new CoagentError(
+        'precondition_failed',
+        `团队「${context.teamName}」的仓库「${context.repositoryName}」必须登记目录，` +
+          `但真实路径指向了普通文件或其他非目录对象（${value}）。`,
+        {
+          details: {
+            teamName: context.teamName,
+            repositoryName: context.repositoryName,
+            repositoryPath: value,
+          },
+        },
+      );
+    }
+  }
+  return resolved;
+}
+
+function filesystemErrorCode(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return null;
+  return typeof error.code === 'string' ? error.code : null;
 }
 
 /** 实例化出来的 Agent 默认名。稳定可推导，人一眼能看出它是哪个模板成员。 */

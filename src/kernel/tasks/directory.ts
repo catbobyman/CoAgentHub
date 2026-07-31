@@ -98,6 +98,9 @@ function renderPlanTemplate(): string {
   ].join('\n');
 }
 
+const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
 /**
  * 幂等性刻意不做在这里：目录已存在一律报 `conflict`。
  *
@@ -126,14 +129,40 @@ export function createTaskDirectory(dir: string, input: CreateTaskDirectoryInput
     fs.writeFileSync(layout.result, renderResultTemplate(), 'utf8');
     return layout;
   } catch (error) {
+    let cleanupFailed = false;
+    let cleanupError: unknown;
     if (ownsDirectory) {
       // 外层 TaskService 只有在本函数返回后才登记 undo；因此本函数必须收拾自己
       // 尚未返回的半成品。清理异常不能覆盖真正导致物化失败的原始错误。
       try {
         removeTaskDirectory(dir);
-      } catch {
-        // Preserve the original materialization error.
+      } catch (caught) {
+        cleanupFailed = true;
+        cleanupError = caught;
       }
+    }
+    if (cleanupFailed) {
+      const primaryMessage = errorMessage(error);
+      const cleanupMessage = errorMessage(cleanupError);
+      const partialDirectoryRetained = fs.existsSync(dir);
+      throw new CoagentError(
+        'internal',
+        `任务目录物化失败，且清理半成品也失败；` +
+          (partialDirectoryRetained
+            ? `半成品目录仍保留：${dir}。`
+            : `目录当前已不存在，但完整清理无法确认：${dir}。`) +
+          `原始失败：${primaryMessage}；清理失败：${cleanupMessage}`,
+        {
+          details: {
+            dir,
+            primaryError: primaryMessage,
+            cleanupError: cleanupMessage,
+            partialDirectoryRetained,
+            rolledBack: false,
+          },
+          cause: error,
+        },
+      );
     }
     if (
       !ownsDirectory &&

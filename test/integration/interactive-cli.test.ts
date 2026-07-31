@@ -296,7 +296,7 @@ describe('裸 coagent 的轻量 Manager 对话（SPEC §13）', () => {
         {
           method: 'POST',
           url: '/api/work',
-          body: { request: '第一问', requireManager: true },
+          body: { request: '第一问', requireManager: true, cwd: fs.realpathSync(ROOT) },
         },
         {
           method: 'POST',

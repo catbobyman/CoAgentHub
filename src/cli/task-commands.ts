@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import type { Command } from 'commander';
 import { CoagentError, EXIT_OK, EXIT_REJECTED } from '../shared/errors.js';
 import { parseTargetRef } from '../shared/ids.js';
@@ -436,6 +437,9 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
         const { client } = await connect(out, resolveAutoStart(command));
         const started = await client.post<StartWorkResponse>('/api/work', {
           request,
+          // daemon 的 cwd 是它自己的安装/启动目录，不能拿来猜用户当前站在哪个仓库。
+          // 现存目录 realpath 后再上送，repos.yaml 的符号链接/大小写别名只在内核收敛一次。
+          cwd: fs.realpathSync.native(process.cwd()),
           ...(opts.title ? { title: String(opts.title) } : {}),
           ...(agentRef === undefined ? {} : { agent: agentRef }),
           // 前缀在这里剥掉，id 与名称原样透传给内核解析（SPEC §13：名称仅作便利别名）
@@ -613,6 +617,13 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
       const out = scriptOptions(command);
       await runCommand(out, async () => {
         const opts = command.optsWithGlobals();
+        const spec = String(opts.spec);
+        if (title.trim() === '') {
+          throw new CoagentError('invalid_request', '任务标题不能为空或只包含空白字符。');
+        }
+        if (spec.trim() === '') {
+          throw new CoagentError('invalid_request', '任务需求正文不能为空或只包含空白字符。');
+        }
         const requiresHumanAcceptance = taskReviewMode(command);
         const projectRef =
           opts.project === undefined ? undefined : resolveProjectRef(String(opts.project));
@@ -621,7 +632,7 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
         const { client } = await connect(out, resolveAutoStart(command));
         const created = await client.post<TaskView>('/api/tasks', {
           title,
-          spec: String(command.opts().spec),
+          spec,
           ...(projectRef === undefined ? {} : { projectId: projectRef }),
           ...(teamRef === undefined ? {} : { teamId: teamRef }),
           ...(requiresHumanAcceptance !== undefined ? { requiresHumanAcceptance } : {}),

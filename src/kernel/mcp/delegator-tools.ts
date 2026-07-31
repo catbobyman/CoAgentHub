@@ -83,6 +83,39 @@ async function resolveConversation(
   );
 }
 
+/**
+ * 决定 delegate_task 归到哪条根会话。
+ *
+ * Supervisor 提供的 turnCorrelation 是当前被处理消息的因果根，不能让模型用一个
+ * 显式 conversationId 把它改写掉；否则受团队约束的当前会话可以换线到旧的无约束
+ * 会话，再绕过原团队。没有当前回合关联时仍接受显式 id，兼容旧会话与人工调用。
+ */
+function resolveDelegationConversationId(
+  ctx: DelegatorToolContext,
+  requestedConversationId?: string,
+): string | null {
+  const currentConversationId = ctx.turnCorrelation?.conversationId ?? null;
+  if (
+    currentConversationId !== null &&
+    requestedConversationId !== undefined &&
+    requestedConversationId !== currentConversationId
+  ) {
+    throw new CoagentError(
+      'conflict',
+      `当前回合已关联根会话 ${currentConversationId}，delegate_task 不能改为 ` +
+        `${requestedConversationId}。请省略 conversationId，或原样传当前根会话。`,
+      {
+        details: {
+          currentConversationId,
+          requestedConversationId,
+          sourceMessageSeq: ctx.turnCorrelation?.messageSeq ?? null,
+        },
+      },
+    );
+  }
+  return currentConversationId ?? requestedConversationId ?? null;
+}
+
 export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolContext): void {
   const actor = actorForAgent(ctx.agent.id);
 
@@ -243,8 +276,9 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           .optional()
           .describe(
             '归属团队（团队名，即 ~/.coagenthub/teams/ 下的目录名）。挂上之后这个任务的' +
-              '全部事件都会出现在团队频道里。省略时按执行者自己的团队归属推定——' +
-              '按模板实例化出来的 Worker 本来就带着它，通常你不必显式给',
+              '全部事件都会出现在团队频道里。省略时优先继承相关 Conversation 的团队约束；' +
+              'Conversation 无约束时才按执行者自己的团队归属推定——按模板实例化出来的' +
+              ' Worker 本来就带着它，通常你不必显式给',
           ),
         note: z.string().max(4000).optional().describe('给执行者的额外交代，可省'),
         requiresHumanAcceptance: z
@@ -266,12 +300,15 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
       idempotencyKey,
     }) =>
       guard(async () => {
-        const effectiveConversationId =
-          conversationId ?? ctx.turnCorrelation?.conversationId ?? null;
+        const effectiveConversationId = resolveDelegationConversationId(ctx, conversationId);
+        const effectiveTeamId = await ctx.taskService.resolveEffectiveDelegationTeam({
+          conversationId: effectiveConversationId,
+          requestedTeamId: teamId ?? null,
+        });
         await ctx.taskService.assertAgentMayDelegateTo({
           delegatorAgentId: ctx.agent.id,
           assignee,
-          teamId: teamId ?? null,
+          teamId: effectiveTeamId,
         });
         const task = await ctx.taskService.delegate({
           title,
@@ -280,7 +317,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           delegatedBy: actor,
           conversationId: effectiveConversationId,
           projectId: projectId ?? null,
-          teamId: teamId ?? null,
+          teamId: effectiveTeamId,
           note: note ?? null,
           ...(requiresHumanAcceptance !== undefined ? { requiresHumanAcceptance } : {}),
           idempotencyKey: idempotencyKey ?? null,

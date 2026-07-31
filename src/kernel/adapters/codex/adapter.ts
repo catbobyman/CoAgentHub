@@ -4,7 +4,13 @@ import { CoagentError } from '../../../shared/errors.js';
 import { configFilePath } from '../../../shared/paths.js';
 import { approvalRefusalError, decideApprovalTool } from '../approval.js';
 import { createLineSplitter } from '../jsonl.js';
-import { execCli, forceKillProcessTree, killProcessTree, resolveExecutable, spawnCli } from '../spawn.js';
+import {
+  execCli,
+  resolveExecutable,
+  spawnCli,
+  terminateProcessTreeAndWait,
+  type ProcessTreeKiller,
+} from '../spawn.js';
 import { MCP_SERVER_NAME } from '../../mcp/config.js';
 import { createCodexNormalizer } from './normalize.js';
 import type {
@@ -96,6 +102,10 @@ export interface CodexAdapterOptions {
    */
   ignoreUserConfig?: boolean;
   onLog?: (message: string) => void;
+  /** 进程树边界的测试注入点；生产调用不传。 */
+  processTreeKiller?: ProcessTreeKiller;
+  /** 最终强杀后等待 close 的宽限；仅测试缩短，生产默认 3 秒。 */
+  killGraceMs?: number;
 }
 
 /**
@@ -384,6 +394,8 @@ class CodexSession implements AgentSession {
       env: NodeJS.ProcessEnv;
       permission: PermissionArgs;
       ignoreUserConfig: boolean;
+      processTreeKiller?: ProcessTreeKiller;
+      killGraceMs: number;
       onLog?: ((message: string) => void) | undefined;
     },
   ) {
@@ -712,7 +724,7 @@ class CodexSession implements AgentSession {
    *
    * 一次性形态里没有"关掉 stdin 让它自然收尾"这一步——stdin 在起进程时就已经关了。
    * 所以策略是：给正在跑的回合一小段时间自己跑完，超时就**精确按 pid 杀掉整棵进程树**
-   * （见 spawn.ts 的 killProcessTree：只杀这一个 pid 及其子孙，绝不批量杀进程）。
+   * （见 spawn.ts 的 terminateProcessTreeAndWait：只杀这一个 pid 及其子孙，且确认退出）。
    */
   async stop(options: { timeoutMs?: number; force?: boolean } = {}): Promise<SessionExit> {
     if (this.settled) return this.exited;
@@ -738,20 +750,26 @@ class CodexSession implements AgentSession {
     const graceMs = options.timeoutMs ?? DEFAULT_STOP_GRACE_MS;
 
     if (options.force === true) {
-      await forceKillProcessTree(child);
-      if ((await raceWithTimeout(closed, options.timeoutMs ?? KILL_GRACE_MS)) === 'timeout') {
-        throw new CoagentError(
-          'internal',
-          `Agent ${this.agentId} 的进程树在强制终止后仍未退出。`,
-          { details: { agentId: this.agentId, pid: child.pid } },
-        );
-      }
+      await terminateProcessTreeAndWait(child, closed, {
+        exitTimeoutMs: options.timeoutMs ?? this.config.killGraceMs,
+        ...(this.config.processTreeKiller === undefined
+          ? {}
+          : { kill: this.config.processTreeKiller }),
+        failureMessage: `Agent ${this.agentId} 的进程树在强制终止后仍未退出。`,
+        details: { agentId: this.agentId },
+      });
       return finish();
     }
 
     if ((await raceWithTimeout(closed, graceMs)) === 'timeout') {
-      killProcessTree(child);
-      await raceWithTimeout(closed, KILL_GRACE_MS);
+      await terminateProcessTreeAndWait(child, closed, {
+        exitTimeoutMs: this.config.killGraceMs,
+        ...(this.config.processTreeKiller === undefined
+          ? {}
+          : { kill: this.config.processTreeKiller }),
+        failureMessage: `Agent ${this.agentId} 的进程树在最终升级后仍未退出。`,
+        details: { agentId: this.agentId },
+      });
     }
     return finish();
   }
@@ -920,6 +938,10 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): CliAdapte
         env: env as NodeJS.ProcessEnv,
         permission,
         ignoreUserConfig,
+        ...(options.processTreeKiller === undefined
+          ? {}
+          : { processTreeKiller: options.processTreeKiller }),
+        killGraceMs: options.killGraceMs ?? KILL_GRACE_MS,
         ...(options.onLog !== undefined ? { onLog: options.onLog } : {}),
       });
     },

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { CoagentError } from '../../shared/errors.js';
+import { CoagentError, toCoagentError } from '../../shared/errors.js';
 import { ID_PREFIX, newId } from '../../shared/ids.js';
 // 「这个状态会不会被消息唤醒」的唯一判据（SPEC §7）。散落的手写副本正是它要消灭的东西。
 import { wakesOnMessage, type AgentState } from '../agents/types.js';
@@ -54,7 +54,7 @@ import { PROJECT_EVENT_TYPES } from '../projects/events.js';
 import { isProjectOpenForWork } from '../projects/state-machine.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import { SPACE_EVENT_TYPES } from '../spaces/events.js';
-import type { TeamAssetLookup } from '../teams/types.js';
+import type { TeamAssetLookup, TeamRepositoryResolution } from '../teams/types.js';
 import { actorToMember, formatMemberRef, type SpaceMemberRef } from '../spaces/state-machine.js';
 import {
   CONVERSATION_EVENT_TYPES,
@@ -258,6 +258,23 @@ const clip = (text: string, limit: number): string =>
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+/**
+ * 仓库判定已经完成后，后续选人失败也不能把判定依据丢掉。
+ *
+ * 保留原错误的稳定 code、结构化细节与底层 cause；只追加一份同时适合人类错误文本
+ * 和 JSON error.details 的仓库路由上下文。
+ */
+function repositoryRoutingError(error: unknown, reason: string): CoagentError {
+  const original = toCoagentError(error);
+  return new CoagentError(original.code, `${reason}；${original.message}`, {
+    details: {
+      ...(original.details ?? {}),
+      repositoryRoutingReason: reason,
+    },
+    ...(original.cause !== undefined ? { cause: original.cause } : {}),
+  });
+}
+
 function sagaCompensationError(input: {
   taskId: string;
   action: '指派' | '改派';
@@ -318,6 +335,41 @@ function materializationCompensationError(input: {
         action: input.action,
         primaryError: primary,
         cleanupErrors: [...input.cleanupErrors],
+        rolledBack: false,
+      },
+      cause: input.primary,
+    },
+  );
+}
+
+function conversationConstraintCompensationError(input: {
+  conversationId: string;
+  teamId: string;
+  primary: unknown;
+  cleanupErrors: readonly string[];
+  retainedState: {
+    conversation: 'present' | 'absent' | 'unknown';
+    space: 'present' | 'absent' | 'unknown';
+  };
+  verificationErrors: readonly string[];
+}): CoagentError {
+  const primary = errorMessage(input.primary);
+  return new CoagentError(
+    'internal',
+    `会话 ${input.conversationId} 的团队约束 ${input.teamId} 写入失败，且未能完全回收会话现场：` +
+      `原始失败：${primary}；清理失败：${input.cleanupErrors.join('；')}；` +
+      `现场复核：Conversation=${input.retainedState.conversation}，space=${input.retainedState.space}` +
+      (input.verificationErrors.length === 0
+        ? ''
+        : `；复核失败：${input.verificationErrors.join('；')}`),
+    {
+      details: {
+        conversationId: input.conversationId,
+        teamId: input.teamId,
+        primaryError: primary,
+        cleanupErrors: [...input.cleanupErrors],
+        retainedState: input.retainedState,
+        verificationErrors: [...input.verificationErrors],
         rolledBack: false,
       },
       cause: input.primary,
@@ -409,6 +461,63 @@ export class TaskService {
 
   list(filter: ListTasksFilter = {}): Promise<TaskRecord[]> {
     return this.tasks.list(filter);
+  }
+
+  /**
+   * 解析一次派单真正生效的团队。
+   *
+   * startWork 写下的 Conversation 约束是追加型事实；Manager MCP 必须在层级
+   * 校验之前读取它，TaskService.delegate 也会在物化前再读一次，避免任何入口
+   * 只靠提示词记住人的团队选择。
+   */
+  async resolveEffectiveDelegationTeam(input: {
+    conversationId?: string | null;
+    requestedTeamId?: string | null;
+  }): Promise<string | null> {
+    const requestedTeamId = input.requestedTeamId ?? null;
+    if (input.conversationId === null || input.conversationId === undefined) {
+      return requestedTeamId === null
+        ? null
+        : await this.options.teams.requireTeamName(requestedTeamId);
+    }
+
+    await this.conversations.require(input.conversationId);
+    const [constraint] = await this.options.eventLog.query({
+      conversationId: input.conversationId,
+      types: [CONVERSATION_EVENT_TYPES.teamConstrained],
+      limit: 1,
+    });
+    if (constraint === undefined) {
+      return requestedTeamId === null
+        ? null
+        : await this.options.teams.requireTeamName(requestedTeamId);
+    }
+    if (constraint.teamId === null) {
+      throw new CoagentError('internal', `会话 ${input.conversationId} 的团队约束事件缺少 teamId`, {
+        details: { conversationId: input.conversationId, eventId: constraint.id },
+      });
+    }
+    const constrainedTeamId = await this.options.teams.requireTeamName(constraint.teamId);
+    if (requestedTeamId !== null && requestedTeamId !== constrainedTeamId) {
+      throw new CoagentError(
+        'conflict',
+        `会话 ${input.conversationId} 已锁定团队 ${constrainedTeamId}，` +
+          `delegate_task 不能改为 ${requestedTeamId}。请沿用原团队，或另开一条工作会话。`,
+        {
+          details: {
+            conversationId: input.conversationId,
+            constrainedTeamId,
+            requestedTeamId,
+            source:
+              constraint.payload.source === 'explicit' ||
+              constraint.payload.source === 'repository'
+                ? constraint.payload.source
+                : 'unknown',
+          },
+        },
+      );
+    }
+    return constrainedTeamId;
   }
 
   /**
@@ -523,6 +632,39 @@ export class TaskService {
 
   listConversationLinks(conversationId: string): Promise<ConversationLink[]> {
     return this.conversations.links(conversationId);
+  }
+
+  private async inspectConversationScene(conversationId: string): Promise<{
+    retainedState: {
+      conversation: 'present' | 'absent' | 'unknown';
+      space: 'present' | 'absent' | 'unknown';
+    };
+    verificationErrors: string[];
+  }> {
+    let conversation: 'present' | 'absent' | 'unknown' = 'unknown';
+    let space: 'present' | 'absent' | 'unknown' = 'unknown';
+    const verificationErrors: string[] = [];
+    try {
+      conversation =
+        (await this.conversations.findById(conversationId)) === null ? 'absent' : 'present';
+    } catch (error) {
+      verificationErrors.push(`Conversation：${errorMessage(error)}`);
+    }
+    try {
+      await this.options.spaces.resolve(`conversation:${conversationId}`);
+      space = 'present';
+    } catch (error) {
+      if (
+        error instanceof CoagentError &&
+        error.details?.subjectType === 'conversation' &&
+        error.details?.subjectId === conversationId
+      ) {
+        space = 'absent';
+      } else {
+        verificationErrors.push(`space：${errorMessage(error)}`);
+      }
+    }
+    return { retainedState: { conversation, space }, verificationErrors };
   }
 
   /** 某个参与者（human / agent:<id>）名下的会话，最近的在前。 */
@@ -1298,17 +1440,22 @@ export class TaskService {
    * 的是 `{ agent, reason }` 而不是光一个 id——理由是要打给用户看的，
    * 不是可有可无的调试信息。
    *
-   * 07 号票会在这里加"仓库注册表匹配"这一档（在 repo 目录下 `coagent do`
-   * 自动路由到管辖团队）；04 号票会加"Manager 选团队"。两者都只是多一档，
-   * 返回形状不变。
+   * 仓库注册表只决定团队上下文；真正选人仍在这里，而且被限定在该团队内。
+   * 这样“当前目录属于谁”与“此刻谁可接活”不会被揉成一套隐式猜测。
    */
-  async routeWorker(explicit?: string | null): Promise<{ agent: TaskAgentRef; reason: string }> {
+  async routeWorker(
+    explicit?: string | null,
+    teamId?: string | null,
+  ): Promise<{ agent: TaskAgentRef; reason: string }> {
     if (explicit) {
       const agent = await this.options.agents.get(explicit);
       return { agent, reason: `你用 --agent 显式指定了 ${agent.name}` };
     }
 
-    const workers = await this.options.agents.list({ role: 'worker' });
+    const workers = await this.options.agents.list({
+      role: 'worker',
+      ...(teamId ? { teamId } : {}),
+    });
     // 判据走 wakesOnMessage（同 startWorkViaManager）：手写的 `!== disabled && !== error`
     // 每多一处就多一个"新增第五个状态时会漏改"的地方
     const usable = workers.filter(
@@ -1319,33 +1466,48 @@ export class TaskService {
       // "没有 Worker"与"有 Leader 但没有 Worker"的下一步不一样（06 号票）：
       // 直派这条路是人绕过 Manager 的控制面，它不该在队里明明站着一个 Leader 时
       // 只会说"先建一个 Worker"——那是把人往"自己拆活直接派"上引，正是不越级要防的。
-      const leaders = (await this.options.agents.list({ role: 'leader' })).filter(
+      const leaders = (await this.options.agents.list({
+        role: 'leader',
+        ...(teamId ? { teamId } : {}),
+      })).filter(
         (a) => a.state !== undefined && wakesOnMessage(a.state as AgentState),
       );
       throw new CoagentError(
         'precondition_failed',
         (workers.length === 0
-          ? '当前没有任何 Worker Agent。先建一个：`coagent agent create <名称> --cwd <目录>`。'
-          : '现有的 Worker Agent 都处于停用或异常态，无法派单。用 `coagent agent list` 查看，再 `coagent agent wake <名称>` 恢复。') +
+          ? teamId
+            ? `团队 ${teamId} 当前没有任何 Worker Agent。请先按团队模板起人，或用 --agent 明确指定可承接者。`
+            : '当前没有任何 Worker Agent。先建一个：`coagent agent create <名称> --cwd <目录>`。'
+          : `${teamId ? `团队 ${teamId} 的` : '现有的'} Worker Agent 都处于停用或异常态，无法派单。` +
+            '用 `coagent agent list` 查看，再 `coagent agent wake <名称>` 恢复。') +
           (leaders.length > 0
             ? `\n（可用的 Team Leader：${leaders.map((a) => a.name).join('、')}。` +
               '整块活可以直接派给 Leader，由它在团队内部拆解与分派：`--agent <Leader 名>`。)'
             : ''),
-        { details: { workerCount: workers.length, leaderCount: leaders.length } },
+        { details: { teamId: teamId ?? null, workerCount: workers.length, leaderCount: leaders.length } },
       );
     }
     if (usable.length > 1) {
       throw new CoagentError(
         'invalid_request',
-        `有 ${usable.length} 个可用的 Worker（${usable.map((a) => a.name).join('、')}），` +
+        `${teamId ? `团队 ${teamId} 有` : '有'} ${usable.length} 个可用的 Worker` +
+          `（${usable.map((a) => a.name).join('、')}），` +
           '内核不替你猜派给谁。请用 `--agent <名称>` 指定。' +
           '（自动选人是 Manager 的职责，由后续版本提供。）',
-        { details: { candidates: usable.map((a) => ({ id: a.id, name: a.name })) } },
+        {
+          details: {
+            teamId: teamId ?? null,
+            candidates: usable.map((a) => ({ id: a.id, name: a.name })),
+          },
+        },
       );
     }
 
     const only = usable[0]!;
-    return { agent: only, reason: `当前只有 ${only.name} 一个可用 Worker，自动路由给它` };
+    return {
+      agent: only,
+      reason: `${teamId ? `团队 ${teamId} 内` : '当前'}只有 ${only.name} 一个可用 Worker，自动路由给它`,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -1476,6 +1638,10 @@ export class TaskService {
         },
         async () => {
           const task = await this.tasks.require(request.taskId);
+          // create 与 assign 可以相隔很久：创建时还在跑的项目，到真正指派时
+          // 可能已被人暂停。开工闸门必须在这个最后可决定点重新校验，并且
+          // 放在状态迁移、成员同步与通知之前，失败时一个副作用都不留。
+          if (task.projectId !== null) await this.requireProjectOpenForWork(task.projectId);
           const assignee = await this.options.agents.get(request.assignee);
           this.assertExecutableAssignee(assignee);
           const note = request.note ?? `指派给 ${assignee.name}`;
@@ -1516,6 +1682,15 @@ export class TaskService {
             this.options.onLog?.(`任务 ${assigned.id} 已指派给 ${assignee.name}`);
             return assigned;
           } catch (error) {
+            if (
+              error instanceof CoagentError &&
+              error.details?.retainedAssigneeAgentId === assignee.id
+            ) {
+              // attach 自身已确认新成员仍在（或 DB 中断导致无法证明它不在）。
+              // 此时把任务单边退回 unassigned 只会制造第二个不一致；保留 assigned
+              // 权威并把双重原因原样上报。
+              throw error;
+            }
             if (memberAdded) {
               try {
                 await this.options.spaces.detachTaskAssigneeForRollback({
@@ -1643,24 +1818,24 @@ export class TaskService {
     // 让它在"什么都还没建"的时候失败，回滚就完全不必发生。
     const assignee = await this.options.agents.get(input.assignee);
     this.assertExecutableAssignee(assignee);
-    if (input.conversationId) await this.conversations.require(input.conversationId);
+    const constrainedOrRequestedTeamId = await this.resolveEffectiveDelegationTeam({
+      conversationId: input.conversationId,
+      requestedTeamId: input.teamId,
+    });
     // 校验的是**生效的**那个项目引用（显式参数优先，其次是执行者自己的归属），
     // 而不是只校验显式参数：落库的是哪个就该校验哪个。
     const projectRef = input.projectId ?? assignee.projectId ?? null;
     const effectiveProjectId =
       projectRef === null ? null : (await this.requireProjectOpenForWork(projectRef)).id;
-    // 团队与项目在这里刻意**不同款**：只校验**显式给的**那个引用，不校验执行者
-    // 自己带的团队归属。
+    // 团队与项目在这里刻意**不同款**：Conversation 硬约束或本次显式给出的
+    // 团队引用会被校验；只有最后回退到执行者自身归属时不重新校验团队资产。
     //
     // 理由是团队是**文件资产**，一个目录随时可能被人删掉或改名，而那不该让这个
     // Worker 从此再也接不到活——它照样能干、照样能提交，只是任务归到了一个
     // 目录已经不在的团队名下（事件仍带 team_id，历史依旧可追）。
     // 动态层那边对同一件事也是降级处理（见 prompts/collect.ts），两处口径一致。
     // 显式参数才是"人/Manager 刚刚敲进来、可能敲错"的那个，它必须当场炸。
-    const effectiveTeamId =
-      input.teamId !== null && input.teamId !== undefined
-        ? await this.options.teams.requireTeamName(input.teamId)
-        : (assignee.teamId ?? null);
+    const effectiveTeamId = constrainedOrRequestedTeamId ?? assignee.teamId ?? null;
 
     const taskId = newId('task');
     const dir = path.join(this.options.tasksRoot, taskId);
@@ -1814,6 +1989,8 @@ export class TaskService {
    */
   async startWork(input: {
     request: string;
+    /** CLI 发起时的绝对 cwd；daemon 不能用自己的 cwd 代替它做仓库路由。 */
+    cwd?: string;
     title?: string | null;
     assignee?: string | null;
     teamId?: string | null;
@@ -1849,15 +2026,30 @@ export class TaskService {
       );
     }
 
+    // 显式上下文永远优先；只有人没有点名团队/执行者时，才让 repos.yaml 提供团队
+    // 上下文。匹配在建会话之前完成，冲突不会留下空 Conversation。
+    const explicitTeam =
+      input.teamId === null || input.teamId === undefined
+        ? null
+        : await this.options.teams.requireTeamName(input.teamId);
+    const repositoryResolution =
+      input.cwd !== undefined && explicitTeam === null && !input.assignee
+        ? await this.options.teams.resolveRepositoryRoute(input.cwd)
+        : null;
+    const inferredTeam = repositoryResolution?.match?.teamName ?? null;
+    const effectiveTeam = explicitTeam ?? inferredTeam;
+    const repositoryReason = this.repositoryRoutingReason({
+      cwd: input.cwd ?? null,
+      resolution: repositoryResolution,
+      explicitTeam,
+      explicitAssignee: Boolean(input.assignee),
+    });
+
     if (manager !== null && !input.assignee) {
       // 人的显式指定一律**当场校验、原样带到派单那一刻**（下面的 hint），
       // 而不是静默丢掉——静默丢掉时人会以为自己指定成功了（SPEC §13：不静默猜测）。
       // `--team` 从 05 号票起可用：delegate_task 有了 teamId，Manager 还能照这个
       // 模板实例化 Worker。`--project` 从 08 号票起可用。
-      const team =
-        input.teamId === null || input.teamId === undefined
-          ? null
-          : await this.options.teams.requireTeamName(input.teamId);
       // 项目得先存在且能接活，否则人会以为自己归好类了，而 Manager 派单时才失败
       const project =
         input.projectId === null || input.projectId === undefined
@@ -1868,8 +2060,14 @@ export class TaskService {
         request: input.request,
         title,
         actor,
-        ...(team !== null ? { team } : {}),
+        ...(effectiveTeam !== null
+          ? {
+              team: effectiveTeam,
+              teamSource: explicitTeam !== null ? ('explicit' as const) : ('repository' as const),
+            }
+          : {}),
         ...(project !== null ? { project } : {}),
+        ...(repositoryReason !== null ? { routingReason: repositoryReason } : {}),
         ...(input.requiresHumanAcceptance !== undefined
           ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
           : {}),
@@ -1877,7 +2075,20 @@ export class TaskService {
     }
 
     // 直派：路由先行，派不出去就别建会话，免得每次手滑都留一条空对话
-    const routed = await this.routeWorker(input.assignee ?? null);
+    let routed: { agent: TaskAgentRef; reason: string };
+    try {
+      routed = await this.routeWorker(input.assignee ?? null, effectiveTeam);
+    } catch (error) {
+      if (repositoryReason === null) throw error;
+      throw repositoryRoutingError(error, repositoryReason);
+    }
+    // 与 manager 分支同款纪律：项目引用在建会话之前解析并校验开放状态。
+    // 否则 missing/paused 的项目会在 delegate 里才炸，而 Conversation、
+    // 空间与首条消息已经落库——一条永远派不出去的空人机频道。
+    const project =
+      input.projectId === null || input.projectId === undefined
+        ? null
+        : await this.requireProjectOpenForWork(input.projectId);
     const conversation = await this.doCreateConversation({ title, createdBy: actor });
     await this.postConversationMessage({
       conversationId: conversation.id,
@@ -1892,8 +2103,8 @@ export class TaskService {
       assignee: routed.agent.id,
       delegatedBy: actor,
       conversationId: conversation.id,
-      teamId: input.teamId ?? null,
-      projectId: input.projectId ?? null,
+      teamId: effectiveTeam,
+      projectId: project !== null ? project.id : null,
       ...(input.requiresHumanAcceptance !== undefined
         ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
         : {}),
@@ -1908,13 +2119,56 @@ export class TaskService {
         mode: 'direct',
         agentId: routed.agent.id,
         agentName: routed.agent.name,
-        reason: this.directRoutingReason(routed.reason, {
-          bypassed: input.direct === true,
-          explicitAssignee: Boolean(input.assignee),
-          managerExists: manager !== null,
-        }),
+        reason: [
+          repositoryReason,
+          this.directRoutingReason(routed.reason, {
+            bypassed: input.direct === true,
+            explicitAssignee: Boolean(input.assignee),
+            managerExists: manager !== null,
+          }),
+        ]
+          .filter((part): part is string => part !== null)
+          .join('；'),
       },
     };
+  }
+
+  /** 把仓库匹配的每一种分支都翻译成用户可见理由；不存在静默的“没匹配上”。 */
+  private repositoryRoutingReason(input: {
+    cwd: string | null;
+    resolution: TeamRepositoryResolution | null;
+    explicitTeam: string | null;
+    explicitAssignee: boolean;
+  }): string | null {
+    if (input.cwd === null) return null;
+    if (input.explicitAssignee || input.explicitTeam !== null) {
+      const explicit = [
+        input.explicitAssignee ? '--agent' : null,
+        input.explicitTeam !== null ? `--team ${input.explicitTeam}` : null,
+      ].filter((part): part is string => part !== null);
+      return `你显式提供了 ${explicit.join(' 与 ')}，优先于当前目录的 repos.yaml 团队推断`;
+    }
+
+    const resolution = input.resolution;
+    if (resolution === null) {
+      // 只可能由未来的非 CLI 调用方触发；仍然明确说没做匹配，不假装已经查过。
+      return `调用方提供了 cwd「${input.cwd}」，但本次没有执行仓库注册表匹配`;
+    }
+    const unreadable =
+      resolution.unreadableTeams.length === 0
+        ? ''
+        : `；另有读不进来的团队配置未参与匹配：${resolution.unreadableTeams
+            .map((team) => team.name)
+            .join('、')}`;
+    if (resolution.match === null) {
+      return `当前目录「${resolution.directory}」未命中任何团队的 repos.yaml；` +
+        `不做团队猜测，按常规规则继续${unreadable}`;
+    }
+    return (
+      `当前目录「${resolution.directory}」位于团队「${resolution.match.teamName}」` +
+      `在 repos.yaml 登记的仓库「${resolution.match.repositoryName}」` +
+      `（${resolution.match.repositoryPath}）内，因此锁定该团队${unreadable}`
+    );
   }
 
   /** 直派模式的路由说明。SPEC §13：必须说清楚为什么走了这条路，不静默猜测。 */
@@ -1956,17 +2210,65 @@ export class TaskService {
       actor: string;
       /** 人指定的团队：转成硬要求，由 Manager 照这个模板起人并在 delegate_task 时带上 */
       team?: string;
+      /** 团队来自显式旗标还是仓库注册表；提示词与用户可见理由不能把两者混称。 */
+      teamSource?: 'explicit' | 'repository';
+      /** repos.yaml 命中/未命中/显式覆盖的完整可审计说明。 */
+      routingReason?: string;
       /** 人指定的归属项目：同样转成硬要求，由 Manager 在 delegate_task 时带上 */
       project?: { id: string; name: string };
       /** 人指定的验收方式：转成给 Manager 的硬要求，由它在 delegate_task 时带上 */
       requiresHumanAcceptance?: boolean;
     },
   ): Promise<StartWorkResult> {
+    if (input.team !== undefined && input.teamSource === undefined) {
+      throw new CoagentError('internal', '会话团队约束缺少来源，无法建立可审计绑定', {
+        details: { teamId: input.team },
+      });
+    }
     const conversation = await this.doCreateConversation({
       title: input.title,
       createdBy: input.actor,
       participants: [input.actor, actorForAgent(manager.id)],
     });
+    if (input.team !== undefined) {
+      try {
+        await this.options.eventLog.append({
+          type: CONVERSATION_EVENT_TYPES.teamConstrained,
+          actor: input.actor,
+          conversationId: conversation.id,
+          teamId: input.team,
+          payload: {
+            teamId: input.team,
+            source: input.teamSource,
+          },
+        });
+      } catch (error) {
+        // runCompensations 逆序执行：先删空间，再删 Conversation；任一步失败仍继续
+        // 下一步，避免一个清理错误遮住另一个残留现场。
+        const cleanupErrors = await runCompensations(
+          [
+            () => this.conversations.hardDeleteForRollback(conversation.id),
+            () =>
+              this.options.spaces.hardDeleteSpaceForSubjectRollback(
+                'conversation',
+                conversation.id,
+              ),
+          ],
+          this.options.onError,
+        );
+        if (cleanupErrors.length > 0) {
+          const scene = await this.inspectConversationScene(conversation.id);
+          throw conversationConstraintCompensationError({
+            conversationId: conversation.id,
+            teamId: input.team,
+            primary: error,
+            cleanupErrors,
+            ...scene,
+          });
+        }
+        throw error;
+      }
+    }
     await this.postConversationMessage({
       conversationId: conversation.id,
       text: input.request,
@@ -2000,7 +2302,8 @@ export class TaskService {
         ...(() => {
           const hints = [
             input.team
-              ? `人指定了这件事交给团队「${input.team}」：delegate_task 时请带 teamId: "${input.team}"；` +
+              ? `${input.teamSource === 'repository' ? '仓库注册表把这件事路由到' : '人指定了这件事交给'}团队` +
+                `「${input.team}」：delegate_task 时请带 teamId: "${input.team}"；` +
                 `队里没有可用的人手时，用 spawn_worker 带 team: "${input.team}" 与 member: <成员名> 按模板起一个。`
               : null,
             input.project
@@ -2026,7 +2329,12 @@ export class TaskService {
         mode: 'manager',
         agentId: manager.id,
         agentName: manager.name,
-        reason: `交给 Manager「${manager.name}」澄清需求；任务在它判断可以开工时才会被物化`,
+        reason: [
+          input.routingReason ?? null,
+          `交给 Manager「${manager.name}」澄清需求；任务在它判断可以开工时才会被物化`,
+        ]
+          .filter((part): part is string => part !== null)
+          .join('；'),
       },
     };
   }
@@ -2938,6 +3246,24 @@ export class TaskService {
           });
           spaceReplaced = true;
 
+          // 先把“任务行 + 线程成员”这个权威提交点写进审计，再发任何
+          // 外部通知。这条 append 失败时仍能安全反向替换成员并恢复任务快照；
+          // 若把它放在通知之后，调用方只会得到“失败”，但新 Worker 已经开工且无法重试。
+          await this.options.eventLog.append({
+            type: TASK_EVENT_TYPES.reassigned,
+            actor: request.actor,
+            taskId: reassigned.id,
+            teamId: reassigned.teamId,
+            projectId: reassigned.projectId,
+            agentId: nextAssignee.id,
+            payload: {
+              note,
+              previousAssigneeAgentId: previousAssigneeId,
+              nextAssigneeAgentId: nextAssignee.id,
+              notificationState: task.status === 'paused' ? 'not_required' : 'pending',
+            },
+          });
+
           if (task.status !== 'paused') {
             // 先让旧执行者确认停手，再把现场交给新人。反过来排序时，
             // 旧人通知失败已经无法阻止新人开工，会造成两人同时改一个任务目录。
@@ -2955,6 +3281,15 @@ export class TaskService {
             });
           }
         } catch (error) {
+          if (
+            error instanceof CoagentError &&
+            error.details?.retainedAssigneeAgentId === nextAssignee.id
+          ) {
+            // 空间层已经复核：旧成员不在、而撤销失败的新成员仍在（或至少无法
+            // 证明已移除）。此时再把任务退回旧执行者只会制造确定的不一致。
+            // 保留当前 task assignee，并把主失败与补偿失败一起交给调用方处理。
+            throw error;
+          }
           if (spaceReplaced) {
             try {
               await this.options.spaces.replaceTaskAssignee({
@@ -3003,22 +3338,30 @@ export class TaskService {
         }
 
         if (task.status === 'blocked') {
-          await this.resolveTaskNotifications(reassigned, 'reassigned', request.actor, note);
+          // Inbox 是事件投影，不是改派权威的一部分。清理失败时保留改派成功，
+          // 同时把错误交给守护日志；否则会出现“返回失败，但任务已换人且不可重试”。
+          await this.resolveTaskNotifications(reassigned, 'reassigned', request.actor, note).catch(
+            (error) => this.options.onError?.(error),
+          );
         }
-        await this.options.eventLog.append({
-          type: TASK_EVENT_TYPES.reassigned,
-          actor: request.actor,
-          taskId: reassigned.id,
-          teamId: reassigned.teamId,
-          projectId: reassigned.projectId,
-          agentId: nextAssignee.id,
-          payload: {
-            note,
-            previousAssigneeAgentId: previousAssigneeId,
-            nextAssigneeAgentId: nextAssignee.id,
-            previousAssigneeNotified,
-          },
-        });
+        if (task.status !== 'paused') {
+          await this.options.eventLog
+            .append({
+              type: TASK_EVENT_TYPES.reassignNotificationsCompleted,
+              actor: ACTOR_KERNEL,
+              taskId: reassigned.id,
+              teamId: reassigned.teamId,
+              projectId: reassigned.projectId,
+              agentId: nextAssignee.id,
+              payload: {
+                previousAssigneeAgentId: previousAssigneeId,
+                nextAssigneeAgentId: nextAssignee.id,
+                previousAssigneeNotified,
+                nextAssigneeNotified: true,
+              },
+            })
+            .catch((error) => this.options.onError?.(error));
+        }
         return reassigned;
       }),
     );

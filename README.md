@@ -67,6 +67,8 @@ coagent task assign task:tsk_042 --agent api-worker --note "现在可以开工"
 
 `say --interrupt` 只对 Agent 和 Task 目标有效。Task 目标会把消息写入任务线程并投给线程成员；Conversation 目标保留在人机频道中，不能使用 `--interrupt`。
 
+在仓库目录（或其子目录）运行 `coagent do` 时，CLI 会把调用时的绝对当前目录交给内核，内核按各团队的 `repos.yaml` 自动推断管辖团队。嵌套仓库取最深登记；同一最深根被多个团队登记时返回冲突，要求显式 `--team`，不会按文件顺序猜。`--team` 或 `--agent` 始终优先于目录推断；没有命中时沿用 Manager/唯一 Worker 的现有路由。无论命中、覆盖还是回退，路由目标与原因都会出现在 stderr 的进度说明及 JSON 结果的 `routing.reason` 中。`--workspace` 只切换 CoAgenthub 数据根，不改变这次调用的仓库目录。
+
 `task create` 只建立 `unassigned` 任务、任务目录和任务线程，不会选择或唤醒 Worker；之后用 `task assign` 完成首次指派。`assign` 只允许 `unassigned → assigned`，会同步任务线程成员并投递完整现场；首次投递失败会补偿回 `unassigned`、空执行者与原成员，不会留下看似已指派但实际无人收到的任务。重复首次指派返回退出码 4，已指派任务改人应使用 `task reassign`。
 
 `emergency-stop` 是物理急停，不是普通的暂停通知。它先按目标找到活动任务与执行者，再按“进程闭包”展开：因为进程按 Agent 停止，同一 Agent 名下所有处于 `assigned` 或 `in_progress` 的任务都会一并暂停，即使其中有任务不直接属于指定的 Task/Project/Team 范围；返回的 summary 会列出实际波及的全部任务。Agent 范围即使没有活动任务也会停止目标进程；`--all --yes` 暂停全部活动任务并停止全部活动 Agent。常规调度变更优先使用 `task pause` 或 `task reassign`。

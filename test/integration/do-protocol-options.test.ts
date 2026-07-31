@@ -212,11 +212,17 @@ describe('统一脚本协议上下文选项', () => {
     assert.deepEqual(workRequests.slice(-2), [
       {
         request: 'root-position',
+        cwd: fs.realpathSync(ROOT),
         agent: 'worker',
         projectId: 'prj_root',
         teamId: 'team_root',
       },
-      { request: 'leaf-position', projectId: 'prj_leaf', teamId: 'team_leaf' },
+      {
+        request: 'leaf-position',
+        cwd: fs.realpathSync(ROOT),
+        projectId: 'prj_leaf',
+        teamId: 'team_leaf',
+      },
     ]);
   });
 

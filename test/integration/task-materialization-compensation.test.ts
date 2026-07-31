@@ -9,6 +9,7 @@ import {
 import { TASK_EVENT_TYPES } from '../../src/kernel/tasks/events.js';
 import type { AppendEventInput, KernelEvent } from '../../src/kernel/events/types.js';
 import { CoagentError } from '../../src/shared/errors.js';
+import { createTaskDirectory } from '../../src/kernel/tasks/directory.js';
 
 describe('任务物化失败补偿（Ticket 19）', () => {
   let env: TaskTestEnv;
@@ -19,6 +20,51 @@ describe('任务物化失败补偿（Ticket 19）', () => {
 
   afterEach(async () => {
     await env.close();
+  });
+
+  it('createTaskDirectory 物化与清理同时失败时如实报告仍保留半成品目录', () => {
+    const dir = path.join(env.tasksRoot, 'partial-directory-retained');
+    const primary = new Error('注入：plan.md 无法写入');
+    const cleanup = new Error('注入：半成品目录无法清理');
+    const originalWriteFileSync = fs.writeFileSync;
+    const originalRmSync = fs.rmSync;
+    fs.writeFileSync = ((file: unknown, ...args: unknown[]) => {
+      if (typeof file === 'string' && path.basename(file) === 'plan.md') throw primary;
+      return Reflect.apply(originalWriteFileSync, fs, [file, ...args]);
+    }) as typeof fs.writeFileSync;
+    fs.rmSync = ((target: unknown, ...args: unknown[]) => {
+      if (target === dir) throw cleanup;
+      return Reflect.apply(originalRmSync, fs, [target, ...args]);
+    }) as typeof fs.rmSync;
+
+    try {
+      assert.throws(
+        () =>
+          createTaskDirectory(dir, {
+            title: '物化失败目录',
+            spec: '清理失败必须向调用方暴露残留现场。',
+            delegatedBy: 'human',
+          }),
+        (error: unknown) => {
+          assert.ok(error instanceof CoagentError);
+          assert.equal(error.code, 'internal');
+          assert.match(error.message, /plan\.md 无法写入/);
+          assert.match(error.message, /半成品目录无法清理/);
+          assert.match(error.message, /半成品目录仍保留/);
+          assert.equal(error.details?.dir, dir);
+          assert.equal(error.details?.primaryError, primary.message);
+          assert.equal(error.details?.cleanupError, cleanup.message);
+          assert.equal(error.details?.partialDirectoryRetained, true);
+          assert.equal(error.details?.rolledBack, false);
+          return true;
+        },
+      );
+      assert.ok(fs.existsSync(dir), '清理失败后目录确实仍在，错误不得谎报已回滚');
+    } finally {
+      fs.writeFileSync = originalWriteFileSync;
+      fs.rmSync = originalRmSync;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('create 构造目录中途失败时保留原错误，且不留下任务记录或半成品目录', async () => {

@@ -6,7 +6,12 @@ import type { ChildProcess } from 'node:child_process';
 import { CoagentError } from '../../../shared/errors.js';
 import { configFilePath } from '../../../shared/paths.js';
 import { createLineSplitter } from '../jsonl.js';
-import { forceKillProcessTree, resolveExecutable, spawnCli } from '../spawn.js';
+import {
+  resolveExecutable,
+  spawnCli,
+  terminateProcessTreeAndWait,
+  type ProcessTreeKiller,
+} from '../spawn.js';
 import { normalizeClaudeCodeLine } from './normalize.js';
 import type {
   AdapterCapabilities,
@@ -62,6 +67,12 @@ export interface ClaudeCodeAdapterOptions {
   /** 显式声明设置来源，见 buildArgs 里关于版本陷阱的注释。 */
   settingSources?: string;
   onLog?: (message: string) => void;
+  /** 进程树边界的测试注入点；生产调用不传。 */
+  processTreeKiller?: ProcessTreeKiller;
+  /** 最终强杀后等待 close 的宽限；仅测试缩短，生产默认 3 秒。 */
+  killGraceMs?: number;
+  /** OS 信号语义的测试注入点；生产调用不传。 */
+  platform?: NodeJS.Platform;
 }
 
 /**
@@ -234,6 +245,11 @@ class ClaudeCodeSession implements AgentSession {
     private readonly invocation: BuiltInvocation,
     child: ChildProcess,
     sessionId: string,
+    private readonly termination: {
+      kill?: ProcessTreeKiller;
+      graceMs: number;
+      platform: NodeJS.Platform;
+    },
   ) {
     this.agentId = spec.agentId;
     this.currentSessionId = sessionId;
@@ -373,34 +389,39 @@ class ClaudeCodeSession implements AgentSession {
     if (child === null) return this.exited;
 
     if (options.force === true) {
-      await forceKillProcessTree(child);
-      if ((await raceWithTimeout(this.exited, options.timeoutMs ?? KILL_GRACE_MS)) === 'timeout') {
-        throw new CoagentError(
-          'internal',
-          `Agent ${this.agentId} 的进程树在强制终止后仍未退出。`,
-          { details: { agentId: this.agentId, pid: child.pid } },
-        );
-      }
+      await terminateProcessTreeAndWait(child, this.exited, {
+        exitTimeoutMs: options.timeoutMs ?? this.termination.graceMs,
+        ...(this.termination.kill === undefined ? {} : { kill: this.termination.kill }),
+        failureMessage: `Agent ${this.agentId} 的进程树在强制终止后仍未退出。`,
+        details: { agentId: this.agentId },
+      });
       return this.exited;
     }
 
     const timeoutMs = options.timeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
     child.stdin?.end();
 
-    const raced = await Promise.race([
-      this.exited,
-      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), timeoutMs)),
-    ]);
-    if (raced !== 'timeout') return raced;
+    if ((await raceWithTimeout(this.exited, timeoutMs)) !== 'timeout') return this.exited;
 
-    child.kill('SIGTERM');
-    const afterTerm = await Promise.race([
-      this.exited,
-      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), KILL_GRACE_MS)),
-    ]);
-    if (afterTerm !== 'timeout') return afterTerm;
+    // Windows 的 SIGTERM 不是可捕获的优雅信号，而是直接 TerminateProcess；先杀父进程
+    // 会让 taskkill /T 再也枚举不到它的工具子孙。Windows 因此直接进入整树强杀；
+    // POSIX 才保留一段 SIGTERM 宽限。
+    if (this.termination.platform !== 'win32') {
+      child.kill('SIGTERM');
+      if ((await raceWithTimeout(this.exited, this.termination.graceMs)) !== 'timeout') {
+        return this.exited;
+      }
+    }
 
-    child.kill('SIGKILL');
+    // spawnCli 在 POSIX 上把 CLI 建成独立进程组；最终升级必须覆盖同组的工具子进程。
+    // 普通 stop 与急停共享同一条“强杀 + close 确认”边界，不能在 taskkill 非零/卡住时
+    // 永久等 this.exited，更不能把未退出的会话伪装成已停。
+    await terminateProcessTreeAndWait(child, this.exited, {
+      exitTimeoutMs: this.termination.graceMs,
+      ...(this.termination.kill === undefined ? {} : { kill: this.termination.kill }),
+      failureMessage: `Agent ${this.agentId} 的进程树在最终升级后仍未退出。`,
+      details: { agentId: this.agentId },
+    });
     return this.exited;
   }
 }
@@ -504,7 +525,13 @@ export function createClaudeCodeAdapter(options: ClaudeCodeAdapterOptions): CliA
         installHint: installHint(),
       });
 
-      return new ClaudeCodeSession(spec, sink, invocation, child, sessionId);
+      return new ClaudeCodeSession(spec, sink, invocation, child, sessionId, {
+        ...(options.processTreeKiller === undefined
+          ? {}
+          : { kill: options.processTreeKiller }),
+        graceMs: options.killGraceMs ?? KILL_GRACE_MS,
+        platform: options.platform ?? process.platform,
+      });
     },
   };
 }

@@ -169,7 +169,15 @@ export interface StartDaemonOptions {
   config: KernelConfig;
   /** 等待守护进程就绪的上限；首次要拉 PG 镜像，默认给足 */
   timeoutMs?: number;
+  /**
+   * 上层整条命令的绝对 deadline（epoch 毫秒）。ensureDaemon 的探测与拉起共用一份预算时
+   * 把它传下来：本次启动的实际截止取 `Date.now() + timeoutMs` 与它的较早者，spawn 前的
+   * 同步预备阶段耗时也计入这份预算。不传则只按 timeoutMs 自算。
+   */
+  deadlineAt?: number;
   onProgress?: (message: string) => void;
+  /** spawn 前同步预备阶段的测试注入点；生产调用不传。 */
+  onSyncStage?: (stage: 'preflight' | 'pre-spawn') => void;
 }
 
 /**
@@ -186,6 +194,15 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
   const timeoutMs = options.timeoutMs ?? 10 * 60 * 1000;
   const onProgress = options.onProgress ?? (() => undefined);
 
+  // 上层（ensureDaemon）可把整条命令的绝对 deadline 传下来；实际截止取两者较早者，
+  // 这样 spawn 前同步阶段的耗时也计入上层总预算，而不是在这里重新起算。
+  const startedAt = Date.now();
+  const deadline = Math.min(startedAt + timeoutMs, options.deadlineAt ?? Number.POSITIVE_INFINITY);
+
+  // 进门先查一次：预算在上游（慢探测、阻塞的进度回调）就已耗尽时，连同步阶段都不该开始。
+  assertStartBudget(deadline, config, 'preflight');
+  options.onSyncStage?.('preflight');
+
   fs.mkdirSync(config.paths.logs, { recursive: true });
   // 清掉上一次的失败交接文件，免得本次成功/失败读到过期原因
   try {
@@ -200,6 +217,16 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
   const { entry, isTypeScript } = resolveDaemonEntry();
   const args = isTypeScript ? ['--import', 'tsx', entry] : [entry];
 
+  // 同步预备阶段的耗时到此全部落在预算里；拉起子进程前再查一次——预算已尽还 spawn，
+  // 等于新建一个没人等得起的后台进程。
+  options.onSyncStage?.('pre-spawn');
+  try {
+    assertStartBudget(deadline, config, 'spawn');
+  } catch (error) {
+    fs.closeSync(logFd);
+    throw error;
+  }
+
   const child = spawn(process.execPath, args, {
     detached: true,
     windowsHide: true,
@@ -213,8 +240,7 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
   });
   child.unref();
 
-  const startedAt = Date.now();
-  const deadline = startedAt + timeoutMs;
+  // startedAt/deadline 已在函数开头按上层 deadlineAt 对齐，不再于 spawn 后重新起算
   // 前 2 秒不吭声（正常启动就这么快，没必要刷屏），之后每 5 秒报一次活
   let nextHeartbeat = startedAt + 2000;
 
@@ -260,8 +286,21 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
   fs.closeSync(logFd);
   throw new CoagentError(
     'timeout',
-    `等待守护进程就绪超时（${Math.round(timeoutMs / 1000)} 秒）。请查看日志：${config.paths.daemonLogFile}`,
+    `等待守护进程就绪超时（${Math.round((deadline - startedAt) / 1000)} 秒）。请查看日志：${config.paths.daemonLogFile}`,
     { details: { logFile: config.paths.daemonLogFile } },
+  );
+}
+
+/**
+ * spawn 前的预算核查：同步预备阶段（建目录、开日志、解析入口）的耗时同样计入预算。
+ * 耗尽就收口报错，而不是拉起一个上层已经等不起的后台进程。
+ */
+function assertStartBudget(deadline: number, config: KernelConfig, phase: 'preflight' | 'spawn'): void {
+  if (deadline - Date.now() > 0) return;
+  throw new CoagentError(
+    'timeout',
+    `守护进程启动预算在进入 ${phase} 阶段前已耗尽，不再拉起后台进程。`,
+    { details: { deadlineAt: deadline, phase, logFile: config.paths.daemonLogFile } },
   );
 }
 
@@ -483,7 +522,22 @@ export async function ensureDaemon(
     onProgress?: (message: string) => void;
   },
 ): Promise<DaemonState> {
-  const probe = await probeDaemon(config, options.timeoutMs);
+  const deadline =
+    options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+  const remainingMs = (phase: 'probe' | 'start'): number | undefined => {
+    if (deadline === undefined || options.timeoutMs === undefined) return undefined;
+    const remaining = Math.ceil(deadline - Date.now());
+    if (remaining <= 0) {
+      throw new CoagentError(
+        'timeout',
+        `确保守护进程就绪的总时限已耗尽（${options.timeoutMs} 毫秒）。`,
+        { details: { timeoutMs: options.timeoutMs, deadlineAt: deadline, phase } },
+      );
+    }
+    return Math.min(options.timeoutMs, remaining);
+  };
+
+  const probe = await probeDaemon(config, remainingMs('probe'));
   if (probe.running && probe.state) return probe.state;
 
   if (!options.autoStart) {
@@ -493,10 +547,16 @@ export async function ensureDaemon(
     );
   }
 
+  // 探测与启动是一条命令的两个阶段。先声称“正在拉起”，再按回调**之后**的时间点重取
+  // 剩余预算：回调本身可能阻塞，先取预算再回调会把回调耗时漏在预算外；而慢探测或
+  // 慢回调已经耗尽总时限时，这里必须直接收口，不能在超时之后才新建一个后台进程。
   options.onProgress?.('守护进程未运行，正在自动拉起…');
+  const startTimeoutMs = remainingMs('start');
   return startDaemon({
     config,
-    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(startTimeoutMs === undefined ? {} : { timeoutMs: startTimeoutMs }),
+    // 绝对 deadline 一并交给 startDaemon：它 spawn 前的同步阶段耗时也计入同一份预算。
+    ...(deadline === undefined ? {} : { deadlineAt: deadline }),
     onProgress: options.onProgress,
   });
 }

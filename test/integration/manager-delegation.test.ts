@@ -23,6 +23,7 @@ import {
 } from '../../src/kernel/tasks/events.js';
 import type { TaskRecord } from '../../src/kernel/tasks/types.js';
 import { TEST_AUTH, authFetch } from '../helpers/api-auth.js';
+import { CoagentError } from '../../src/shared/errors.js';
 
 /**
  * 派单方工具面与验收链（SPEC §5、§10）。
@@ -170,6 +171,10 @@ describe('MCP 工具面的三层分权 (SPEC §10)', () => {
     assert.match(properties?.assignee?.description ?? '', /Manager.*Team Leader.*独立 Worker/);
     assert.match(properties?.assignee?.description ?? '', /Leader.*本团队 Worker/);
     assert.match(properties?.note?.description ?? '', /执行者/);
+    assert.match(
+      properties?.teamId?.description ?? '',
+      /Conversation.*团队约束.*执行者自己的团队/,
+    );
   });
 
   it('Worker 那一侧不受影响：仍然只有执行工具，没有任何派单方工具', async () => {
@@ -272,6 +277,262 @@ describe('MCP 工具面的三层分权 (SPEC §10)', () => {
 });
 
 describe('delegate_task：复用 03 的原子化领域服务 (SPEC §10)', () => {
+  it('Manager MCP 省略 teamId 时先继承 Conversation 硬约束，再做层级校验并按该团队物化', async () => {
+    env.writeTeam('backend', {
+      'team.yaml': ['members:', '  - name: lead', '    role: leader', '    vendor: claude-code'].join('\n'),
+      'prompts/lead.md': '# lead\n',
+    });
+    const leader = await env.agentStore.create({
+      name: 'backend-lead',
+      vendor: 'claude-code',
+      role: 'leader',
+      cwd: env.tasksRoot,
+      teamId: 'backend',
+      sessionId: 'session-backend-lead',
+    });
+    const started = await env.taskService.startWork({
+      request: '整治后端订单服务',
+      teamId: 'backend',
+    });
+    turnCorrelations.set(manager.id, {
+      messageSeq: 30,
+      taskId: null,
+      conversationId: started.conversation.id,
+    });
+    const client = await connect(manager.token);
+
+    const bypass = await client.callTool({
+      name: 'delegate_task',
+      arguments: {
+        title: '不能绕过团队 Leader',
+        spec: '这项工作已被人锁定给 backend 团队。',
+        assignee: worker.name,
+        conversationId: started.conversation.id,
+      },
+    });
+    assert.equal(bypass.isError, true, textOf(bypass));
+    assert.match(textOf(bypass), /conflict/);
+    assert.match(textOf(bypass), /backend/);
+    assert.equal((await env.taskService.list()).length, 0, '层级冲突不得物化任务记录');
+    assert.deepEqual(fs.readdirSync(env.tasksRoot), [], '层级冲突不得留下任务目录');
+
+    const task = await delegateViaTool(client, {
+      title: '交给 backend Leader',
+      assignee: leader.name,
+      conversationId: started.conversation.id,
+    });
+    assert.equal(task.assigneeAgentId, leader.id);
+    assert.equal(task.teamId, 'backend', '最终任务必须继承 Conversation 的团队硬约束');
+  });
+
+  it('Manager MCP 不能用显式 teamId 覆盖 Conversation 团队约束，冲突时零物化', async () => {
+    for (const team of ['backend', 'frontend']) {
+      env.writeTeam(team, {
+        'team.yaml': ['members:', '  - name: lead', '    role: leader', '    vendor: claude-code'].join('\n'),
+        'prompts/lead.md': '# lead\n',
+      });
+    }
+    const frontendLeader = await env.agentStore.create({
+      name: 'frontend-lead',
+      vendor: 'claude-code',
+      role: 'leader',
+      cwd: env.tasksRoot,
+      teamId: 'frontend',
+      sessionId: 'session-frontend-lead',
+    });
+    const started = await env.taskService.startWork({
+      request: '这件事只能交给 backend',
+      teamId: 'backend',
+    });
+    const client = await connect(manager.token);
+
+    const result = await client.callTool({
+      name: 'delegate_task',
+      arguments: {
+        title: '试图改投 frontend',
+        spec: '不得覆盖人已经绑定的团队。',
+        assignee: frontendLeader.name,
+        conversationId: started.conversation.id,
+        teamId: 'frontend',
+      },
+    });
+
+    assert.equal(result.isError, true, textOf(result));
+    assert.match(textOf(result), /conflict/);
+    assert.match(textOf(result), /backend/);
+    assert.match(textOf(result), /frontend/);
+    assert.equal((await env.taskService.list()).length, 0);
+    assert.deepEqual(fs.readdirSync(env.tasksRoot), []);
+    assert.deepEqual(
+      (await env.taskService.listConversationLinks(started.conversation.id)).filter(
+        (link) => link.targetType === 'task',
+      ),
+      [],
+    );
+    assert.equal(
+      (
+        await env.eventLog.query({
+          conversationId: started.conversation.id,
+          types: [CONVERSATION_EVENT_TYPES.taskMaterialized],
+        })
+      ).length,
+      0,
+    );
+    assert.equal(
+      env.delivered.filter((delivery) => delivery.agentId === frontendLeader.id).length,
+      0,
+    );
+  });
+
+  it('Conversation 团队约束优先于覆盖值存在性：任何不同 teamId 都明确报 conflict', async () => {
+    env.writeTeam('backend', {
+      'team.yaml': ['members:', '  - name: lead', '    role: leader', '    vendor: claude-code'].join('\n'),
+      'prompts/lead.md': '# lead\n',
+    });
+    const started = await env.taskService.startWork({
+      request: '这件事只能交给 backend',
+      teamId: 'backend',
+    });
+    const client = await connect(manager.token);
+
+    const result = await client.callTool({
+      name: 'delegate_task',
+      arguments: {
+        title: '试图改成不存在的团队',
+        spec: '不同团队值必须明确违反会话约束。',
+        assignee: worker.name,
+        conversationId: started.conversation.id,
+        teamId: 'ghost-team',
+      },
+    });
+
+    assert.equal(result.isError, true, textOf(result));
+    assert.match(textOf(result), /conflict/);
+    assert.match(textOf(result), /backend/);
+    assert.match(textOf(result), /ghost-team/);
+    assert.equal((await env.taskService.list()).length, 0);
+    assert.deepEqual(fs.readdirSync(env.tasksRoot), []);
+  });
+
+  it('当前受限回合不能用显式无约束 Conversation 换线后直派独立 Worker', async () => {
+    env.writeTeam('backend', {
+      'team.yaml': ['members:', '  - name: lead', '    role: leader', '    vendor: claude-code'].join('\n'),
+      'prompts/lead.md': '# lead\n',
+    });
+    const constrained = await env.taskService.startWork({
+      request: '这件事只能交给 backend',
+      teamId: 'backend',
+    });
+    const unrelated = await env.taskService.createConversation({
+      title: '升级前留下的无约束会话',
+      createdBy: 'human',
+      participants: ['human', `agent:${manager.id}`],
+    });
+    turnCorrelations.set(manager.id, {
+      messageSeq: 31,
+      taskId: null,
+      conversationId: constrained.conversation.id,
+    });
+    const client = await connect(manager.token);
+
+    const result = await client.callTool({
+      name: 'delegate_task',
+      arguments: {
+        title: '试图换线直派',
+        spec: '显式 conversationId 不得覆盖当前回合的根关联。',
+        assignee: worker.name,
+        conversationId: unrelated.id,
+      },
+    });
+
+    assert.equal(result.isError, true, textOf(result));
+    assert.match(textOf(result), /conflict/);
+    assert.match(textOf(result), new RegExp(constrained.conversation.id));
+    assert.match(textOf(result), new RegExp(unrelated.id));
+    assert.equal((await env.taskService.list()).length, 0);
+    assert.deepEqual(fs.readdirSync(env.tasksRoot), []);
+    assert.equal(env.delivered.filter((delivery) => delivery.agentId === worker.id).length, 0);
+  });
+
+  it('当前受限回合不能显式切到另一条受限 Conversation 改投别的团队', async () => {
+    for (const team of ['backend', 'frontend']) {
+      env.writeTeam(team, {
+        'team.yaml': ['members:', '  - name: lead', '    role: leader', '    vendor: claude-code'].join('\n'),
+        'prompts/lead.md': '# lead\n',
+      });
+    }
+    const frontendLeader = await env.agentStore.create({
+      name: 'frontend-lead-for-lineage',
+      vendor: 'claude-code',
+      role: 'leader',
+      cwd: env.tasksRoot,
+      teamId: 'frontend',
+      sessionId: 'session-frontend-lead-for-lineage',
+    });
+    const unrelated = await env.taskService.startWork({
+      request: '另一条 frontend 工作',
+      teamId: 'frontend',
+    });
+    const constrained = await env.taskService.startWork({
+      request: '当前 backend 工作',
+      teamId: 'backend',
+    });
+    turnCorrelations.set(manager.id, {
+      messageSeq: 32,
+      taskId: null,
+      conversationId: constrained.conversation.id,
+    });
+    const client = await connect(manager.token);
+
+    const result = await client.callTool({
+      name: 'delegate_task',
+      arguments: {
+        title: '试图切去 frontend 会话',
+        spec: '当前回合的 backend 根关联不可改写。',
+        assignee: frontendLeader.name,
+        conversationId: unrelated.conversation.id,
+      },
+    });
+
+    assert.equal(result.isError, true, textOf(result));
+    assert.match(textOf(result), /conflict/);
+    assert.match(textOf(result), new RegExp(constrained.conversation.id));
+    assert.match(textOf(result), new RegExp(unrelated.conversation.id));
+    assert.equal((await env.taskService.list()).length, 0);
+    assert.deepEqual(fs.readdirSync(env.tasksRoot), []);
+    assert.equal(
+      env.delivered.filter((delivery) => delivery.agentId === frontendLeader.id).length,
+      0,
+    );
+  });
+
+  it('旧的无团队约束 Conversation 仍兼容：Manager 可直派独立 Worker', async () => {
+    const conversation = await env.taskService.createConversation({
+      title: '升级前留下的普通会话',
+      createdBy: 'human',
+      participants: ['human', `agent:${manager.id}`],
+    });
+    const client = await connect(manager.token);
+
+    const task = await delegateViaTool(client, {
+      title: '旧会话里的独立工作',
+      conversationId: conversation.id,
+      assignee: worker.name,
+    });
+
+    assert.equal(task.assigneeAgentId, worker.id);
+    assert.equal(task.teamId, null);
+    assert.equal(
+      (
+        await env.eventLog.query({
+          conversationId: conversation.id,
+          types: [CONVERSATION_EVENT_TYPES.teamConstrained],
+        })
+      ).length,
+      0,
+    );
+  });
+
   it('省略 conversationId 时继承当前回合，Manager→Leader→Worker 全链仍归到根会话', async () => {
     const leader = await env.createAgent({ name: 'lead-1', role: 'leader' });
     const started = await env.taskService.startWork({ request: '完成一项三层任务' });
@@ -829,6 +1090,201 @@ describe('人机频道与"聊两句不生成任务" (SPEC §4)', () => {
     assert.match(toManager.message.text, /teamId/);
     // 队里没人手时该怎么办也要说清楚——这正是本票给 Manager 的新能力
     assert.match(toManager.message.text, /spawn_worker/);
+  });
+
+  it('manager 模式把生效团队作为结构化、可审计的 Conversation 硬约束持久化', async () => {
+    env.writeTeam('coding', {
+      'team.yaml': ['members:', '  - name: dev', '    role: worker', '    vendor: claude-code'].join('\n'),
+      'prompts/dev.md': '# dev\n',
+    });
+
+    const started = await env.taskService.startWork({
+      request: '给订单服务加限流',
+      teamId: 'coding',
+    });
+
+    const constraints = await env.eventLog.query({
+      conversationId: started.conversation.id,
+      types: [CONVERSATION_EVENT_TYPES.teamConstrained],
+    });
+    assert.equal(constraints.length, 1);
+    assert.equal(constraints[0]!.teamId, 'coding');
+    assert.deepEqual(constraints[0]!.payload, {
+      teamId: 'coding',
+      source: 'explicit',
+    });
+  });
+
+  it('团队约束事件写入失败时回收 Conversation 与空间，且不投递 Manager', async () => {
+    env.writeTeam('coding', {
+      'team.yaml': ['members:', '  - name: dev', '    role: worker', '    vendor: claude-code'].join('\n'),
+      'prompts/dev.md': '# dev\n',
+    });
+    const injected = new Error('注入：团队约束审计写入失败');
+    const originalAppend = env.eventLog.append.bind(env.eventLog);
+    env.eventLog.append = async (input) => {
+      if (input.type === CONVERSATION_EVENT_TYPES.teamConstrained) throw injected;
+      return originalAppend(input);
+    };
+
+    try {
+      await assert.rejects(
+        env.taskService.startWork({ request: '给订单服务加限流', teamId: 'coding' }),
+        (error: unknown) => error === injected,
+      );
+    } finally {
+      env.eventLog.append = originalAppend;
+    }
+
+    assert.deepEqual(await env.taskService.listConversations(), []);
+    assert.deepEqual(await env.spaceService.list({ kind: 'conversation', limit: 20 }), []);
+    assert.deepEqual(env.delivered, []);
+  });
+
+  it('团队约束写入与两项回收都失败时逐项尝试，并结构化报告全部残留原因', async () => {
+    env.writeTeam('coding', {
+      'team.yaml': ['members:', '  - name: dev', '    role: worker', '    vendor: claude-code'].join('\n'),
+      'prompts/dev.md': '# dev\n',
+    });
+    const primary = new Error('注入：团队约束审计失败');
+    const spaceCleanup = new Error('注入：Conversation 空间回收失败');
+    const conversationCleanup = new Error('注入：Conversation 记录回收失败');
+    const originalAppend = env.eventLog.append.bind(env.eventLog);
+    const originalSpaceCleanup =
+      env.spaceService.hardDeleteSpaceForSubjectRollback.bind(env.spaceService);
+    const originalQuery = env.testDb.db.query.bind(env.testDb.db);
+    let conversationCleanupAttempted = false;
+    env.eventLog.append = async (input) => {
+      if (input.type === CONVERSATION_EVENT_TYPES.teamConstrained) throw primary;
+      return originalAppend(input);
+    };
+    env.spaceService.hardDeleteSpaceForSubjectRollback = async () => {
+      throw spaceCleanup;
+    };
+    env.testDb.db.query = (async <R>(sql: string, params?: readonly unknown[]) => {
+      if (/DELETE FROM conversations WHERE id/.test(sql)) {
+        conversationCleanupAttempted = true;
+        throw conversationCleanup;
+      }
+      return originalQuery<R>(sql, params);
+    }) as typeof env.testDb.db.query;
+
+    try {
+      await assert.rejects(
+        env.taskService.startWork({ request: '给订单服务加限流', teamId: 'coding' }),
+        (error: unknown) => {
+          assert.ok(error instanceof CoagentError);
+          assert.equal(error.code, 'internal');
+          assert.match(error.message, /团队约束审计失败/);
+          assert.match(error.message, /Conversation 空间回收失败/);
+          assert.match(error.message, /Conversation 记录回收失败/);
+          assert.equal(error.details?.primaryError, primary.message);
+          assert.deepEqual(error.details?.cleanupErrors, [
+            spaceCleanup.message,
+            conversationCleanup.message,
+          ]);
+          assert.deepEqual(error.details?.retainedState, {
+            conversation: 'present',
+            space: 'present',
+          });
+          assert.equal(error.details?.rolledBack, false);
+          return true;
+        },
+      );
+    } finally {
+      env.eventLog.append = originalAppend;
+      env.spaceService.hardDeleteSpaceForSubjectRollback = originalSpaceCleanup;
+      env.testDb.db.query = originalQuery;
+    }
+
+    assert.equal(conversationCleanupAttempted, true, '空间回收失败后仍必须继续尝试回收会话');
+    assert.equal((await env.taskService.listConversations()).length, 1);
+    assert.equal((await env.spaceService.list({ kind: 'conversation', limit: 20 })).length, 1);
+    assert.deepEqual(env.delivered, []);
+  });
+
+  it('仅空间回收失败时继续删除 Conversation，并报告实际单边残留', async () => {
+    env.writeTeam('coding', {
+      'team.yaml': ['members:', '  - name: dev', '    role: worker', '    vendor: claude-code'].join('\n'),
+      'prompts/dev.md': '# dev\n',
+    });
+    const primary = new Error('注入：团队约束审计失败');
+    const cleanup = new Error('注入：仅 Conversation 空间回收失败');
+    const originalAppend = env.eventLog.append.bind(env.eventLog);
+    const originalSpaceCleanup =
+      env.spaceService.hardDeleteSpaceForSubjectRollback.bind(env.spaceService);
+    env.eventLog.append = async (input) => {
+      if (input.type === CONVERSATION_EVENT_TYPES.teamConstrained) throw primary;
+      return originalAppend(input);
+    };
+    env.spaceService.hardDeleteSpaceForSubjectRollback = async () => {
+      throw cleanup;
+    };
+
+    try {
+      await assert.rejects(
+        env.taskService.startWork({ request: '给订单服务加限流', teamId: 'coding' }),
+        (error: unknown) => {
+          assert.ok(error instanceof CoagentError);
+          assert.equal(error.code, 'internal');
+          assert.deepEqual(error.details?.cleanupErrors, [cleanup.message]);
+          assert.deepEqual(error.details?.retainedState, {
+            conversation: 'absent',
+            space: 'present',
+          });
+          return true;
+        },
+      );
+    } finally {
+      env.eventLog.append = originalAppend;
+      env.spaceService.hardDeleteSpaceForSubjectRollback = originalSpaceCleanup;
+    }
+
+    assert.deepEqual(await env.taskService.listConversations(), []);
+    assert.equal((await env.spaceService.list({ kind: 'conversation', limit: 20 })).length, 1);
+    assert.deepEqual(env.delivered, []);
+  });
+
+  it('仅 Conversation 回收失败时保留空间删除结果，并报告实际单边残留', async () => {
+    env.writeTeam('coding', {
+      'team.yaml': ['members:', '  - name: dev', '    role: worker', '    vendor: claude-code'].join('\n'),
+      'prompts/dev.md': '# dev\n',
+    });
+    const primary = new Error('注入：团队约束审计失败');
+    const cleanup = new Error('注入：仅 Conversation 记录回收失败');
+    const originalAppend = env.eventLog.append.bind(env.eventLog);
+    const originalQuery = env.testDb.db.query.bind(env.testDb.db);
+    env.eventLog.append = async (input) => {
+      if (input.type === CONVERSATION_EVENT_TYPES.teamConstrained) throw primary;
+      return originalAppend(input);
+    };
+    env.testDb.db.query = (async <R>(sql: string, params?: readonly unknown[]) => {
+      if (/DELETE FROM conversations WHERE id/.test(sql)) throw cleanup;
+      return originalQuery<R>(sql, params);
+    }) as typeof env.testDb.db.query;
+
+    try {
+      await assert.rejects(
+        env.taskService.startWork({ request: '给订单服务加限流', teamId: 'coding' }),
+        (error: unknown) => {
+          assert.ok(error instanceof CoagentError);
+          assert.equal(error.code, 'internal');
+          assert.deepEqual(error.details?.cleanupErrors, [cleanup.message]);
+          assert.deepEqual(error.details?.retainedState, {
+            conversation: 'present',
+            space: 'absent',
+          });
+          return true;
+        },
+      );
+    } finally {
+      env.eventLog.append = originalAppend;
+      env.testDb.db.query = originalQuery;
+    }
+
+    assert.equal((await env.taskService.listConversations()).length, 1);
+    assert.deepEqual(await env.spaceService.list({ kind: 'conversation', limit: 20 }), []);
+    assert.deepEqual(env.delivered, []);
   });
 
   it('归属项目从 08 号票起在 manager 模式下也生效，作为硬要求带给 Manager', async () => {

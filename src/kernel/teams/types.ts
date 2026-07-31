@@ -111,8 +111,33 @@ export interface BrokenTeamAsset {
   message: string;
 }
 
+/** `coagent do` 的调用目录命中的一条仓库登记。 */
+export interface TeamRepositoryMatch {
+  teamName: string;
+  repositoryName: string;
+  /** repos.yaml 中写下的绝对路径；用于把路由依据原样展示给人。 */
+  repositoryPath: string;
+}
+
+/**
+ * 仓库目录路由的完整判定结果。
+ *
+ * 读坏的团队不能静默消失；即使它们与当前目录无关，调用方也要能把“哪些配置没有
+ * 参与判定”写进路由理由。匹配冲突则直接抛错，不会返回多个候选让上层再猜一次。
+ */
+export interface TeamRepositoryResolution {
+  directory: string;
+  match: TeamRepositoryMatch | null;
+  unreadableTeams: BrokenTeamAsset[];
+}
+
 /** 团队资产的存在性查询（协作空间域用它验 `team:<name>` 成员真的存在）。 */
 export interface TeamAssetLookup {
   /** 团队不存在或读不进来就抛错；成功则返回规范名（= 目录名）。 */
   requireTeamName(name: string): Promise<string>;
+  /**
+   * 按调用目录匹配 repos.yaml。目录必须是绝对路径；嵌套仓库取最深根，跨团队并列
+   * 命中则抛 conflict。它是 CLI、REST 与未来 GUI 共用的唯一仓库路由判据。
+   */
+  resolveRepositoryRoute(directory: string): Promise<TeamRepositoryResolution>;
 }

@@ -61,6 +61,7 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
       const input = parseOrThrow(startWorkSchema, req.body, '工作');
       const result = await taskService.startWork({
         request: input.request,
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         title: input.title ?? null,
         assignee: input.agent ?? null,
         teamId: input.teamId ?? null,

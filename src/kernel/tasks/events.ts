@@ -51,8 +51,10 @@ export const TASK_EVENT_TYPES = {
   paused: 'task.lifecycle.paused',
   /** 协作式暂停通知失败，任务与线程已恢复到暂停前。 */
   pauseRolledBack: 'task.lifecycle.pause_rolled_back',
-  /** 改派成功。payload 保留新旧执行者以及旧执行者是否收到通知 */
+  /** 改派权威提交；payload 保留新旧执行者以及通知状态（通知完成另记事件）。 */
   reassigned: 'task.lifecycle.reassigned',
+  /** 改派权威落库后，旧 Worker 停手与新 Worker 接手通知已全部投递。 */
+  reassignNotificationsCompleted: 'task.lifecycle.reassign_notifications_completed',
   /** 改派投递/成员同步失败后的补偿回滚；payload 保留新旧执行者与原因 */
   reassignRolledBack: 'task.lifecycle.reassign_rolled_back',
   /** 首次指派失败后的补偿回滚；任务重新变为 unassigned。 */
@@ -103,6 +105,8 @@ export const NOTIFICATION_TASK_EVENT_TYPES = {
 export const CONVERSATION_EVENT_TYPES = {
   created: 'conversation.lifecycle.created',
   message: 'conversation.thread.message',
+  /** startWork 为这条会话锁定的团队；append-only，后续 Manager 派单不得覆盖。 */
+  teamConstrained: 'conversation.routing.team_constrained',
   /** 对话物化成任务的那一刻（SPEC §4：开始执行时物化 Task） */
   taskMaterialized: 'conversation.lifecycle.task_materialized',
   /** 由该会话物化出来的任务关单了；人机频道据此知道"这件事结束了" */

@@ -4,7 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createClaudeCodeAdapter } from '../../src/kernel/adapters/claude-code/adapter.js';
+import {
+  createClaudeCodeAdapter,
+  type ClaudeCodeAdapterOptions,
+} from '../../src/kernel/adapters/claude-code/adapter.js';
+import type { ChildProcess } from 'node:child_process';
+import { CoagentError } from '../../src/shared/errors.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
 import type {
   AgentSession,
@@ -24,6 +29,12 @@ import type {
 
 const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 const FAKE_CLI = path.join(ROOT, 'test', 'helpers', 'fake-claude-cli.mjs');
+const STUBBORN_PROCESS_TREE = path.join(
+  ROOT,
+  'test',
+  'fixtures',
+  'stubborn-process-tree.mjs',
+);
 
 let workDir: string;
 let scratchDir: string;
@@ -64,7 +75,10 @@ interface Behavior {
   mcpStatus?: string;
 }
 
-function adapterWith(behavior: Behavior = {}) {
+function adapterWith(
+  behavior: Behavior = {},
+  overrides: Partial<ClaudeCodeAdapterOptions> = {},
+) {
   return createClaudeCodeAdapter({
     command: process.execPath,
     commandArgs: [FAKE_CLI],
@@ -73,6 +87,7 @@ function adapterWith(behavior: Behavior = {}) {
       ...process.env,
       COAGENT_FAKE_BEHAVIOR: JSON.stringify({ recordFile, stateFile, ...behavior }),
     },
+    ...overrides,
   });
 }
 
@@ -359,6 +374,120 @@ describe('Claude Code 适配器：终止与恢复', () => {
     assert.equal(exit.intentional, true);
     assert.ok(Date.now() - started < 8000, '优雅终止必须有上限，不能永远等下去');
   });
+
+  it('普通 stop 的最终进程树终止无法确认时显式失败，不把它伪装成已退出', async () => {
+    const injected = new CoagentError('internal', 'simulated process-tree termination failure');
+    const { sink, waitFor } = collector();
+    const session = await start(
+      adapterWith(
+        { ignoreStdinEnd: true, ignoreSigterm: true },
+        {
+          platform: 'win32',
+          processTreeKiller: async (child: ChildProcess) => {
+            child.kill('SIGKILL');
+            throw injected;
+          },
+          killGraceMs: 20,
+        },
+      ),
+      spec(),
+      sink,
+    );
+    openSessions.push(session);
+    await session.send({ text: 'hi' });
+    await waitFor((e) => e.kind === 'turn_end', 'turn_end');
+
+    await assert.rejects(session.stop({ timeoutMs: 20 }), (error: unknown) => error === injected);
+    await session.exited;
+  });
+
+  it(
+    'POSIX 普通停机的最终 SIGKILL 会覆盖 CLI 派生的工具子进程',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const grandchildPidFile = path.join(scratchDir, 'stubborn-grandchild.pid');
+      const heartbeatFile = `${grandchildPidFile}.heartbeat`;
+      const nonceFile = `${grandchildPidFile}.nonce`;
+      const adapter = createClaudeCodeAdapter({
+        command: process.execPath,
+        commandArgs: [STUBBORN_PROCESS_TREE, grandchildPidFile],
+        scratchDir,
+        env: process.env,
+      });
+      const session = await start(adapter, spec(), () => undefined);
+
+      let grandchildPid: number | null = null;
+      for (let attempt = 0; attempt < 100 && grandchildPid === null; attempt += 1) {
+        try {
+          const parsed = Number(fs.readFileSync(grandchildPidFile, 'utf8'));
+          if (Number.isInteger(parsed) && parsed > 0) grandchildPid = parsed;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
+      assert.ok(grandchildPid !== null, '假 CLI 应写出工具子进程 pid');
+
+      // nonce 是本 fixture 实例的身份令牌，finally 清理时必须凭它核对，不能只看 PID。
+      let nonce: string | null = null;
+      for (let attempt = 0; attempt < 100 && nonce === null; attempt += 1) {
+        try {
+          const content = fs.readFileSync(nonceFile, 'utf8').trim();
+          if (content.length > 0) nonce = content;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
+      assert.ok(nonce !== null, '假 CLI 应写出 nonce 供清理时核对身份');
+
+      for (let attempt = 0; attempt < 100 && !fs.existsSync(heartbeatFile); attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(fs.existsSync(heartbeatFile), '工具子进程应开始产生心跳');
+
+      try {
+        const exit = await session.stop({ timeoutMs: 50 });
+        assert.equal(exit.intentional, true);
+
+        // 某些容器的 PID 1 不会立即回收僵尸进程，kill(pid, 0) 会把僵尸误判为存活。
+        // 心跳是否继续增长直接回答真正的安全问题：工具进程是否还在后台运行。
+        const stoppedSize = fs.statSync(heartbeatFile).size;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        assert.equal(
+          fs.statSync(heartbeatFile).size,
+          stoppedSize,
+          `工具子进程 ${grandchildPid} 不应在普通停机后继续运行`,
+        );
+      } finally {
+        // PID reuse 防护：只杀仍能证明"自己是本 fixture 实例孙进程"的 PID ——
+        // 心跳最后一行的 nonce/pid 匹配且时间戳新鲜才补刀。
+        // 心跳已停说明进程已随进程组退出，无需补刀；
+        // 身份对不上或文件不可读则拒绝 kill 并告警，
+        // 绝不只凭一个迟到的 PID 文件杀可能已被复用的无关进程。
+        try {
+          const lines = fs
+            .readFileSync(heartbeatFile, 'utf8')
+            .split('\n')
+            .filter((line) => line.trim().length > 0);
+          const lastLine = lines.length > 0 ? lines[lines.length - 1] : undefined;
+          if (lastLine === undefined) throw new Error('心跳文件为空');
+          const last = JSON.parse(lastLine) as { pid?: number; nonce?: string; ts?: number };
+          if (last.pid === grandchildPid && last.nonce === nonce && typeof last.ts === 'number') {
+            if (Date.now() - last.ts <= 2000) {
+              process.kill(grandchildPid, 'SIGKILL');
+            }
+          } else {
+            console.warn(
+              `[stubborn-process-tree] 拒绝清理孙进程 ${grandchildPid}：心跳身份不匹配，PID 可能已被复用`,
+            );
+          }
+        } catch (error) {
+          console.warn(
+            `[stubborn-process-tree] 无法核对孙进程 ${grandchildPid} 的身份，跳过补刀：${String(error)}`,
+          );
+        }
+      }
+    },
+  );
 
   it('进程意外退出时 exited 兑现且标记为非主动（监督者据此重试）', async () => {
     const { sink } = collector();

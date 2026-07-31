@@ -15,6 +15,7 @@ import type {
   TeamMemberAsset,
   TeamRepoAsset,
 } from './types.js';
+import { isFullyQualifiedAbsolutePath } from './paths.js';
 import { parseYaml, stringifyYaml } from './yaml.js';
 
 /**
@@ -189,12 +190,12 @@ function loadRepos(file: string): TeamRepoAsset[] {
       });
     }
     seen.add(repo.name);
-    if (!path.isAbsolute(repo.path)) {
+    if (!isFullyQualifiedAbsolutePath(repo.path)) {
       throw new CoagentError(
         'invalid_request',
-        `${file} 里仓库 "${repo.name}" 的 path 是相对路径（${repo.path}）。` +
-          '相对路径没有明确的基准点——内核的工作目录、团队目录、你敲命令的目录三者都不同，' +
-          '猜错的后果是 worktree 建到别的地方去。请写绝对路径。',
+        `${file} 里仓库 "${repo.name}" 的 path 不是完整绝对路径（${repo.path}）。` +
+          '相对路径没有明确的基准点；Windows 的根相对路径还会继承 daemon 当前驱动器。' +
+          '猜错的后果是 worktree 建到别的地方去。请写完整驱动器路径或 UNC 路径。',
         { details: { file, repo: repo.name, path: repo.path } },
       );
     }
@@ -234,6 +235,57 @@ export function loadAllTeamAssets(teamsRoot: string): {
     }
   }
   return { teams, broken };
+}
+
+/**
+ * 只读各团队的仓库注册表。它故意不经 {@link loadTeamAsset}：成员名单或
+ * 身份提示词读坏，不代表同目录下的 repos.yaml 就不再声明管辖边界。
+ */
+export function loadAllTeamRepositoryAssets(teamsRoot: string): {
+  teams: Array<{ name: string; repos: TeamRepoAsset[] }>;
+  broken: BrokenTeamAsset[];
+} {
+  const teams: Array<{ name: string; repos: TeamRepoAsset[] }> = [];
+  const broken: BrokenTeamAsset[] = [];
+  for (const name of listTeamNames(teamsRoot)) {
+    const dir = path.join(teamsRoot, name);
+    const file = path.join(dir, REPOS_YAML);
+    try {
+      fs.lstatSync(file);
+    } catch (error) {
+      if (filesystemErrorCode(error) === 'ENOENT') {
+        teams.push({ name, repos: [] });
+        continue;
+      }
+      const code = filesystemErrorCode(error);
+      broken.push({
+        name,
+        dir,
+        code: 'precondition_failed',
+        message: `${file} 无法检查（${code ?? '未知文件系统错误'}）。`,
+      });
+      continue;
+    }
+    try {
+      teams.push({ name: assertTeamName(name), repos: loadRepos(file) });
+    } catch (error) {
+      const coagent =
+        error instanceof CoagentError
+          ? error
+          : new CoagentError(
+              'precondition_failed',
+              `${file} 无法读取（${filesystemErrorCode(error) ?? '未知文件系统错误'}）。`,
+              { cause: error },
+            );
+      broken.push({ name, dir, code: coagent.code, message: coagent.message });
+    }
+  }
+  return { teams, broken };
+}
+
+function filesystemErrorCode(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return null;
+  return typeof error.code === 'string' ? error.code : null;
 }
 
 // ---------------------------------------------------------------------------

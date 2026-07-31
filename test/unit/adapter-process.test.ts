@@ -1,17 +1,33 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createLineSplitter } from '../../src/kernel/adapters/jsonl.js';
 import {
   buildCmdShellInvocation,
+  execCli,
   forceKillProcessTree,
   needsCmdShell,
   posixProcessGroupTarget,
   resolveExecutable,
   spawnCli,
 } from '../../src/kernel/adapters/spawn.js';
+
+function fakeOpenChild(pid = 4321): ChildProcess {
+  const child = new EventEmitter() as EventEmitter & Record<string, unknown>;
+  child.pid = pid;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => true;
+  return child as unknown as ChildProcess;
+}
 
 describe('POSIX 进程树边界', () => {
   it('急停向独立进程组发信号，而不是只杀直接子进程', () => {
@@ -66,6 +82,157 @@ describe('POSIX 进程树边界', () => {
         await forceKillProcessTree(child).catch(() => undefined);
       }
     }
+  });
+});
+
+describe('Windows 急停竞态', () => {
+  it(
+    '初检后目标自行退出、taskkill 因找不到 PID 返回非零时按成功收口',
+    async () => {
+      // 全部走 fake OS 边界：绝不能为了验证“陈旧 PID”真的把 taskkill 指向一个
+      // 已退出进程的 PID；它若恰好被系统复用，测试会杀掉无关进程。
+      const staleView = {
+        pid: 4321,
+        exitCode: null,
+        signalCode: null,
+        kill: () => false,
+      } as unknown as ChildProcess;
+      const killer = new EventEmitter() as EventEmitter & {
+        kill: (signal?: NodeJS.Signals) => boolean;
+      };
+      killer.kill = () => true;
+
+      const result = forceKillProcessTree(staleView, {
+        platform: 'win32',
+        taskkillSpawner: () => {
+          queueMicrotask(() => killer.emit('close', 128));
+          return killer as unknown as ChildProcess;
+        },
+        processExists: () => false,
+      });
+      await result;
+    },
+  );
+
+  it('taskkill 失败且目标仍存活时继续明确报错', async () => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => undefined, 1000)'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    assert.ok(child.pid);
+
+    try {
+      await assert.rejects(
+        forceKillProcessTree(child, {
+          platform: 'win32',
+          // 不存在的命令稳定模拟 taskkill 被沙箱拦截/无法启动。
+          taskkillCommand: path.join(os.tmpdir(), 'coagent-taskkill-intentionally-missing.exe'),
+        }),
+        (error: unknown) => {
+          assert.equal((error as { code?: unknown }).code, 'internal');
+          assert.match((error as Error).message, /整棵进程树/);
+          assert.match((error as Error).message, /intentionally-missing/);
+          return true;
+        },
+      );
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  });
+
+  it('taskkill 卡住超过上限时先终止 killer 自身，再显式报告进程树未确认', async () => {
+    let directKillCalls = 0;
+    const target = {
+      pid: 4321,
+      exitCode: null,
+      signalCode: null,
+      kill: () => {
+        directKillCalls += 1;
+        return true;
+      },
+    } as unknown as ChildProcess;
+
+    let killerKillCalls = 0;
+    const killer = new EventEmitter() as EventEmitter & {
+      kill: (signal?: NodeJS.Signals) => boolean;
+    };
+    killer.kill = () => {
+      killerKillCalls += 1;
+      return true;
+    };
+
+    await assert.rejects(
+      forceKillProcessTree(target, {
+        platform: 'win32',
+        taskkillCommand: path.join(os.tmpdir(), 'coagent-taskkill-should-not-be-spawned.exe'),
+        taskkillTimeoutMs: 10,
+        taskkillSpawner: () => killer as unknown as ChildProcess,
+        processExists: () => true,
+      }),
+      (error: unknown) => {
+        assert.equal((error as { code?: unknown }).code, 'internal');
+        assert.match((error as Error).message, /taskkill 超时/);
+        return true;
+      },
+    );
+
+    assert.equal(killerKillCalls, 1, '超时后必须先终止迟到的 taskkill 进程');
+    assert.equal(killer.listenerCount('error'), 0, '结束后不应残留 error listener');
+    assert.equal(killer.listenerCount('close'), 0, '结束后不应残留 close listener');
+    assert.equal(directKillCalls, 1, '目标仍存活时仍应强杀直接子进程作资源兜底');
+  });
+});
+
+describe('一次性 CLI 超时收口', () => {
+  it('强杀请求成功但子进程不 close 时在第二道上限内显式失败', async () => {
+    const child = fakeOpenChild();
+    let killCalls = 0;
+    const startedAt = Date.now();
+
+    await assert.rejects(
+      execCli({
+        command: 'fake-cli-never-spawned',
+        args: [],
+        env: {},
+        timeoutMs: 10,
+        killGraceMs: 10,
+        spawnProcess: () => child,
+        processTreeKiller: async () => {
+          killCalls += 1;
+        },
+      }),
+      (error: unknown) => {
+        assert.equal((error as { code?: unknown }).code, 'internal');
+        assert.match((error as Error).message, /超时.*仍未退出|仍未退出.*超时/);
+        return true;
+      },
+    );
+
+    assert.equal(killCalls, 1);
+    assert.ok(Date.now() - startedAt < 500, 'execCli 不得在 fire-and-forget kill 后永久 pending');
+  });
+
+  it('整树终止本身失败时保留该错误，不继续等待永远不会来的 close', async () => {
+    const child = fakeOpenChild();
+    const injected = new Error('simulated execCli tree-kill failure');
+    const startedAt = Date.now();
+
+    await assert.rejects(
+      execCli({
+        command: 'fake-cli-never-spawned',
+        args: [],
+        env: {},
+        timeoutMs: 10,
+        killGraceMs: 10,
+        spawnProcess: () => child,
+        processTreeKiller: async () => {
+          throw injected;
+        },
+      }),
+      (error: unknown) => error === injected,
+    );
+
+    assert.ok(Date.now() - startedAt < 500, 'kill 失败必须当场显式返回');
   });
 });
 

@@ -11,6 +11,7 @@ import {
   SPACE_STATUSES,
 } from '../spaces/state-machine.js';
 import { TASK_STATUSES } from '../tasks/state-machine.js';
+import { isFullyQualifiedAbsolutePath } from '../teams/paths.js';
 
 /**
  * ## API 字段命名契约：线上一律 **小驼峰**（teamId / projectId / taskId / conversationId）
@@ -300,6 +301,19 @@ export function parseOrThrow<T extends z.ZodTypeAny>(
 export const startWorkSchema = z.strictObject({
   /** 原始诉求，原样落进 spec.md 与会话首条消息 */
   request: z.string().min(1).max(200_000),
+  /**
+   * 发起调用的客户端 cwd；仅用于按 repos.yaml 路由团队。daemon 不能用自己的 cwd
+   * 代替它，否则全局安装的 CLI 与后台进程会稳定地路由到错误目录。
+   */
+  cwd: z
+    .string()
+    .min(1)
+    .max(4096)
+    .refine(
+      (value) => isFullyQualifiedAbsolutePath(value),
+      'cwd 必须是完整绝对路径（Windows 请写驱动器或 UNC，用于仓库团队路由）',
+    )
+    .optional(),
   /** 不给就从 request 的首行推导 */
   title: z.string().min(1).max(200).nullish(),
   /** 指定 Worker（id 或名称）；不给则由内核路由并给出理由 */
