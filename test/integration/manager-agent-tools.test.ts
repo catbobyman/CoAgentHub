@@ -125,7 +125,7 @@ describe('Manager 专属组：行为', () => {
     assert.ok(!text.includes('mgr'), '按 worker 过滤时不该出现 Manager 自己');
   });
 
-  it('spawn_worker 起的一定是 worker，cwd 默认跟 Manager 一样', async () => {
+  it('spawn_worker 起的一定是 worker；cwd 省略时不补 Manager 的目录（07 号票路线 C）', async () => {
     const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
     const me = await env.agentStore.resolve(manager.id);
     const client = await connect(manager.token);
@@ -137,7 +137,22 @@ describe('Manager 专属组：行为', () => {
 
     const created = await env.agentStore.resolve('新来的');
     assert.equal(created.role, 'worker', 'Manager 不能借这个工具造出第二个 Manager');
-    assert.equal(created.cwd, me.cwd);
+    // 工具层不再把 Manager 的 cwd 当默认值补进去——省略要原样穿透给监督者，
+    // 由它分配 per-Agent 家目录；补了的话"多 Worker 共用 cwd"的隐患就还在
+    const createCall = env.lifecycleCalls.find((c) => c.action === 'create' && c.target === '新来的');
+    assert.ok(createCall, 'spawn_worker 必须落到生命周期服务上');
+    assert.equal(
+      (createCall!.detail as { cwd?: string }).cwd,
+      undefined,
+      'cwd 省略时不该由工具层补默认值',
+    );
+    assert.notEqual(created.cwd, me.cwd, 'Worker 不再与 Manager 共用 cwd（设计 §三红利 1）');
+
+    // 红利 1 的另一半：两个 Worker 的家目录互不相同
+    await client.callTool({ name: 'spawn_worker', arguments: { name: '第二个' } });
+    const second = await env.agentStore.resolve('第二个');
+    assert.notEqual(second.cwd, created.cwd, '多 Worker 的家目录必须互不相同');
+
     // 建完就能直接派给它 —— 否则这个工具只是登记了个名字
     const task = await env.taskService.delegate({
       title: '第一件事',

@@ -94,8 +94,12 @@ export interface InstantiateRequest {
   member: string;
   /** Agent 名，省略则用 `<团队>-<成员>` */
   name?: string;
-  /** 工作目录（绝对路径）。省略则由调用方补上——本服务不猜 cwd */
-  cwd: string;
+  /**
+   * 工作目录（绝对路径）。**省略 = 由监督者分配 per-Agent 平台家目录**
+   * （07 号票路线 C，推荐）——本服务不猜 cwd，只原样穿透给 Agent 域。
+   * 人的入口（REST / CLI）仍要求显式给，不给由那一层的 schema 拦。
+   */
+  cwd?: string;
   projectId?: string | null;
   actor?: string;
   autoStart?: boolean;
@@ -570,7 +574,8 @@ export class TeamAssetService implements TeamAssetLookup {
     const agent = await this.options.agents.create({
       name: agentName,
       vendor: member.vendor,
-      cwd: request.cwd,
+      // 省略时不在这里补默认值：per-Agent 家目录由监督者分配（07 号票路线 C）
+      ...(request.cwd !== undefined ? { cwd: request.cwd } : {}),
       role: member.role,
       model: member.model,
       // 身份层就是模板里那份提示词（SPEC §9.2 第二层）。平台协议层由监督者按角色

@@ -44,6 +44,9 @@
  *   turnFailed        以 turn.failed 收尾，message 取该字段的值
  *   ignoreStdinEnd    stdin 关了也不退（验优雅终止的超时升级）
  *   ignoreSigterm     收到 SIGTERM 不退（验强杀升级）
+ *   stdinDeadlineMs   stdin EOF 的期限：到期还没收到就记一条 stdinTimedOut 并 exit(7)
+ *                     （07 号票任务 B 的防回归探针：真 CLI 会继承父进程 stdin 挂死，
+ *                     内核必须 pipe + 写完即 end，退化时让测试立刻红而不是挂到超时）
  *   worker            真的走一遍 Worker 的内核 MCP 工具面（见下）
  *
  * ## 内核工具面从哪来
@@ -304,6 +307,26 @@ if (behavior.ignoreSigterm) {
   process.on('SIGTERM', () => {
     /* 装死，等着被 SIGKILL */
   });
+}
+
+// stdinDeadlineMs 探针（07 号票任务 B 的防回归）：真 `codex exec` 会继承父进程
+// stdin 并挂死等待（设计 §十五.3 实测吃了 8 分钟）。内核侧的等效 "< /dev/null"
+// 是 spawn 时 stdio 用 'pipe'（不继承父进程 stdin）且写完 prompt 立刻 end()。
+// 若哪一端退化——stdio 改成继承、或漏了 end()——这里永远等不到 EOF；到点记一条
+// stdinTimedOut 并以 7 退出，让测试立刻红且带诊断，而不是挂到超时只报一句
+// "等回合结束超时"。
+if (behavior.stdinDeadlineMs) {
+  const deadline = setTimeout(() => {
+    if (behavior.recordFile) {
+      fs.appendFileSync(
+        behavior.recordFile,
+        JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, stdinTimedOut: true }) + '\n',
+        'utf8',
+      );
+    }
+    process.exit(7);
+  }, behavior.stdinDeadlineMs);
+  process.stdin.on('end', () => clearTimeout(deadline));
 }
 
 // prompt 一律从 stdin 读（真 CLI 在 prompt 参数为 `-` 或缺省时如此）。

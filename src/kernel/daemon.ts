@@ -386,6 +386,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         return buildDynamicContext(agent, dynamicSources);
       },
       approvals: approvalGate,
+      // 07 号票路线 C：per-Agent 家目录（省略 cwd 创建时分配）要落在 paths.agents 下
+      paths: config.paths,
       onLog: (message) => logger.info(message),
       onError: (error) => logger.error('Agent 监督者出错', error),
     });

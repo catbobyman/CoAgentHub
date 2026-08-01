@@ -20,6 +20,18 @@ export interface DataPaths {
   /** git worktree 挂载点根（SPEC §8.4） */
   worktrees: string;
   /**
+   * per-Agent 平台家目录根（07 号票路线 C）：<agents>/<agentId>/ 是各 Agent 恒定
+   * 不变的 cwd——与 Manager 单独家目录同一条推理（见下）：Worker 跨任务、跨仓库、
+   * 可休眠可唤醒，本来就不属于任何一个 worktree。永不在任务收尾时删除。
+   */
+  agents: string;
+  /**
+   * Workspace 级仓库注册表（07 号票）：name → 绝对路径 + 描述。
+   * 文件资产（配置），与 teams/<t>/repos.yaml（管辖声明）两层分工；
+   * worktree 台账（状态）在 DB，别混淆。
+   */
+  reposFile: string;
+  /**
    * Manager 的工作目录（SPEC §5：Workspace 单例）。
    *
    * 刻意给它一个**平台自己的**目录，而不是让它跑在用户的某个仓库里：
@@ -83,6 +95,8 @@ export function resolveDataPaths(options: ResolveDataPathsOptions = {}): DataPat
     teams: path.join(root, 'teams'),
     tasks: path.join(root, 'tasks'),
     worktrees: path.join(root, 'worktrees'),
+    agents: path.join(root, 'agents'),
+    reposFile: path.join(root, 'repos.yaml'),
     manager: path.join(root, 'manager'),
     agentScratch: path.join(root, 'agent-scratch'),
     logs: path.join(root, 'logs'),
@@ -121,6 +135,7 @@ export function ensureDataDirs(paths: DataPaths): void {
     paths.teams,
     paths.tasks,
     paths.worktrees,
+    paths.agents,
     paths.manager,
     paths.agentScratch,
     paths.logs,

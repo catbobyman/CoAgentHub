@@ -80,6 +80,21 @@ export interface TeamRepoAsset {
   exists: boolean;
 }
 
+/**
+ * Workspace 级仓库注册表的查询接缝（07 号票，设计文档 07 §五结论 2/3）。
+ *
+ * 团队 repos.yaml 的 `path` 可省：省了就拿 name 到这里查路径；写了 path 但注册表里
+ * 同名条目的路径不一样 → 装载层报错不猜。teams 域只声明"我需要这个能力"，
+ * 由 repos 域（src/kernel/repos/）的注册表实现它——teams 不认识注册表的存储细节，
+ * 于是依赖方向只有 repos → teams 一条。
+ */
+export interface WorkspaceRepoLookup {
+  /** 注册表文件的真实路径。跨文件报错要同时指出团队文件与这个文件。 */
+  readonly file: string;
+  /** 按仓库名查注册条目；没注册返回 null。line 是条目在文件里的起始行（1 起）。 */
+  findByName(name: string): { path: string; line: number | null } | null;
+}
+
 export interface TeamAsset {
   /** 目录名 = 团队标识 */
   name: string;

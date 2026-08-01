@@ -111,6 +111,22 @@ describe('Manager 按模板实例化 Worker', () => {
     assert.equal(created.teamId, 'coding');
   });
 
+  it('cwd 省略时模板路径同样不补 Manager 的目录（07 号票路线 C：per-Agent 家目录）', async () => {
+    const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
+    const me = await env.agentStore.resolve(manager.id);
+    const client = await connect(manager.token);
+
+    await client.callTool({ name: 'spawn_worker', arguments: { team: 'coding', member: 'dev' } });
+    const dev = await env.agentStore.resolve('coding-dev');
+    assert.notEqual(dev.cwd, me.cwd, 'Worker 不再与 Manager 共用 cwd（设计 §三红利 1）');
+
+    // 红利 1 的另一半：两个实例化出来的 Agent 家目录互不相同
+    await client.callTool({ name: 'spawn_worker', arguments: { team: 'coding', member: 'lead' } });
+    const lead = await env.agentStore.resolve('coding-lead');
+    assert.notEqual(lead.cwd, dev.cwd, '多 Agent 的家目录必须互不相同');
+    assert.notEqual(lead.cwd, me.cwd);
+  });
+
   it('身份提示词改了文件之后，下一次实例化拿到的是新的（文件是真相）', async () => {
     const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
     const client = await connect(manager.token);

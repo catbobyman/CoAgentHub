@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CoagentError } from '../../shared/errors.js';
+import { newId } from '../../shared/ids.js';
+import type { DataPaths } from '../../shared/paths.js';
 import type { Queryable } from '../db/queryable.js';
 import type { EventLog } from '../events/event-log.js';
 import { ACTOR_HUMAN, ACTOR_KERNEL, isHumanActor } from '../events/types.js';
@@ -18,6 +20,7 @@ import type { ApprovalGate } from '../approvals/gate.js';
 import { composeSystemPrompt } from '../prompts/protocol.js';
 import { renderDynamicLayer, type DynamicContext } from '../prompts/dynamic.js';
 import { renderMessagePacket, type InjectionReason, type PendingMessage } from '../prompts/injection.js';
+import { AGENT_HOME_NOTE_FILES, renderAgentHomeNotes } from '../prompts/agent-home.js';
 import { AgentStore } from './store.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES, toInjectedMessageEvent, toKernelEventInput } from './events.js';
 import { wakesOnMessage, type AgentRecord, type AgentState, type CreateAgentInput, type ListAgentsFilter } from './types.js';
@@ -130,6 +133,15 @@ export interface AgentSupervisorOptions {
    * 注入成 MCP），而不是一个启动时算好的全局布尔值。见 startProcess 的说明。
    */
   approvals?: ApprovalGate;
+  /**
+   * 用户数据目录布局（07 号票路线 C 的 per-Agent 家目录要用 `agents` 根，
+   * 写进家目录的指令文件要引用 `tasks` / `worktrees` 根）。
+   *
+   * 生产装配（daemon.ts）必填。**缺了不拦构造、拦使用**：只在创建 Agent 且调用方
+   * 省略 cwd 时抛 `internal`——显式给 cwd 的路径（Manager、测试）不依赖它，
+   * 不让一个只有默认家目录才用得上的依赖卡住所有既有装配。
+   */
+  paths?: DataPaths;
   onLog?: (message: string) => void;
   onError?: (error: unknown) => void;
 }
@@ -382,7 +394,27 @@ export class AgentSupervisor {
   // -------------------------------------------------------------------------
 
   async create(input: CreateAgentInput): Promise<AgentRecord> {
-    const cwd = path.resolve(input.cwd);
+    // 07 号票路线 C：省略 cwd 时分配 per-Agent 平台家目录（<agents>/<agentId>/），
+    // 恒定不变、永不在任务收尾时删除。家目录按 agentId 命名，所以 id 要在这里先定死，
+    // 并一路传进 store.create（K1：cwd 落库后没有任何更新通道，不能先建记录再补）。
+    let id: string | undefined;
+    let cwd: string;
+    if (input.cwd === undefined) {
+      if (this.options.paths === undefined) {
+        throw new CoagentError(
+          'internal',
+          '监督者未装配数据目录布局（paths），无法分配 per-Agent 家目录；' +
+            '请显式给 cwd，或在装配处注入 config.paths。',
+          { details: { name: input.name } },
+        );
+      }
+      id = newId('agent');
+      cwd = path.join(this.options.paths.agents, id);
+      this.ensureAgentHome(id, input, cwd);
+    } else {
+      cwd = path.resolve(input.cwd);
+    }
+    // 硬检查保留：家目录已在上面建好，显式 cwd 必须事先存在。
     if (!fs.existsSync(cwd)) {
       throw new CoagentError(
         'precondition_failed',
@@ -410,7 +442,12 @@ export class AgentSupervisor {
 
     // 会话 id 先定死再拉进程：CLI 的 init 晚于首条消息才发，
     // 靠回报取 id 会在早期崩溃时永久丢掉续接能力（见 adapters/types.ts）。
-    const agent = await this.store.create({ ...input, cwd, sessionId: randomUUID() });
+    const agent = await this.store.create({
+      ...input,
+      ...(id !== undefined ? { id } : {}),
+      cwd,
+      sessionId: randomUUID(),
+    });
 
     await this.options.eventLog.append({
       type: AGENT_EVENT_TYPES.created,
@@ -448,6 +485,39 @@ export class AgentSupervisor {
         .update(agent.id, { lastError: `创建时启动失败：${message}` })
         .catch(() => undefined);
       throw error;
+    }
+  }
+
+  /**
+   * 建好 per-Agent 平台家目录并写入三家指令文件（07 号票路线 C，§十五 C1 平台层）。
+   *
+   * 只在"调用方省略 cwd"这条路上调用：显式 cwd（Manager 的家、人指定的目录）
+   * 不是平台自管的家目录，往里写文件是越界。内容出自 prompts 层且只有陈述句——
+   * 措辞纪律见 prompts/agent-home.ts 顶部。
+   *
+   * 失败（权限、盘满）直接往上抛：create 会把 Agent 标成 error 并把原因写进
+   * lastError，而不是落一个"看着正常、其实三件套没写"的家目录——写了没生效
+   * 且不报错是红线。
+   */
+  private ensureAgentHome(agentId: string, input: CreateAgentInput, homeDir: string): void {
+    const paths = this.options.paths;
+    if (paths === undefined) {
+      throw new CoagentError('internal', 'ensureAgentHome 调用前必须先装配 paths', {
+        details: { agentId },
+      });
+    }
+    fs.mkdirSync(homeDir, { recursive: true });
+    const notes = renderAgentHomeNotes({
+      agentName: input.name,
+      role: input.role ?? 'worker',
+      homeDir,
+      tasksRoot: paths.tasks,
+      worktreesRoot: paths.worktrees,
+    });
+    for (const relative of AGENT_HOME_NOTE_FILES) {
+      const target = path.join(homeDir, relative);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, notes, 'utf8');
     }
   }
 

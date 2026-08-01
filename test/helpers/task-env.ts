@@ -102,7 +102,13 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
   // 那份记录必须是真的。
   const teamAgents: TeamAgentPort = {
     async create(input) {
-      return agentStore.create({ ...input, sessionId: `session-${input.name}` });
+      // 真监督者在 cwd 省略时分配 per-Agent 家目录；假实现照样子给每个 Agent
+      // 一个互不相同的目录，"多 Worker 不共用 cwd"在这条链上才验得出来
+      return agentStore.create({
+        ...input,
+        cwd: input.cwd ?? path.join(agentCwd, `home-${input.name}`),
+        sessionId: `session-${input.name}`,
+      });
     },
     async list(filter) {
       return agentStore.list(filter);
@@ -153,7 +159,12 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     },
     async create(input) {
       lifecycleCalls.push({ action: 'create', target: input.name, detail: input });
-      return agentStore.create({ ...input, cwd: input.cwd, sessionId: `session-${input.name}` });
+      // cwd 省略 = 真监督者会分配 per-Agent 家目录；假实现给互不相同的家目录
+      return agentStore.create({
+        ...input,
+        cwd: input.cwd ?? path.join(agentCwd, `home-${input.name}`),
+        sessionId: `session-${input.name}`,
+      });
     },
     async sleep(idOrName) {
       const agent = await agentStore.resolve(idOrName);

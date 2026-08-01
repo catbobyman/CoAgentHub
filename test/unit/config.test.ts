@@ -171,8 +171,9 @@ describe('Codex 厂商配置（票 012）', () => {
     assert.equal(codex.model, null);
     assert.equal(
       codex.windowsSandbox,
-      'refuse-create',
-      '21 号票顺带修·甲：默认拒绝创建，而不是默认悄悄降级成无沙箱',
+      'bypass',
+      '07 号票回写：worktree 弱隔离（SPEC §2 约束 1 给无沙箱配的补偿手段）已落地，' +
+        '默认档按票面回写标记改回 bypass；refuse-create 档保留给"我不接受无沙箱的 Codex"的人',
     );
     assert.equal(codex.ignoreUserConfig, false);
   });

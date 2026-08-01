@@ -36,9 +36,10 @@ let recordFile: string;
 let stateFile: string;
 
 /**
- * @param options.windowsSandbox 默认显式给 `bypass`。21 号票顺带修·甲把这一项的默认档
- *   改成"在 Windows 上拒绝创建 Codex Agent"，而本文件绝大多数用例验的是一次性形态
- *   对上层是否透明，与沙箱无关——不显式放权它们会在 Windows 上被那道闸门整片挡下。
+ * @param options.windowsSandbox 默认显式给 `bypass`。本文件绝大多数用例验的是
+ *   一次性形态对上层是否透明，与沙箱无关——显式写死是为了默认值再漂移时
+ *   这些用例不换含义（它们跑的就是 bypass 这条路径）。07 号票已把适配器的
+ *   默认档改回 bypass（worktree 弱隔离落地），这里的显式保留是故意的。
  *   闸门自身的用例显式传 `'refuse-create'`。
  */
 function buildSupervisor(

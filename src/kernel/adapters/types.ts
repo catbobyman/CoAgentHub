@@ -437,8 +437,8 @@ export interface AdapterProbe {
    * 两类都在这里，别以为只有环境问题：
    *   - **环境**：未安装、未登录、版本过低…
    *   - **策略**：这台机器上的这份配置不允许建这家的 Agent。现有一例是 Codex 在
-   *     Windows 上拿不到 OS 沙箱时默认拒绝创建（见 adapters/codex/adapter.ts 的
-   *     `windowsSandboxRefusal`）。
+   *     Windows 上拿不到 OS 沙箱、而配置显式选了 `refuse-create` 时拒绝创建
+   *     （见 adapters/codex/adapter.ts 的 `windowsSandboxRefusal`）。
    *
    * 之所以两类合流：监督者 `create()` 调 probe 的目的就是"把'这家用不了'的判断全部
    * 挡在建记录之前"，而策略拒绝与环境不可用对调用方是同一件事——都得不到可用的 Agent。
