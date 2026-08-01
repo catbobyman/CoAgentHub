@@ -1,6 +1,7 @@
 import { CoagentError } from '../../shared/errors.js';
 import { createClaudeCodeAdapter } from './claude-code/adapter.js';
 import { createCodexAdapter, type WindowsSandboxPolicy } from './codex/adapter.js';
+import { createKimiAdapter, type KimiNoSandboxPolicy } from './kimi/adapter.js';
 import type { CliAdapter, VendorId } from './types.js';
 
 /**
@@ -39,6 +40,15 @@ export interface AdapterRegistryOptions {
     windowsSandbox?: WindowsSandboxPolicy;
     /** 是否给 Worker 加 --ignore-user-config（连带屏蔽用户自己的 MCP server） */
     ignoreUserConfig?: boolean;
+    env?: NodeJS.ProcessEnv;
+  };
+  kimi?: {
+    command?: string;
+    commandArgs?: string[];
+    /** Kimi 完全没有 OS 沙箱时怎么办，见 kimi/adapter.ts */
+    noSandbox?: KimiNoSandboxPolicy;
+    /** session_index.jsonl 所在的家目录。仅测试注入用，生产默认 ~/.kimi-code。 */
+    kimiHome?: string;
     env?: NodeJS.ProcessEnv;
   };
   onLog?: (message: string) => void;
@@ -86,7 +96,17 @@ export function createAdapterRegistry(options: AdapterRegistryOptions): AdapterR
     }),
   );
 
-  // 14 号票在此登记 kimi。
+  adapters.set(
+    'kimi',
+    createKimiAdapter({
+      ...(options.kimi?.command !== undefined ? { command: options.kimi.command } : {}),
+      ...(options.kimi?.commandArgs !== undefined ? { commandArgs: options.kimi.commandArgs } : {}),
+      ...(options.kimi?.noSandbox !== undefined ? { noSandbox: options.kimi.noSandbox } : {}),
+      ...(options.kimi?.kimiHome !== undefined ? { kimiHome: options.kimi.kimiHome } : {}),
+      ...(options.kimi?.env !== undefined ? { env: options.kimi.env } : {}),
+      ...(options.onLog !== undefined ? { onLog: options.onLog } : {}),
+    }),
+  );
 
   return {
     get(vendor: VendorId): CliAdapter {

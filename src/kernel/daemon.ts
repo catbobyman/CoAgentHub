@@ -284,6 +284,11 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         windowsSandbox: config.agents.vendors.codex.windowsSandbox,
         ignoreUserConfig: config.agents.vendors.codex.ignoreUserConfig,
       },
+      kimi: {
+        command: config.agents.vendors.kimi.command,
+        commandArgs: config.agents.vendors.kimi.commandArgs,
+        noSandbox: config.agents.vendors.kimi.noSandbox,
+      },
       onLog: (message) => logger.info(message),
     });
     // 内核工具面的地址要等 API 真的 listen 之后才知道（端口可以是 0 = 系统分配），
@@ -339,6 +344,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         defaultModelByVendor: {
           'claude-code': config.agents.vendors.claudeCode.model,
           codex: config.agents.vendors.codex.model,
+          kimi: config.agents.vendors.kimi.model,
         },
         idleTimeoutMs: config.agents.idleTimeoutMs,
         // 回合看门狗复用"任务停滞"的阈值：两者量的都是**静默时长**（这个 Agent

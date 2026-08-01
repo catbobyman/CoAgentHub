@@ -229,6 +229,7 @@ export interface AgentsConfig {
   vendors: {
     claudeCode: VendorCliConfig;
     codex: CodexVendorConfig;
+    kimi: KimiVendorConfig;
   };
 }
 
@@ -271,8 +272,40 @@ export interface CodexVendorConfig {
   ignoreUserConfig: boolean;
 }
 
-export interface KernelConfig {
-  host: string;
+/**
+ * Kimi Code CLI 的调起配置（14 号票）。
+ *
+ * 刻意**不复用** {@link VendorCliConfig}（与 Codex 同款理由）：`settingSources` 是
+ * Claude Code 专有的，Kimi 没有对应物；反过来 Kimi 有一个别家没有的取舍项。
+ * 硬凑成一个形状会让配置文件里出现"设了但那家根本不看"的字段——
+ * 而"设了没生效且不报错"正是本项目明令禁止的失败形态。
+ */
+export interface KimiVendorConfig {
+  command: string;
+  commandArgs: string[];
+  /**
+   * 默认模型（`kimi -m`）。**只在新会话的第一回合下传**：恢复的会话继承原会话的
+   * 设置，而 `--model` 与 `--session` 的组合未验证（13 号报告 §14 #5）——
+   * 传一个没验证过的组合进生产是另一种"设了没生效"。改模型就开新会话。
+   */
+  model: string | null;
+  /**
+   * Kimi 完全没有 OS 沙箱时怎么办（SPEC §2 约束 1）。
+   *
+   * - `refuse-create`（默认）：**拒绝创建 Kimi Agent**，并在错误里给出两条出路。
+   *   Kimi 在任何平台上都没有 OS 沙箱（capabilities.sandbox = "none"），且无头
+   *   模式强制 auto 权限；SPEC §2 约束 1 给无沙箱配的补偿手段是 git worktree
+   *   弱隔离——那是 07 号票、尚未落地。默认放行等于"你要隔离，我给你裸奔"，
+   *   正是本项目明令禁止的失败形态。07 落地后这里改回 `accept-risk`。
+   * - `accept-risk`：承认风险、显式放行。此后 Kimi Agent 以无沙箱全自动形态运行，
+   *   隔离退回平台自管。
+   *
+   * 判据与理由见 adapters/kimi/adapter.ts 的 `kimiNoSandboxRefusal`。
+   */
+  noSandbox: 'refuse-create' | 'accept-risk';
+}
+
+export interface KernelConfig {  host: string;
   port: number;
   postgres: PostgresConfig;
   agents: AgentsConfig;
@@ -340,6 +373,8 @@ const WINDOWS_SANDBOX_POLICIES: readonly CodexVendorConfig['windowsSandbox'][] =
   'bypass',
   'as-requested',
 ];
+/** Kimi 的无沙箱取舍项（14 号票）。与 codex.windowsSandbox 同形状，学一次就够。 */
+const KIMI_NO_SANDBOX_POLICIES: readonly KimiVendorConfig['noSandbox'][] = ['refuse-create', 'accept-risk'];
 
 /**
  * 解析布尔配置项。
@@ -480,6 +515,18 @@ function loadAgentsConfig(
     );
   }
 
+  const kimi = (vendors.kimi ?? {}) as Record<string, any>;
+  const kimiNoSandbox = (env.COAGENTHUB_KIMI_NO_SANDBOX ??
+    kimi.noSandbox ??
+    'refuse-create') as KimiVendorConfig['noSandbox'];
+  if (!KIMI_NO_SANDBOX_POLICIES.includes(kimiNoSandbox)) {
+    throw new CoagentError(
+      'invalid_request',
+      `agents.vendors.kimi.noSandbox 只能是 ${KIMI_NO_SANDBOX_POLICIES.join(' / ')}，` +
+        `实得 "${kimiNoSandbox}"`,
+    );
+  }
+
   return {
     maxResumeRetries: parseCount(
       env.COAGENTHUB_AGENT_MAX_RESUME_RETRIES ?? file.maxResumeRetries,
@@ -542,6 +589,16 @@ function loadAgentsConfig(
           false,
           'agents.vendors.codex.ignoreUserConfig',
         ),
+      },
+      kimi: {
+        command: env.COAGENTHUB_KIMI_COMMAND ?? kimi.command ?? 'kimi',
+        commandArgs: parseCommandArgs(
+          kimi.commandArgs,
+          env.COAGENTHUB_KIMI_COMMAND_ARGS,
+          'COAGENTHUB_KIMI_COMMAND_ARGS',
+        ),
+        model: env.COAGENTHUB_KIMI_MODEL ?? kimi.model ?? null,
+        noSandbox: kimiNoSandbox,
       },
     },
   };

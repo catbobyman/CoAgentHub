@@ -255,6 +255,54 @@ describe('Codex 厂商配置（票 012）', () => {
   });
 });
 
+describe('agents.vendors.kimi（14 号票）', () => {
+  it('零配置也能用：命令名与无沙箱取舍项都有默认值', () => {
+    const kimi = loadConfig(base).agents.vendors.kimi;
+    assert.equal(kimi.command, 'kimi');
+    assert.deepEqual(kimi.commandArgs, []);
+    assert.equal(kimi.model, null);
+    assert.equal(
+      kimi.noSandbox,
+      'refuse-create',
+      '14 号票：默认拒绝创建（无沙箱且 07 的 worktree 弱隔离未落地），而不是默认放行',
+    );
+  });
+
+  it('noSandbox 两档都收，取值非法时报错并把两档都列出来', () => {
+    for (const value of ['refuse-create', 'accept-risk'] as const) {
+      const cfg = loadConfig({ ...base, env: { COAGENTHUB_KIMI_NO_SANDBOX: value } });
+      assert.equal(cfg.agents.vendors.kimi.noSandbox, value);
+    }
+    assert.throws(
+      () => loadConfig({ ...base, env: { COAGENTHUB_KIMI_NO_SANDBOX: 'yolo' } }),
+      (err: any) => {
+        for (const value of ['refuse-create', 'accept-risk']) {
+          assert.match(String(err.message), new RegExp(value));
+        }
+        return err.code === 'invalid_request';
+      },
+    );
+  });
+
+  it('config.json 与环境变量都能覆写，环境变量优先', () => {
+    const cfg = loadConfig({
+      ...base,
+      env: { COAGENTHUB_KIMI_COMMAND: 'D:/bin/kimi.exe' },
+      readFile: () =>
+        JSON.stringify({
+          agents: {
+            vendors: {
+              kimi: { command: 'kimi', model: 'kimi-code/k3', noSandbox: 'accept-risk' },
+            },
+          },
+        }),
+    });
+    assert.equal(cfg.agents.vendors.kimi.command, 'D:/bin/kimi.exe');
+    assert.equal(cfg.agents.vendors.kimi.model, 'kimi-code/k3');
+    assert.equal(cfg.agents.vendors.kimi.noSandbox, 'accept-risk');
+  });
+});
+
 describe('首次启动生成配置文件', () => {
   const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-cfg-'));
 
