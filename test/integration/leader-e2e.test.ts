@@ -316,11 +316,15 @@ describe('三层端到端 (SPEC §5、§14；06 号票第 5 条)', () => {
       '10',
       '--jsonl',
     ]);
-    assert.equal(watched.code, 0, watched.stderr);
+    // --timeout 是"最多监听这么久"的硬收口（19 号票定的接口）：回放完历史后不会再有
+    // 新事件，到点按 timeout（退出码 6）结束；--jsonl 下收口错误是 stdout 上一行
+    // 结构化错误，筛掉之后再做频道断言。
+    assert.equal(watched.code, 6, watched.stderr);
     const channel = watched.stdout
       .split(/\r?\n/)
       .filter((line) => line.trim() !== '')
-      .map((line) => JSON.parse(line) as KernelEvent);
+      .map((line) => JSON.parse(line) as KernelEvent & { error?: { code?: string } })
+      .filter((event) => event.error === undefined);
     for (const event of channel) assert.equal(event.teamId, TEAM);
     const taskIdsInChannel = new Set(channel.map((e) => e.taskId).filter(Boolean));
     for (const task of closed) {

@@ -217,11 +217,25 @@ describe('coagent do → Worker → inbox 全链路 (SPEC §14)', () => {
       '8',
       '--jsonl',
     ]);
-    assert.equal(watched.code, 0, watched.stderr);
-    const events = watched.stdout
+    // --timeout 是"最多监听这么久"的硬收口（19 号票定的接口，manager-e2e 锁了同语义）：
+    // 历史回放完后任务已归档、不会再有新事件，到点按 timeout（退出码 6）结束，
+    // 且 --jsonl 下收口错误是 stdout 上最后一行结构化错误，不能混进事件序列。
+    assert.equal(watched.code, 6, watched.stderr);
+    const parsedLines = watched.stdout
       .split(/\r?\n/)
       .filter((line) => line.trim() !== '')
-      .map((line) => JSON.parse(line) as { type: string; seq: number; payload: Record<string, unknown> });
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            type: string;
+            seq: number;
+            payload: Record<string, unknown>;
+            error?: { code?: string };
+          },
+      );
+    const closing = parsedLines.find((line) => line.error !== undefined);
+    assert.equal(closing?.error?.code, 'timeout', '监听超时收口必须是一行结构化 timeout 错误');
+    const events = parsedLines.filter((line) => line.error === undefined);
 
     const types = events.map((e) => e.type);
     for (const expected of [

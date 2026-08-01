@@ -268,7 +268,14 @@ describe('文件为真相（票上第 1 条）', () => {
     await runCli(['team', 'create', 'research', '--member', 'digger', '--quiet']);
     fs.writeFileSync(
       path.join(teamsDir(), 'research', 'repos.yaml'),
-      ['repos:', '  - name: app', `    path: ${dataRoot.replace(/\\/g, '/')}`, '  - name: gone', '    path: /nope/nope'].join('\n'),
+      [
+        'repos:',
+        '  - name: app',
+        `    path: ${dataRoot.replace(/\\/g, '/')}`,
+        '  - name: gone',
+        // 完整绝对路径（Windows 拒绝 `/nope/nope` 这种根相对路径）但确实不存在
+        `    path: ${path.join(dataRoot, 'nope', 'nope').replace(/\\/g, '/')}`,
+      ].join('\n'),
       'utf8',
     );
 

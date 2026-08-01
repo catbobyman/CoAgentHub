@@ -60,7 +60,10 @@ before(async () => {
       const reply = () => response.end(
         JSON.stringify({ status: 'ok', version: 'test', pid: process.pid, uptimeSec: 0 }),
       );
-      if (slowBudgetMode) setTimeout(reply, 70);
+      // 延时要远小于下面的 --timeout 总预算，又远大于本机往返开销：
+      // 太小会让"探测后还剩多少预算"变成毫秒级硬币（Windows 上 localhost 往返
+      // 开销抖动可达几十毫秒），太大则整条用例变慢。700ms / 1.2s 留约 500ms 余量。
+      if (slowBudgetMode) setTimeout(reply, 700);
       else reply();
       return;
     }
@@ -82,7 +85,9 @@ before(async () => {
             },
           }),
         );
-        if (body.request === 'total-budget') setTimeout(reply, 70);
+        // 与 /api/health 的延时同理由：要比"探测后剩余的预算"长，让 /api/work 必然
+        // 在等响应时撞上总 deadline，又不能短到探测前就把自己耗完。
+        if (body.request === 'total-budget') setTimeout(reply, 700);
         else reply();
       });
       return;
@@ -274,7 +279,10 @@ describe('统一脚本协议上下文选项', () => {
         'total-budget',
         '--wait',
         '--timeout',
-        '0.12',
+        // 总预算必须大于 /api/health 的 700ms 慢探测（否则到不了 /api/work），
+        // 又小于 探测+慢响应 的 1400ms（否则等不到超时就拿到了结果）；
+        // 1.2s 让两个断言各自有约 500ms 的抗抖动余量。
+        '1.2',
         '--no-daemon-start',
         '--json',
       ]);

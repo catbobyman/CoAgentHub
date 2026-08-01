@@ -364,15 +364,17 @@ ${inbox[0]!.detail}`, /新团队/);
 describe('派单：任务挂得上团队', () => {
   it('delegate_task 带 teamId 时任务落库带团队，事件也带 team_id', async () => {
     const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
-    const worker = await env.createAgent({ name: 'w1' });
     const client = await connect(manager.token);
+    // SPEC §5：团队任务必经该团队 Leader——teamId 是结构化归属（团队频道投影、
+    // 验收链），不是标签；挂着 coding 的活只能派给 coding 的 Leader。
+    await client.callTool({ name: 'spawn_worker', arguments: { team: 'coding', member: 'lead' } });
 
     const result = await client.callTool({
       name: 'delegate_task',
       arguments: {
         title: '做一件事',
         spec: '把 X 做出来。验收标准：X 存在。',
-        assignee: worker.name,
+        assignee: 'coding-lead',
         teamId: 'coding',
       },
     });
@@ -404,8 +406,14 @@ describe('派单：任务挂得上团队', () => {
 
   it('按模板起的 Worker 不必再写 teamId —— 它自己带着团队归属', async () => {
     const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
-    const client = await connect(manager.token);
-    await client.callTool({ name: 'spawn_worker', arguments: { team: 'coding', member: 'dev' } });
+    const managerClient = await connect(manager.token);
+    // SPEC §5：Manager 不越级调度 Team Worker——Worker 由本团队 Leader 派，
+    // teamId 省略时按执行者自己的团队归属推定（Worker 从模板带来）。
+    await managerClient.callTool({ name: 'spawn_worker', arguments: { team: 'coding', member: 'lead' } });
+    await managerClient.callTool({ name: 'spawn_worker', arguments: { team: 'coding', member: 'dev' } });
+
+    const leader = await env.agentStore.resolve('coding-lead');
+    const client = await connect(await env.agentStore.mcpTokenOf(leader.id));
 
     const result = await client.callTool({
       name: 'delegate_task',

@@ -113,7 +113,8 @@ describe('团队目录加载：读得进来的', () => {
           `    path: ${repoDir.replace(/\\/g, '/')}`,
           '    description: 存在的仓库',
           '  - name: gone',
-          '    path: /definitely/not/here/at/all',
+          // 必须是完整绝对路径（Windows 上根相对路径会被拒）但确实不存在
+          `    path: ${path.join(repoDir, 'definitely', 'not', 'here').replace(/\\/g, '/')}`,
         ].join('\n'),
       });
 
@@ -327,7 +328,14 @@ describe('团队目录校验：必须报错的（"写错了要知道"）', () =>
   it('repos.yaml 里仓库名重复 → 拒绝', () => {
     writeTeam('t', {
       ...MINIMAL,
-      'repos.yaml': 'repos:\n  - name: r\n    path: /a\n  - name: r\n    path: /b\n',
+      'repos.yaml': [
+        'repos:',
+        '  - name: r',
+        // 完整绝对路径（Windows 拒绝 `/a` 这种根相对路径），让断言落在"重复"上
+        `    path: ${path.join(root, 'repo-a').replace(/\\/g, '/')}`,
+        '  - name: r',
+        `    path: ${path.join(root, 'repo-b').replace(/\\/g, '/')}`,
+      ].join('\n'),
     });
     expectFailure(() => loadTeamAsset(root, 't'), /重复/);
   });
