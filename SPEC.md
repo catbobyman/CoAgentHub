@@ -297,6 +297,7 @@ Agent 操作平台的唯一状态通道。三层分权：
 | 内核 | TypeScript / Node，单守护进程（与 Claude Agent SDK、Codex TS SDK 同语言） |
 | 数据库 | PostgreSQL——内核启动时自动拉起 Docker 容器托管，数据卷 `~/.coagenthub/pgdata`；**Docker Desktop 为前置依赖** |
 | GUI | 内核直供本地 Web（localhost），事件流 WebSocket |
+| GUI 前端栈 | Vite + React + TypeScript，轻 store（Zustand 或 useReducer）；`vite build` 产物进 `dist/gui/` 随 npm 包分发，内核 express 静态托管 + SPA fallback；开发期 Vite dev server 代理 `/api` 与 `/ws` 至内核；GUI 复用 `src/shared/` 的 zod schema 做 WS 消息校验。**不用 Next.js（自带 server，与内核直供静态 GUI 冲突）、不用 Redux**；选 React 因 GUI 为 WS 事件流驱动的重状态界面（§12 三视图形态），且逐票由 coding agent 实现，取其最低出错率与生态覆盖 |
 | 分发 | npm 包：`npx coagenthub` 一键启动 / `npm i -g` |
 | 用户数据 | 统一 `~/.coagenthub/`（配置、团队、任务目录、日志、pgdata、本地凭据 `kernel-token`） |
 
@@ -328,13 +329,13 @@ Agent 操作平台的唯一状态通道。三层分权：
 | Task / Conversation / 团队频道 | A 时间流：派单/计划/工具调用/审批/提交/验收嵌入同一时间线；顶部固定任务元信息 + [暂停][改派][取消]；底部排队式 composer（插话默认排队、可立即打断） |
 | Inbox / 审批 / 告警 | C 分屏：事件列表 + 详情 + 动作条，逐条批处理 |
 | Agent / Repository | 普通资源详情页 |
-| Collaboration Space | 资源详情页（票 024）：成员清单（含**每个成员是谁加进来的**）、来源（内核/人/Agent）、状态；会话空间可就地增删成员与冻结/解冻，任务线程与项目空间只读（成员与状态由内核跟随 subject 维护）。空间的消息流不在此页——点它锚定的对象进 A 时间流 |
+| Collaboration Space | 资源详情页（票 024）：成员清单（含**每个成员是谁加进来的**）、来源（内核/人/Agent）、状态；会话空间可就地增删成员与冻结/解冻；任务线程成员只读（内核开线程时推导写入一次，任何手工修改报错）；项目空间成员人可增删、成员 Agent 限已可达（内核仅在换 Leader 时同步）；任务线程与项目空间的状态由内核跟随 subject 冻结/解冻。空间的消息流不在此页——点它锚定的对象进 A 时间流 |
 
 理由：纯工作台难表达长对话、工具调用、审批上下文、Diff、连续日志；分屏不适合项目主页（与左树重复导航）。**B 看全局、A 做具体工作、C 批量处理异常和审批。**
 
 项目详情页标签：`总览｜任务｜团队｜仓库｜活动`（活动 = 团队频道按 project_id 投影）。
 
-原型资产：`wayfinder/prototypes/gui-ia-prototype.html`（三变体可切换）。
+原型资产：`wayfinder/prototypes/coagenthub-gui-prototype.fragment.html`（当前基准，2026-08-01 按评审裁决更新；生成的预览页为同名 .html）；`gui-ia-prototype.html` 为早期 IA 基线，仅存设计史。
 
 ---
 
