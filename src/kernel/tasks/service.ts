@@ -57,7 +57,7 @@ import { isProjectOpenForWork } from '../projects/state-machine.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import { SPACE_EVENT_TYPES } from '../spaces/events.js';
 import type { TeamAssetLookup, TeamRepositoryResolution } from '../teams/types.js';
-import { checkWorktreeCleanliness, type WorktreeService } from '../worktrees/service.js';
+import type { WorktreeService } from '../worktrees/service.js';
 import { TaskWorktreeStore } from '../worktrees/store.js';
 import type { TaskWorktreeRecord } from '../worktrees/types.js';
 import type { RepositoryRouteResolution } from '../teams/service.js';
@@ -2903,7 +2903,9 @@ export class TaskService {
       if (row.state !== 'active') continue;
       let cleanliness: { clean: boolean; detail: string };
       try {
-        cleanliness = await checkWorktreeCleanliness(row.worktreePath);
+        // 走 WorktreeService 的 git command/env 注入（P2-7）：与 cleanup 准入
+        // 共用同一份 git 配置，不直调 git.ts 的默认 git。
+        cleanliness = await this.options.worktrees.checkCleanliness(row.worktreePath);
       } catch (error) {
         // "判断不了干净"按脏处理：准入条件的全部理由就是"删之前必须确定干净"
         cleanliness = { clean: false, detail: `干净度检查本身失败：${errorMessage(error)}` };
@@ -2932,6 +2934,131 @@ export class TaskService {
       });
     }
     return summary;
+  }
+
+  /**
+   * 任务落定（验收关单 / 撤单）时按台账档位逐现场清理（07 号票；票面
+   * "任务结束按策略清理"；设计 §十三.7：清理幂等，"目录已不存在"不算失败）。
+   *
+   * - **档位照台账当前值**（不给 policy 覆盖）：submit 已把脏现场降级 keep 的
+   *   就尊重那档，这里不重评干净度——submit 评过了；
+   * - 回炉（revision → assigned）**不走这里**：幂等复用语义，现场留给下一棒；
+   * - 已收场的现场（kept/removed/archived）跳过；active 与 cleanup_failed
+   *   （上次没清掉的）借落定再清一次；
+   * - **清理失败不阻断关单/撤单**——任务本身已成功/已取消；台账已被 cleanup
+   *   自己记成 cleanup_failed，这里再把事件面补上（task.worktree.cleanup_failed），
+   *   两处都看得见；
+   * - 非编码任务（台账无行）零开销跳过——一次空查询，没有 git 子进程。
+   */
+  private async cleanupWorktreesOnSettle(
+    task: TaskRecord,
+    options: { actor: string; trigger: 'accept' | 'cancel' },
+  ): Promise<void> {
+    let rows: TaskWorktreeRecord[];
+    try {
+      rows = await this.worktreeLedger.listByTask(task.id);
+    } catch (error) {
+      // 台账都读不出来时绝不能把关单/撤单搞挂——记守护日志，现场留给人查
+      this.options.onError?.(error);
+      return;
+    }
+    const pending = rows.filter((row) => row.state === 'active' || row.state === 'cleanup_failed');
+    for (const row of pending) {
+      try {
+        const result = await this.options.worktrees.cleanup({
+          taskId: task.id,
+          repoName: row.repoName,
+          // archive 档要打包留在任务目录（deliverables/worktree-archive/<repoName>/）
+          taskDir: task.dir,
+        });
+        await this.options.eventLog
+          .append({
+            type: TASK_EVENT_TYPES.worktreeCleaned,
+            actor: options.actor,
+            taskId: task.id,
+            teamId: task.teamId,
+            projectId: task.projectId,
+            payload: {
+              trigger: options.trigger,
+              repoName: row.repoName,
+              worktreePath: row.worktreePath,
+              branch: row.branch,
+              policy: result.policy,
+              removed: result.removed,
+              archivePath: result.archivePath,
+              downgraded: result.downgraded,
+              downgradeReason: result.downgradeReason,
+              headCommit: result.record.headCommit,
+            },
+          })
+          .catch((logError) => this.options.onError?.(logError));
+      } catch (error) {
+        // 清理失败不阻断关单/撤单（见方法头注）。台账已被 cleanup 记成
+        // cleanup_failed；事件面也补上，两处可见。
+        this.options.onError?.(error);
+        await this.options.eventLog
+          .append({
+            type: TASK_EVENT_TYPES.worktreeCleanupFailed,
+            actor: options.actor,
+            taskId: task.id,
+            teamId: task.teamId,
+            projectId: task.projectId,
+            payload: {
+              trigger: options.trigger,
+              repoName: row.repoName,
+              worktreePath: row.worktreePath,
+              policy: row.cleanupPolicy,
+              error: errorMessage(error),
+            },
+          })
+          .catch((logError) => this.options.onError?.(logError));
+      }
+    }
+  }
+
+  /**
+   * 改派移交前的 worktree 健康复核（设计 §八；P2-5 的最小如实版本）。
+   *
+   * 复核"目录在、源仓库登记在、任务分支在"，**不健康不阻断改派**——结构性
+   * 隔离（不同 cwd、独立 index/HEAD）仍在，复核只是如实告知；但必须写事件
+   * （task.worktree.handoff_unhealthy）让人看得见。"有没有别的进程正在占用"
+   * 在 Windows 上没有可靠只读判据，做不到的那部分登记为票文件已知限制。
+   * 非编码任务（台账无行）零开销跳过。
+   */
+  private async warnUnhealthyWorktreesOnHandoff(task: TaskRecord, actor: string): Promise<void> {
+    let rows: TaskWorktreeRecord[];
+    try {
+      rows = await this.worktreeLedger.listByTask(task.id);
+    } catch (error) {
+      this.options.onError?.(error);
+      return;
+    }
+    for (const row of rows) {
+      if (row.state !== 'active') continue;
+      let health: { healthy: boolean; problems: string[] };
+      try {
+        health = await this.options.worktrees.checkHealth({ taskId: task.id, repoName: row.repoName });
+      } catch (error) {
+        // 复核本身失败按"不健康"如实报——判不了就不能假装健康
+        health = { healthy: false, problems: [`健康复核本身失败：${errorMessage(error)}`] };
+      }
+      if (health.healthy) continue;
+      await this.options.eventLog
+        .append({
+          type: TASK_EVENT_TYPES.worktreeHandoffUnhealthy,
+          actor,
+          taskId: task.id,
+          teamId: task.teamId,
+          projectId: task.projectId,
+          payload: {
+            repoName: row.repoName,
+            worktreePath: row.worktreePath,
+            branch: row.branch,
+            problems: health.problems,
+          },
+        })
+        .catch((logError) => this.options.onError?.(logError));
+    }
   }
 
   /**
@@ -3165,6 +3292,9 @@ export class TaskService {
       note: options.note,
       ...(options.agentId ? { agentId: options.agentId } : {}),
     });
+    // 票面"任务结束按策略清理"：验收关单是一个落定挂点（另一个是撤单）。
+    // 清理失败不阻断关单——任务本身已成功，失败写事件如实记录。
+    await this.cleanupWorktreesOnSettle(updated, { actor: options.actor, trigger: 'accept' });
     await this.resolveTaskNotifications(updated, 'approved', options.actor, options.note);
     await this.afterCompleted(updated);
     return updated;
@@ -3279,6 +3409,9 @@ export class TaskService {
             notified,
           },
         });
+        // 票面"任务结束按策略清理"：撤单也是一个落定挂点。清理失败不阻断
+        // 撤单——任务本身已取消，失败写事件如实记录。
+        await this.cleanupWorktreesOnSettle(cancelled, { actor: request.actor, trigger: 'cancel' });
         return cancelled;
       }),
     );
@@ -3522,6 +3655,10 @@ export class TaskService {
           ...(request.agentId ? { agentId: request.agentId } : {}),
           patch: { assigneeAgentId: nextAssignee.id },
         });
+
+        // 设计 §八：移交前复核旧 worktree 健康（P2-5 最小如实版本）——不健康
+        // 不阻断改派，但写事件如实记录；非编码任务零开销跳过。
+        await this.warnUnhealthyWorktreesOnHandoff(reassigned, request.actor);
 
         let spaceReplaced = false;
         let previousAssigneeNotified = false;

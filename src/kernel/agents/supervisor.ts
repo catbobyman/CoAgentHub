@@ -402,6 +402,7 @@ export class AgentSupervisor {
     // 并一路传进 store.create（K1：cwd 落库后没有任何更新通道，不能先建记录再补）。
     let id: string | undefined;
     let cwd: string;
+    let homeToEnsure: string | null = null;
     if (input.cwd === undefined) {
       if (this.options.paths === undefined) {
         throw new CoagentError(
@@ -413,17 +414,19 @@ export class AgentSupervisor {
       }
       id = newId('agent');
       cwd = path.join(this.options.paths.agents, id);
-      this.ensureAgentHome(id, input, cwd);
+      // 只记账，先不落盘：家目录要等 probe 通过之后才建（见下方），
+      // 否则"CLI 没装/没登录"的拒绝路径会留下一个没人用的孤儿家目录。
+      homeToEnsure = cwd;
     } else {
       cwd = path.resolve(input.cwd);
-    }
-    // 硬检查保留：家目录已在上面建好，显式 cwd 必须事先存在。
-    if (!fs.existsSync(cwd)) {
-      throw new CoagentError(
-        'precondition_failed',
-        `工作目录不存在：${cwd}。CLI 会话按项目目录作用域（SPEC §2 约束 4），目录必须先存在。`,
-        { details: { cwd } },
-      );
+      // 硬检查保留：显式 cwd 必须事先存在（省略 cwd 的家目录由 ensureAgentHome 建）。
+      if (!fs.existsSync(cwd)) {
+        throw new CoagentError(
+          'precondition_failed',
+          `工作目录不存在：${cwd}。CLI 会话按项目目录作用域（SPEC §2 约束 4），目录必须先存在。`,
+          { details: { cwd } },
+        );
+      }
     }
     // 把"这家用不了"的判断全部挡在建记录之前。
     //
@@ -441,6 +444,13 @@ export class AgentSupervisor {
           { details: { vendor: input.vendor } },
         );
       }
+    }
+
+    // probe 通过、家目录落盘：建家目录挪在 probe 之后、store.create 之前——
+    // 早于此，probe 失败会留孤儿家目录；晚于此，记录落库了但三件套没写，
+    // 是个"看着正常、其实没生效"的家。
+    if (homeToEnsure !== null) {
+      this.ensureAgentHome(id!, input, homeToEnsure);
     }
 
     // 会话 id 先定死再拉进程：CLI 的 init 晚于首条消息才发，

@@ -121,6 +121,31 @@ describe('Workspace 注册表：必须报错的（"写错了要知道"）', () =
     expectFailure(() => loadWorkspaceRepoRegistry(reposFile), /path/);
   });
 
+  it('name 不是合法路径段（中文）→ 装载期就报错，带行号（判据与 worktrees 同一份）', () => {
+    fs.writeFileSync(
+      reposFile,
+      `repos:\n  - name: 主仓库\n    path: ${slash(path.join(root, 'a'))}\n`,
+      'utf8',
+    );
+    expectFailure(() => loadWorkspaceRepoRegistry(reposFile), /第 2 行/, /主仓库/, /路径段/);
+  });
+
+  it('name 含空格 / 分隔符 → 同样装载期报错（不等 delegate 才炸）', () => {
+    fs.writeFileSync(
+      reposFile,
+      `repos:\n  - name: my repo\n    path: ${slash(path.join(root, 'a'))}\n`,
+      'utf8',
+    );
+    expectFailure(() => loadWorkspaceRepoRegistry(reposFile), /第 2 行/, /路径段/);
+
+    fs.writeFileSync(
+      reposFile,
+      `repos:\n  - name: ../escape\n    path: ${slash(path.join(root, 'a'))}\n`,
+      'utf8',
+    );
+    expectFailure(() => loadWorkspaceRepoRegistry(reposFile), /路径段/);
+  });
+
   it('未知字段 → 报错并猜"你是想写 X 吗"', () => {
     fs.writeFileSync(
       reposFile,

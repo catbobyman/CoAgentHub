@@ -581,6 +581,48 @@ describe('Windows 文件占用重试（§十三.7）', () => {
     assert.equal(retry.record.state, 'removed');
     assert.equal(fs.existsSync(wt), false);
   });
+
+  it('POSIX 对称版：只读权限导致清理失败落 cleanup_failed；恢复权限后重清成功', { skip: process.platform === 'win32' }, async () => {
+    const repo = initRepo('core');
+    const taskId = nextTaskId();
+    const svc = service({ removeAttempts: 3, removeRetryDelayMs: 30 });
+    const created = await svc.create({ taskId, repoName: 'core', repoPath: repo });
+    const wt = created.record.worktreePath;
+    // POSIX 没有 Windows 的强制文件锁，"占用"的对应形态是权限：把整棵 worktree
+    // 树改成只读，git worktree remove 的删除会被 EACCES 挡住；恢复可写后重清。
+    // 注意：以 root 跑测试时权限不拦删除，这条用例会失败——CI 不该用 root 跑。
+    const chmodTree = (dir: string, mode: number): void => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, entry.name);
+        if (entry.isDirectory()) chmodTree(p, mode);
+        else fs.chmodSync(p, mode);
+      }
+      fs.chmodSync(dir, mode);
+    };
+    chmodTree(wt, 0o555);
+    try {
+      await assert.rejects(svc.cleanup({ taskId, repoName: 'core' }), (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'internal');
+        assert.match(error.message, /清理 worktree 失败/);
+        assert.match(error.message, /cleanup_failed/);
+        return true;
+      });
+      const row = await testDb.db.query<{ state: string; last_error: string | null }>(
+        `SELECT state, last_error FROM task_worktrees WHERE task_id = $1`,
+        [taskId],
+      );
+      assert.equal(row.rows[0]!.state, 'cleanup_failed');
+      assert.ok(row.rows[0]!.last_error !== null && row.rows[0]!.last_error.length > 0);
+    } finally {
+      chmodTree(wt, 0o755);
+    }
+    const retry = await svc.cleanup({ taskId, repoName: 'core' });
+    assert.equal(retry.removed, true);
+    assert.equal(retry.record.state, 'removed');
+    assert.equal(fs.existsSync(wt), false);
+  });
 });
 
 describe('路径与分支命名辅助', () => {

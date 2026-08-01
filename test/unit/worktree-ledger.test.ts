@@ -87,8 +87,15 @@ describe('TaskWorktreeStore CRUD', () => {
     assert.equal(fetched.baseCommit, base.baseCommit);
   });
 
-  it('同 (task_id, repo_name) 重复 create → 主键冲突（台账唯一真相）', async () => {
-    await assert.rejects(store.create(base));
+  it('同 (task_id, repo_name) 重复 create → conflict 中文错，不裸抛 DB 原生错', async () => {
+    await assert.rejects(store.create(base), (error: unknown) => {
+      assert.ok(error instanceof CoagentError, '应包装成 CoagentError，而不是 PG 原生错');
+      assert.equal(error.code, 'conflict');
+      assert.match(error.message, /已存在/);
+      assert.match(error.message, /core/);
+      assert.match(error.message, /tsk_ledger001/);
+      return true;
+    });
   });
 
   it('同 taskId 第二行（跨仓库）→ listByTask 两行', async () => {

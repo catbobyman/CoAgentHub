@@ -547,6 +547,52 @@ describe('重派/回炉幂等复用（§八：同 (taskId, repo) 不新建第二
     assert.ok(handoff.message.text.includes(row!.base_commit));
     assert.ok(git(['branch', '--list', 'coagent/task/*'], repo).split('\n').filter(Boolean).length === 1);
   });
+
+  it('移交前健康复核：现场已坏的，改派照走但写 handoff_unhealthy 事件（P2-5 最小如实版本）', async () => {
+    const workerA = await env.createAgent({ name: 'coderC' });
+    const workerB = await env.createAgent({ name: 'coderD' });
+    initAndRegister('core');
+    const task = await delegateCoding(workerA, [{ name: 'core' }]);
+    const [row] = await ledger(task.id);
+    // 弄坏现场：目录没了（外部破坏/半删态）
+    fs.rmSync(row!.worktree_path, { recursive: true, force: true });
+
+    await env.taskService.reassign({
+      taskId: task.id,
+      actor: 'human',
+      assignee: workerB.id,
+    });
+
+    // 警告不阻断改派
+    assert.equal((await env.taskService.get(task.id)).assigneeAgentId, workerB.id);
+    const [warn] = await env.eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.worktreeHandoffUnhealthy],
+    });
+    assert.ok(warn, '现场不健康的移交应有 handoff_unhealthy 事件');
+    assert.equal(warn.payload.repoName, 'core');
+    assert.equal(warn.payload.worktreePath, row!.worktree_path);
+    assert.match((warn.payload.problems as string[]).join('；'), /目录不存在/);
+  });
+
+  it('移交前健康复核：现场健康的改派没有警告事件', async () => {
+    const workerA = await env.createAgent({ name: 'coderE' });
+    const workerB = await env.createAgent({ name: 'coderF' });
+    initAndRegister('core');
+    const task = await delegateCoding(workerA, [{ name: 'core' }]);
+
+    await env.taskService.reassign({
+      taskId: task.id,
+      actor: 'human',
+      assignee: workerB.id,
+    });
+
+    const warnings = await env.eventLog.query({
+      taskId: task.id,
+      types: [TASK_EVENT_TYPES.worktreeHandoffUnhealthy],
+    });
+    assert.deepEqual(warnings, []);
+  });
 });
 
 /** 取已登记仓库 core 的路径（断言分支头用）。 */

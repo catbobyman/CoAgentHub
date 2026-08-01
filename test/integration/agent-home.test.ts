@@ -156,6 +156,39 @@ describe('per-Agent 平台家目录（07 号票路线 C）', () => {
     assert.equal(agent.cwd, explicitCwd);
   });
 
+  it('probe 失败（CLI 不可用）时拒绝创建，且不留下孤儿家目录', async () => {
+    // 指向一个不存在的可执行文件：probe 必败；默认 autoStart，probe 会真跑
+    const registry = createAdapterRegistry({
+      scratchDir,
+      claudeCode: { command: path.join(scratchDir, 'no-such-dir', 'no-such-cli') },
+    });
+    const supervisor = new AgentSupervisor({
+      db: testDb.db,
+      eventLog,
+      registry,
+      settings: { maxResumeRetries: 0, resumeBackoffMs: 20 },
+      paths,
+    });
+
+    await assert.rejects(
+      () => supervisor.create({ name: 'w1', vendor: 'claude-code' }),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, 'precondition_failed');
+        return true;
+      },
+    );
+    // 建家目录挪在 probe 之后：这条拒绝路径不该在 agents 根下留下任何家目录
+    assert.ok(
+      !fs.existsSync(paths.agents) || fs.readdirSync(paths.agents).length === 0,
+      'probe 失败不得留下孤儿家目录',
+    );
+    assert.deepEqual(
+      await eventLog.query({ types: [AGENT_EVENT_TYPES.created] }),
+      [],
+      'probe 失败不得落 created 事件',
+    );
+  });
+
   it('家目录路径进 created 事件（cwd 是审计字段，两处必须同源）', async () => {
     const supervisor = makeSupervisor();
     const agent = await supervisor.create({ name: 'w1', vendor: 'claude-code', autoStart: false });

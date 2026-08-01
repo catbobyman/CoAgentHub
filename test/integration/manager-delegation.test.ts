@@ -277,6 +277,25 @@ describe('MCP 工具面的三层分权 (SPEC §10)', () => {
 });
 
 describe('delegate_task：复用 03 的原子化领域服务 (SPEC §10)', () => {
+  it('repos 条目带未知键（把 base 写成 branch）→ 参数校验报错，不静默剥离', async () => {
+    const client = await connect(manager.token);
+
+    const result = await client.callTool({
+      name: 'delegate_task',
+      arguments: {
+        title: '写错了键名的编码任务',
+        spec: 'Manager 想把分支起点写成 branch，但该键不存在。',
+        assignee: 'w1',
+        repos: [{ name: 'core', branch: 'main' }],
+      },
+    });
+
+    assert.equal(result.isError, true, textOf(result));
+    assert.match(textOf(result), /branch/);
+    assert.equal((await env.taskService.list()).length, 0, '参数非法不得物化任务记录');
+    assert.deepEqual(fs.readdirSync(env.tasksRoot), [], '参数非法不得留下任务目录');
+  });
+
   it('Manager MCP 省略 teamId 时先继承 Conversation 硬约束，再做层级校验并按该团队物化', async () => {
     env.writeTeam('backend', {
       'team.yaml': ['members:', '  - name: lead', '    role: leader', '    vendor: claude-code'].join('\n'),

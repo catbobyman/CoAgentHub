@@ -36,6 +36,11 @@ const COLUMNS = `task_id, repo_name, repo_path, worktree_path, branch, base_comm
 const toIso = (value: Date | string): string =>
   value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 
+/** Postgres 唯一约束冲突（23505）。pg 与 PGlite 都把它放在 error.code 上。 */
+function isUniqueViolation(error: unknown): boolean {
+  return (error as { code?: string } | null)?.code === '23505';
+}
+
 function toRecord(row: TaskWorktreeRow): TaskWorktreeRecord {
   return {
     taskId: row.task_id,
@@ -77,22 +82,38 @@ export class TaskWorktreeStore {
   constructor(private readonly db: Queryable) {}
 
   async create(input: CreateTaskWorktreeInput): Promise<TaskWorktreeRecord> {
-    const { rows } = await this.db.query<TaskWorktreeRow>(
-      `INSERT INTO task_worktrees
-         (task_id, repo_name, repo_path, worktree_path, branch, base_commit, cleanup_policy)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)
-       RETURNING ${COLUMNS}`,
-      [
-        input.taskId,
-        input.repoName,
-        input.repoPath,
-        input.worktreePath,
-        input.branch,
-        input.baseCommit,
-        input.cleanupPolicy,
-      ],
-    );
-    return toRecord(rows[0]!);
+    try {
+      const { rows } = await this.db.query<TaskWorktreeRow>(
+        `INSERT INTO task_worktrees
+           (task_id, repo_name, repo_path, worktree_path, branch, base_commit, cleanup_policy)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)
+         RETURNING ${COLUMNS}`,
+        [
+          input.taskId,
+          input.repoName,
+          input.repoPath,
+          input.worktreePath,
+          input.branch,
+          input.baseCommit,
+          input.cleanupPolicy,
+        ],
+      );
+      return toRecord(rows[0]!);
+    } catch (error) {
+      // 并发下同 (taskId, repoName) 撞主键：包装成 conflict 中文错，不裸抛 DB 原生错
+      if (isUniqueViolation(error)) {
+        throw new CoagentError(
+          'conflict',
+          `任务 ${input.taskId} 在仓库 "${input.repoName}" 的 worktree 台账记录已存在。` +
+            '同一任务同一仓库只能有一条台账——并发建现场时后到的那个以此为准，请先查台账再决定是否复用。',
+          {
+            details: { taskId: input.taskId, repoName: input.repoName },
+            cause: error,
+          },
+        );
+      }
+      throw error;
+    }
   }
 
   /** 查不到返回 null——"这个任务在这个仓库有没有现场"由调用方决定怎么讲。 */

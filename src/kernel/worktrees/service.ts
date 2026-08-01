@@ -12,6 +12,7 @@ import {
   resolveBase,
   runGit,
   type GitOptions,
+  type WorktreeCleanliness,
 } from './git.js';
 import { TaskWorktreeStore } from './store.js';
 import {
@@ -50,8 +51,12 @@ export type { WorktreeCleanliness } from './git.js';
  * taskId / repoName 都会拼进路径与分支名，先掐死一切能跑出数据根的写法
  * （分隔符、点开头、..）。这是"rm 永不出数据根"的第一道；第二道是
  * {@link assertWithinWorktreesRoot}，在真正动手之前再拦一次。
+ *
+ * 导出给 Workspace 注册表装载（repos/store.ts）共用：**判据一份**——注册表 name
+ * 最终会作为 repoName 走到这里，装载期就该用同一条正则拦下中文/空格名，
+ * 而不是等 delegate 时才炸（07 评审 P2-1）。
  */
-const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 function assertSafeSegment(kind: string, value: string): void {
   if (!SAFE_SEGMENT.test(value)) {
@@ -493,9 +498,37 @@ export class WorktreeService {
     throw lastError instanceof Error ? lastError : new Error(errorMessage(lastError));
   }
 
+  /**
+   * submit 阶段的干净度检查（设计 §七"提交干净度"），走本服务的 git
+   * command/env 注入。任务域不该直调 git.ts 的默认 git——"submit 用默认
+   * git、cleanup 用注入 git"这种两半判定迟早分叉。
+   */
+  async checkCleanliness(worktreePath: string): Promise<WorktreeCleanliness> {
+    return checkWorktreeCleanliness(worktreePath, this.git);
+  }
+
+  /**
+   * 改派移交前的健康复核（设计 §八：换 Worker 要先确认旧 worktree 没被别的
+   * 进程占着再移交——的最小如实版本）。复核的是"目录在、源仓库登记在、任务
+   * 分支在"三条；进程占用本身在 Windows 上没有可靠只读判据，不在本方法范围
+   * （见票文件已知限制）。台账无行 = 不健康，问题里如实说。
+   */
+  async checkHealth(input: {
+    taskId: string;
+    repoName: string;
+  }): Promise<{ healthy: boolean; problems: string[] }> {
+    const row = await this.store.get(input.taskId, input.repoName);
+    if (row === null) {
+      return {
+        healthy: false,
+        problems: [`台账里没有任务 ${input.taskId} 在仓库 "${input.repoName}" 的记录`],
+      };
+    }
+    return checkWorktreeHealth(row.repoPath, row.worktreePath, row.branch, this.git);
+  }
+
   /** 任务分支当前的头；分支/仓库没了就 null——清理不该因此失败。 */
-  private async branchHead(row: TaskWorktreeRecord): Promise<string | null> {
-    if (!fs.existsSync(row.repoPath)) return null;
+  private async branchHead(row: TaskWorktreeRecord): Promise<string | null> {    if (!fs.existsSync(row.repoPath)) return null;
     try {
       const result = await execCli({
         command: this.git.command ?? 'git',

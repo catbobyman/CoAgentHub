@@ -31,6 +31,28 @@ export const TASK_EVENT_TYPES = {
    * previousPolicy / downgradedTo。
    */
   worktreeDowngraded: 'task.worktree.downgraded',
+  /**
+   * 任务落定（验收关单 / 撤单）时按台账档位清理了一个 worktree（07 号票；
+   * 票面"任务结束按策略清理"）。payload: trigger（accept|cancel）/ repoName /
+   * worktreePath / branch / policy（**实际执行**的档位）/ removed / archivePath /
+   * downgraded / downgradeReason / headCommit。清理途中因脏降级 keep 的，
+   * downgraded + downgradeReason 就是那句"为什么留着"的如实记录。
+   */
+  worktreeCleaned: 'task.worktree.cleaned',
+  /**
+   * 任务落定时的 worktree 清理失败（07 号票）。**不阻断关单/撤单**——任务本身
+   * 已成功/已取消；但现场没清掉必须可见：台账记 cleanup_failed，本条是事件面的
+   * 同款记录。payload: trigger / repoName / worktreePath / policy / error。
+   */
+  worktreeCleanupFailed: 'task.worktree.cleanup_failed',
+  /**
+   * 改派移交前的 worktree 健康复核发现问题（07 号票；设计 §八"先确认旧
+   * worktree 没被别的进程占着再移交"的最小如实版本）。**不阻断改派**——
+   * 结构性隔离仍在，但不健康必须可见。payload: repoName / worktreePath /
+   * branch / problems。进程占用本身在 Windows 上没有可靠只读判据，见票文件
+   * 已知限制。
+   */
+  worktreeHandoffUnhealthy: 'task.worktree.handoff_unhealthy',
   /** 任务线程里的一条消息（Worker 的进度播报、人的插话） */
   message: 'task.thread.message',
   /**

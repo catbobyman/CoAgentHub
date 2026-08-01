@@ -283,7 +283,9 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
         note: z.string().max(4000).optional().describe('给执行者的额外交代，可省'),
         repos: z
           .array(
-            z.object({
+            // strict：未知键（如把 base 写成 branch）必须报错，不静默剥离——
+            // 剥离的症状是 Manager 以为指定了分支起点，实际走了默认分支。
+            z.strictObject({
               name: z.string().min(1).max(200).describe('Workspace 注册表（repos.yaml）里的仓库名'),
               base: z
                 .string()
