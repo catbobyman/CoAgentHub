@@ -390,6 +390,40 @@ describe('Claude Code stream-json 归一化', () => {
       });
     });
 
+    it('假 CLI 的 emitRateLimitEvent 播报形状与归一化期望逐字段对齐（11 号票）', () => {
+      // test/helpers/fake-claude-cli.mjs 的 emitRateLimitEvent 行为开关发的就是这行——
+      // 冻结/解冻集成测试整条链都建立在"假 CLI 发的"与"normalize 认的"是同一个形状上。
+      // 这里照抄假 CLI 的实现逐字段钉住：任何一边改字段名，这条测试先红，
+      // 而不是集成测试在超时报一句"没等到冻结"。
+      const event = one(
+        JSON.stringify({
+          type: 'rate_limit_event',
+          rate_limit_info: {
+            status: 'rejected',
+            resetsAt: 1900000000,
+            rateLimitType: 'five_hour',
+            overageStatus: 'rejected',
+            overageDisabledReason: 'out_of_credits',
+            isUsingOverage: false,
+          },
+          uuid: 'b1a0f0c2-0000-4000-8000-000000000010',
+          session_id: 's1',
+        }),
+      );
+      assert.equal(event.kind, 'rate_limit');
+      if (event.kind !== 'rate_limit') return;
+      assert.equal(event.exhausted, true, '假 CLI 的 rejected 播报必须被判定为耗尽，池才冻得上');
+      assert.equal(event.resetAtEpochSec, 1900000000, '解冻时刻来自 resetsAt，池靠它自动解冻');
+      assert.equal(event.reason, 'five_hour');
+      assert.deepEqual(event.quota, {
+        windowType: 'five_hour',
+        status: 'rejected',
+        overageStatus: 'rejected',
+        overageDisabledReason: 'out_of_credits',
+        usingOverage: false,
+      });
+    });
+
     it('额度耗尽（文案匹配那条路）不带 quota，且**不能**被当成字段漂移', () => {
       // 这两条路必须能分开：拿"没有 quota"当漂移信号，会在真正额度耗尽的
       // 那一刻误报——而那正是 11 号票最需要信号可信的时刻。

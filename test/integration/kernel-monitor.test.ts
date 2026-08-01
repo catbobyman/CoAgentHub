@@ -63,6 +63,9 @@ function makeMonitor(
     supervisor,
     taskService: env.taskService,
     eventLog: env.eventLog,
+    // 11 号票的必填装配依赖（红线"必填优于可选"）：本组用例不验额度池，
+    // 传一个记账桩钉住"sweep 每轮都会调它"即可，真的池在 vendor-pools 测试里验。
+    quotaPools: { releaseExpired: async () => [] },
     settings: {
       // 0 = 不起周期定时器；用例显式调 sweep()，避免定时器与断言赛跑
       intervalMs: 0,

@@ -601,3 +601,87 @@ describe('错误文案引用真实配置文件路径（25 号票）', () => {
     assert.ok(refusal.includes(configFilePath()));
   });
 });
+
+/**
+ * 厂商并发上限（11 号票厂商分池；SPEC §6："如 Claude 3 / Codex 2 / Kimi 2，可配"）。
+ *
+ * 判决表：三家 × {默认 / 文件 / 环境变量 / 优先级} + 非法值逐格。上限管的是账号级
+ * 额度（SPEC §2 约束 2），"设了没生效"意味着并发扇出把全队额度打穿。
+ */
+describe('厂商并发上限 maxConcurrentTurns（票 011）', () => {
+  it('零配置默认值：Claude 3 / Codex 2 / Kimi 2', () => {
+    const vendors = loadConfig(base).agents.vendors;
+    assert.equal(vendors.claudeCode.maxConcurrentTurns, 3);
+    assert.equal(vendors.codex.maxConcurrentTurns, 2);
+    assert.equal(vendors.kimi.maxConcurrentTurns, 2);
+  });
+
+  it('配置文件逐家覆写', () => {
+    const vendors = loadConfig({
+      ...base,
+      readFile: () =>
+        JSON.stringify({
+          agents: {
+            vendors: {
+              claudeCode: { maxConcurrentTurns: 5 },
+              codex: { maxConcurrentTurns: 1 },
+              kimi: { maxConcurrentTurns: 4 },
+            },
+          },
+        }),
+    }).agents.vendors;
+    assert.equal(vendors.claudeCode.maxConcurrentTurns, 5);
+    assert.equal(vendors.codex.maxConcurrentTurns, 1);
+    assert.equal(vendors.kimi.maxConcurrentTurns, 4);
+  });
+
+  it('环境变量逐家覆写，且优先级高于配置文件', () => {
+    const vendors = loadConfig({
+      ...base,
+      env: {
+        COAGENTHUB_CLAUDE_MAX_CONCURRENT_TURNS: '6',
+        COAGENTHUB_CODEX_MAX_CONCURRENT_TURNS: '3',
+        COAGENTHUB_KIMI_MAX_CONCURRENT_TURNS: '1',
+      },
+      readFile: () =>
+        JSON.stringify({
+          agents: {
+            vendors: {
+              claudeCode: { maxConcurrentTurns: 5 },
+              codex: { maxConcurrentTurns: 1 },
+              kimi: { maxConcurrentTurns: 4 },
+            },
+          },
+        }),
+    }).agents.vendors;
+    assert.equal(vendors.claudeCode.maxConcurrentTurns, 6);
+    assert.equal(vendors.codex.maxConcurrentTurns, 3);
+    assert.equal(vendors.kimi.maxConcurrentTurns, 1);
+  });
+
+  it('0 与负数一律启动即报错——上限 0 等于永久停派，不能静默接受', () => {
+    for (const envVar of [
+      'COAGENTHUB_CLAUDE_MAX_CONCURRENT_TURNS',
+      'COAGENTHUB_CODEX_MAX_CONCURRENT_TURNS',
+      'COAGENTHUB_KIMI_MAX_CONCURRENT_TURNS',
+    ]) {
+      for (const bad of ['0', '-2']) {
+        assert.throws(
+          () => loadConfig({ ...base, env: { [envVar]: bad } }),
+          (err: any) => err.code === 'invalid_request' && /maxConcurrentTurns/.test(err.message),
+          `${envVar}=${bad} 必须报 invalid_request`,
+        );
+      }
+    }
+  });
+
+  it('非整数与非数字同样报错，不静默取默认值', () => {
+    for (const bad of ['2.5', 'abc']) {
+      assert.throws(
+        () => loadConfig({ ...base, env: { COAGENTHUB_CLAUDE_MAX_CONCURRENT_TURNS: bad } }),
+        (err: any) => err.code === 'invalid_request',
+        `值 "${bad}" 必须报 invalid_request`,
+      );
+    }
+  });
+});

@@ -80,6 +80,16 @@ export interface AgentMonitorOptions {
   supervisor: SupervisedAgents;
   taskService: TaskService;
   eventLog: EventLog;
+  /**
+   * 厂商额度池（11 号票）的周期维护口。sweep 每轮调 `releaseExpired` 解冻到期的池——
+   * 池自己**不持有定时器**：本进程里周期定时器只有这一个地方（见文件顶部说明），
+   * 池若自己起 setInterval，停机时就又多一个会被忘记 clear 的定时器。
+   *
+   * 必填（红线"必填优于可选"）：做成可选的话，有人构造监控器时漏传，额度池就
+   * 永远不会自动解冻，而且没有任何报错——那正是"设了没生效且不报错"。
+   * 测试里传 `{ releaseExpired: async () => [] }` 的记账桩即可。
+   */
+  quotaPools: { releaseExpired(nowMs: number): Promise<unknown> };
   settings: MonitorSettings;
   onLog?: (message: string) => void;
   onError?: (error: unknown) => void;
@@ -225,12 +235,13 @@ export class AgentMonitor {
   // -------------------------------------------------------------------------
 
   /**
-   * 一轮周期扫描。四件事，顺序固定：
+   * 一轮周期扫描。五件事，顺序固定：
    *
    *   1. 对账（库里 active 但没进程 → 休眠）；
    *   2. 放开挂住的回合（CLI 没发终结事件时把队列冲出去）；
    *   3. 空闲休眠（SPEC §6 idleTimeout）；
-   *   4. 任务超时检查（SPEC §7）。
+   *   4. 厂商额度池到期解冻（11 号票；池不持有自己的定时器）；
+   *   5. 任务超时检查（SPEC §7）。
    *
    * 顺序有讲究：先对账再判任务，否则一个"库里 active 实际没进程"的 Agent 会
    * 收到一条投不出去的催办，而事件里只会留下一句语焉不详的失败。
@@ -244,6 +255,10 @@ export class AgentMonitor {
       await supervisor.reconcile('periodic').catch((error) => this.options.onError?.(error));
       await supervisor.releaseStuckTurns(this.now).catch((error) => this.options.onError?.(error));
       await supervisor.sleepIdleAgents(this.now).catch((error) => this.options.onError?.(error));
+      // 厂商额度池的到期解冻（11 号票）：池不持有自己的定时器，跟着这一轮走。
+      // 放在任务检查之前：解冻可能让一批压着的派单重新变得可派，判任务时该看到
+      // 解冻后的世界。
+      await this.options.quotaPools.releaseExpired(this.now).catch((error) => this.options.onError?.(error));
 
       // **必须分页走完，而且必须从最老的开始。**
       //

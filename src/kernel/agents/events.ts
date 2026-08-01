@@ -103,6 +103,17 @@ export const NOTIFICATION_EVENT_TYPES = {
    * Manager 遇到需要拍板的事只能 send_message，而那条消息淹在会话流里没人会注意。
    */
   humanRequested: 'notification.agent.human_requested',
+  /**
+   * 厂商额度池被冻结（11 号票；SPEC §6：停派 + 通知你 + 记录重置时间）。
+   *
+   * 由 quota/pool.ts 的冻结消费者发出：订到 `agent.quota.limited` 且
+   * `exhausted === true` 时冻结该厂商池。payload 带 vendor / reason /
+   * resetAtEpochSec / pending（排队数），resetAtEpochSec 为 null 表示厂商没说
+   * 什么时候恢复——那种冻结不自动解，只能靠人工。
+   */
+  quotaFrozen: 'notification.quota.frozen',
+  /** 冻结窗口到点（或人工）解冻，该厂商池恢复派单。payload 带将恢复的 pending 数。 */
+  quotaUnfrozen: 'notification.quota.unfrozen',
 } as const;
 
 /** 归一化事件 → 内核事件类型。三家共用这一张表，事件同构就落在这里。 */
