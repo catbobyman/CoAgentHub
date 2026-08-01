@@ -596,11 +596,42 @@ export class CollaborationSpaceService {
    * 而 `delegate_task` 压根不检查空间成员（见 test/integration/space-service.test.ts
    * 里锁死这一条的用例）。
    */
-  async addMember(input: {
+  addMember(input: {
     spaceRef: string;
     member: SpaceMemberRef;
     actor: string;
     /** 附注，进事件流 */
+    note?: string | null;
+    /**
+     * 客户端幂等键（SPEC §10：全员幂等）。
+     *
+     * "加一个本来就在里面的成员"本身无害，但重试不是永远无害：第一次成功后
+     * 成员可能已被别人移走，裸重试会把它**又加回来**——工具报成功、事件流里
+     * 却凭空多了一条 memberAdded。幂等键让"重试同一次调用"回放首次结果，
+     * 副作用一次都不会重做。
+     */
+    idempotencyKey?: string | null;
+  }): Promise<{ space: SpaceRecord; member: SpaceMemberRef; added: boolean; memberCount: number }> {
+    if (!input.idempotencyKey) return this.doAddMember(input);
+
+    // 幂等作用域的"主体"：空间引用 + 成员的内容指纹（与 create_space / delegate
+    // 同一个理由——同键重试仍命中，"同键但拉了另一个人"不会被静默回放成上一次）。
+    const scope: IdempotencyScope = {
+      callerId: input.actor,
+      subjectId: fingerprint(input.spaceRef, input.member.type, input.member.id),
+      key: input.idempotencyKey,
+    };
+    // 串行化理由同 delegate：idempotent 是"先查再做再记"，两个并发的同键调用
+    // 会双双查不到既有记录，各加一次成员、各记一条事件。
+    return this.chains.run(`add-space-member:${scope.callerId}:${scope.subjectId}:${scope.key}`, () =>
+      this.idempotency.run('add_space_member', scope, () => this.doAddMember(input)),
+    );
+  }
+
+  private async doAddMember(input: {
+    spaceRef: string;
+    member: SpaceMemberRef;
+    actor: string;
     note?: string | null;
   }): Promise<{ space: SpaceRecord; member: SpaceMemberRef; added: boolean; memberCount: number }> {
     const space = await this.resolve(input.spaceRef);
@@ -1162,7 +1193,40 @@ export class CollaborationSpaceService {
   }
 
   /** 移除一个成员。分权与 {@link addMember} 完全一致。 */
-  async removeMember(input: {
+  removeMember(input: {
+    spaceRef: string;
+    member: SpaceMemberRef;
+    actor: string;
+    note?: string | null;
+    /**
+     * 客户端幂等键（SPEC §10：全员幂等）。
+     *
+     * "移除一个本来就不在里面的成员"是空操作，但空操作**会说谎**：第一次成功
+     * 移除后，成员可能又被加回来了，裸重试会把它**再删一次**。幂等键让重试
+     * 回放首次结果，而不是对当下状态再来一刀。
+     */
+    idempotencyKey?: string | null;
+  }): Promise<{
+    space: SpaceRecord;
+    member: SpaceMemberRef;
+    removed: boolean;
+    memberCount: number;
+  }> {
+    if (!input.idempotencyKey) return this.doRemoveMember(input);
+
+    // 作用域设计同 addMember：空间引用 + 成员的内容指纹
+    const scope: IdempotencyScope = {
+      callerId: input.actor,
+      subjectId: fingerprint(input.spaceRef, input.member.type, input.member.id),
+      key: input.idempotencyKey,
+    };
+    return this.chains.run(
+      `remove-space-member:${scope.callerId}:${scope.subjectId}:${scope.key}`,
+      () => this.idempotency.run('remove_space_member', scope, () => this.doRemoveMember(input)),
+    );
+  }
+
+  private async doRemoveMember(input: {
     spaceRef: string;
     member: SpaceMemberRef;
     actor: string;

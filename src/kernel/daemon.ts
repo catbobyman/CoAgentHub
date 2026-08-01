@@ -367,6 +367,9 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       db,
       eventLog,
       registry,
+      // 厂商池闸门（11 号票阶段二）：回合并发上限与冻结停派的唯一执法点。
+      // 必填——缺了它"上限与冻结不生效且不报错"。
+      pools: quotaPools,
       settings: {
         maxResumeRetries: config.agents.maxResumeRetries,
         resumeBackoffMs: config.agents.resumeBackoffMs,
@@ -485,6 +488,9 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       // 缺了的话 delegate 带 repos 会在内核里炸，而不是静默不建现场。
       worktrees: new WorktreeService({ worktreesRoot: config.paths.worktrees, db }),
       repos: repoService,
+      // 同一个池实例喂两路（11 号票）：supervisor 管"回合能不能起"，taskService
+      // 管"单能不能派"——判据同源，才不会出现"派单被拦、回合照跑"的分叉。
+      quota: quotaPools,
       // 防循环三段式的两个上限（21 号票），来自 shared/config.ts（可配置，
       // 且启动时已校验 maxNoProgressMessages > maxChainDepth）。
       loopGuard: {
@@ -626,6 +632,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       teamService,
       repoService,
       emergencyService,
+      // 池的第三路出口（11 号票）：/api/quota/pools 快照 + 人工解冻入口
+      quotaPools,
       agentStore,
       managerService,
       approvalGate,

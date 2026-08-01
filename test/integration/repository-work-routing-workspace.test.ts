@@ -11,6 +11,7 @@ import { WorktreeService } from '../../src/kernel/worktrees/service.js';
 import { RepoRegistryService } from '../../src/kernel/repos/service.js';
 import { loadWorkspaceRepoRegistry } from '../../src/kernel/repos/store.js';
 import type { AgentDispatcher } from '../../src/kernel/tasks/types.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * `coagent do` 的 repo 路由四档文案（07 号票，设计 07 §九；ticket-19 的既有通道）。
@@ -111,6 +112,9 @@ beforeEach(async () => {
       db: env.testDb.db,
     }),
     repos: new RepoRegistryService({ reposFile, teamsRoot: env.teamsRoot }),
+    // 11 号票必填依赖：本文件不验冻结，给永不冻结的替身（冻结消费侧见
+    // quota-dispatch-gate.test.ts）
+    quota: new FakeVendorPoolGate(),
   });
 });
 

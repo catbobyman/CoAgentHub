@@ -12,6 +12,7 @@ import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../../src/kernel/ag
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import type { KimiNoSandboxPolicy } from '../../src/kernel/adapters/kimi/adapter.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * **Kimi 跑在真的监督者上**：退化路径（按需 spawn + resume）对上层是不是真的透明。
@@ -61,6 +62,7 @@ function buildSupervisor(
     },
   });
   return new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,
@@ -316,6 +318,7 @@ describe('Kimi 落进内核：事件与 Claude 同构，退化路径对上层透
       kimi: { command: 'kimi-not-installed-xyz', noSandbox: 'accept-risk', kimiHome },
     });
     supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,

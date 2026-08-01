@@ -14,6 +14,7 @@ import { registerSpaceRoutes } from './space-routes.js';
 import { registerTaskRoutes } from './task-routes.js';
 import { registerTeamRoutes } from './team-routes.js';
 import { registerEmergencyRoutes } from './emergency-routes.js';
+import { registerQuotaRoutes, type QuotaPoolsPort } from './quota-routes.js';
 import { registerMcpRoutes } from '../mcp/server.js';
 import type { AgentSupervisor } from '../agents/supervisor.js';
 import type { AgentTurnCorrelation } from '../agents/supervisor.js';
@@ -79,6 +80,8 @@ export interface ApiServerOptions {
   repoService?: RepoRegistryService;
   /** 人类范围急停编排；生产内核必传，轻量 API 契约测试可不挂这一组端点。 */
   emergencyService?: EmergencyService;
+  /** 厂商额度池（11 号票）；给了就挂上 /api/quota/pools 那一组端点（含人工解冻）。 */
+  quotaPools?: QuotaPoolsPort;
   /**
    * Agent 记录读写。与 taskService、projectService 一起给才会挂上 MCP 端点——
    * MCP 调用必须能按凭据认出调用方是谁，缺了它工具面就没有身份可依；
@@ -283,6 +286,10 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
 
   if (options.emergencyService !== undefined) {
     registerEmergencyRoutes(app, { emergencyService: options.emergencyService, wrap });
+  }
+
+  if (options.quotaPools !== undefined) {
+    registerQuotaRoutes(app, { quotaPools: options.quotaPools, wrap });
   }
 
   if (options.taskService !== undefined) {

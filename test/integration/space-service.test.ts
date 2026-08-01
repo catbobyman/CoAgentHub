@@ -921,3 +921,179 @@ describe('枚举与计数的纪律（提交 b432014 的红线）', () => {
     assert.equal(new Set(seen).size, 5);
   });
 });
+
+describe('成员增删幂等（11 号票；SPEC §10：全员幂等）', () => {
+  /** 数一个空间的成员变动事件（memberAdded / memberRemoved）。 */
+  async function memberEvents(spaceId: string, type: string) {
+    const space = await env.spaceService.get(spaceId);
+    const events = await env.eventLog.query({ conversationId: space.subjectId });
+    return events.filter((e) => e.type === type);
+  }
+
+  it('addMember 同键重放：不重复加、回放首次结果——即使成员中途已被移走', async () => {
+    const alice = await env.createAgent({ name: 'alice' });
+    const { space } = await env.spaceService.createConversationSpace({
+      title: '幂等小队',
+      createdBy: 'human',
+    });
+
+    const first = await env.spaceService.addMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+      idempotencyKey: 'k-add-1',
+    });
+    assert.equal(first.added, true);
+
+    // 同键重放：返回首次结果，副作用一次都不会重做
+    const replayed = await env.spaceService.addMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+      idempotencyKey: 'k-add-1',
+    });
+    assert.equal(replayed.added, true, '回放的是首次结果，不是按当下状态再判一次');
+    assert.equal(replayed.memberCount, first.memberCount);
+    assert.equal((await memberEvents(space.id, SPACE_EVENT_TYPES.memberAdded)).length, 1);
+
+    // 中途真的把人移走了，同键重放仍然只是回放——绝不把人又加回来
+    await env.spaceService.removeMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+    });
+    const replayedAfterRemoval = await env.spaceService.addMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+      idempotencyKey: 'k-add-1',
+    });
+    assert.equal(replayedAfterRemoval.added, true, '仍是首次结果的回放');
+    assert.equal(await spaces.countMembers(space.id), 1, '重放不重新加人（只剩创建者）');
+    assert.equal((await memberEvents(space.id, SPACE_EVENT_TYPES.memberAdded)).length, 1);
+  });
+
+  it('addMember 同键但换了成员/空间：不是重试，各自生效（内容指纹参与作用域）', async () => {
+    const alice = await env.createAgent({ name: 'alice' });
+    const bob = await env.createAgent({ name: 'bob' });
+    const { space: spaceA } = await env.spaceService.createConversationSpace({
+      title: 'A 队',
+      createdBy: 'human',
+    });
+    const { space: spaceB } = await env.spaceService.createConversationSpace({
+      title: 'B 队',
+      createdBy: 'human',
+    });
+
+    // 同键换成员：模型极爱复用 "retry" 这种键，第二个不能被静默回放成第一个
+    const first = await env.spaceService.addMember({
+      spaceRef: spaceA.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+      idempotencyKey: 'retry',
+    });
+    const second = await env.spaceService.addMember({
+      spaceRef: spaceA.id,
+      member: { type: 'agent', id: bob.id },
+      actor: 'human',
+      idempotencyKey: 'retry',
+    });
+    assert.equal(first.added, true);
+    assert.equal(second.added, true, '换了成员就必须真的执行，不许回放');
+    assert.equal((await memberEvents(spaceA.id, SPACE_EVENT_TYPES.memberAdded)).length, 2);
+
+    // 同键换空间：同样各自生效
+    await env.spaceService.addMember({
+      spaceRef: spaceB.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+      idempotencyKey: 'retry',
+    });
+    assert.equal((await memberEvents(spaceB.id, SPACE_EVENT_TYPES.memberAdded)).length, 1);
+    assert.equal(await spaces.countMembers(spaceB.id), 2);
+  });
+
+  it('removeMember 同键重放：不重复删、回放首次结果——即使成员中途又被加回来', async () => {
+    const alice = await env.createAgent({ name: 'alice' });
+    const { space } = await env.spaceService.createConversationSpace({
+      title: '幂等小队',
+      createdBy: 'human',
+      members: [{ type: 'agent', id: alice.id }],
+    });
+
+    const first = await env.spaceService.removeMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+      idempotencyKey: 'k-rm-1',
+    });
+    assert.equal(first.removed, true);
+
+    // 同键重放：返回首次结果（removed=true），而不是按当下状态变成"本来就不在"
+    const replayed = await env.spaceService.removeMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+      idempotencyKey: 'k-rm-1',
+    });
+    assert.equal(replayed.removed, true, '回放的是首次结果');
+    assert.equal(replayed.memberCount, first.memberCount);
+    assert.equal((await memberEvents(space.id, SPACE_EVENT_TYPES.memberRemoved)).length, 1);
+
+    // 中途把人加回来了，同键重放绝不能对他再来一刀
+    await env.spaceService.addMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+    });
+    const replayedAfterReAdd = await env.spaceService.removeMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+      idempotencyKey: 'k-rm-1',
+    });
+    assert.equal(replayedAfterReAdd.removed, true, '仍是首次结果的回放');
+    assert.equal(
+      await spaces.findMember(space.id, { type: 'agent', id: alice.id }).then((m) => m !== null),
+      true,
+      '重放不重新删人',
+    );
+    assert.equal((await memberEvents(space.id, SPACE_EVENT_TYPES.memberRemoved)).length, 1);
+  });
+
+  it('不带幂等键的行为不变：重复加/删是按当下状态判定的空操作', async () => {
+    const alice = await env.createAgent({ name: 'alice' });
+    const { space } = await env.spaceService.createConversationSpace({
+      title: '幂等小队',
+      createdBy: 'human',
+    });
+
+    const added = await env.spaceService.addMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+    });
+    assert.equal(added.added, true);
+    const again = await env.spaceService.addMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+    });
+    assert.equal(again.added, false, '不带键时重复加仍是无害空操作');
+    assert.equal((await memberEvents(space.id, SPACE_EVENT_TYPES.memberAdded)).length, 1);
+
+    const removed = await env.spaceService.removeMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+    });
+    assert.equal(removed.removed, true);
+    const removedAgain = await env.spaceService.removeMember({
+      spaceRef: space.id,
+      member: { type: 'agent', id: alice.id },
+      actor: 'human',
+    });
+    assert.equal(removedAgain.removed, false);
+    assert.equal((await memberEvents(space.id, SPACE_EVENT_TYPES.memberRemoved)).length, 1);
+  });
+});

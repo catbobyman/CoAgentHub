@@ -23,6 +23,7 @@ import type {
 } from '../../src/kernel/adapters/types.js';
 import type { AdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * **oneshot（按需 spawn+resume）退化路径的契约测试 —— 12/14 号票请读这个文件。**
@@ -204,6 +205,7 @@ beforeEach(async () => {
   };
 
   supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,

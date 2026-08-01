@@ -22,6 +22,7 @@ import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
 import { toolsForRole } from '../../src/kernel/mcp/tools.js';
 import { CoagentError } from '../../src/shared/errors.js';
 import type { AgentDispatcher, TaskAgentRef } from '../../src/kernel/tasks/types.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * 任务领域服务：delegate 原子化 + 状态机执法（SPEC §8、§10）。
@@ -49,13 +50,20 @@ interface FakeDispatcher extends AgentDispatcher {
   agents: TaskAgentRef[];
 }
 
+/**
+ * 11 号票把 quota（厂商池冻结闸）做成 TaskService 的**必填**依赖。本文件的
+ * 用例都与冻结无关——给一个永不冻结的替身；冻结消费侧的行为钉在
+ * quota-dispatch-gate.test.ts。
+ */
+const neverFrozenQuota = new FakeVendorPoolGate();
+
 function createFakeDispatcher(): FakeDispatcher {
   const dispatcher: FakeDispatcher = {
     delivered: [],
     failNextSend: null,
     failNextSendAgentId: null,
     agents: [
-      { id: 'agt_w1', name: 'w1', role: 'worker', state: 'sleeping', teamId: null, projectId: null },
+      { id: 'agt_w1', name: 'w1', role: 'worker', state: 'sleeping', vendor: 'claude-code', teamId: null, projectId: null },
     ],
     async get(idOrName) {
       const found = dispatcher.agents.find((a) => a.id === idOrName || a.name === idOrName);
@@ -146,6 +154,7 @@ beforeEach(async () => {
     teams: noTeams,
     worktrees: unusedWorktreeService(testDb.db),
     repos: noRepos,
+    quota: neverFrozenQuota,
   });
 });
 
@@ -170,6 +179,7 @@ function createServiceWithLoopGuard(loopGuard: TaskServiceOptions['loopGuard']):
     loopGuard,
     worktrees: unusedWorktreeService(testDb.db),
     repos: noRepos,
+    quota: neverFrozenQuota,
   });
 }
 
@@ -274,6 +284,7 @@ describe('先建任务、后指派（Ticket 19）', () => {
       name: 'w2',
       role: 'worker',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -441,6 +452,7 @@ describe('先建任务、后指派（Ticket 19）', () => {
       teams: noTeams,
       worktrees: unusedWorktreeService(precisionDb),
       repos: noRepos,
+      quota: neverFrozenQuota,
     });
     const injected = new Error('注入：微秒场景的状态事件失败');
     const append = eventLog.append.bind(eventLog);
@@ -601,6 +613,7 @@ describe('先建任务、后指派（Ticket 19）', () => {
       name: 'manager',
       role: 'manager',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -932,6 +945,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       name: 'w2',
       role: 'worker',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -1122,6 +1136,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       name: 'w2',
       role: 'worker',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -1192,6 +1207,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       name: 'w2',
       role: 'worker',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -1239,6 +1255,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       name: 'w2',
       role: 'worker',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -1259,6 +1276,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       teams: noTeams,
       worktrees: unusedWorktreeService(testDb.db),
       repos: noRepos,
+      quota: neverFrozenQuota,
       onError: (error) => observedErrors.push(error),
     });
     const injected = new Error('注入：blocked Inbox resolve 写入失败');
@@ -1296,6 +1314,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       name: 'w2',
       role: 'worker',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -1345,6 +1364,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       name: 'w2',
       role: 'worker',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -1407,6 +1427,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       name: 'w2',
       role: 'worker',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -1451,6 +1472,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       name: 'manager',
       role: 'manager',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -1479,6 +1501,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       name: 'w2',
       role: 'worker',
       state: 'sleeping',
+      vendor: 'claude-code',
       teamId: null,
       projectId: null,
     });
@@ -1567,7 +1590,7 @@ describe('list 的 keyset 分页', () => {
  * request(approval) 与 submit_task 的分界。
  */
 function addPeer(id: string, name: string): TaskAgentRef {
-  const ref: TaskAgentRef = { id, name, role: 'worker', state: 'sleeping', teamId: null, projectId: null };
+  const ref: TaskAgentRef = { id, name, role: 'worker', state: 'sleeping', vendor: 'claude-code', teamId: null, projectId: null };
   dispatcher.agents.push(ref);
   return ref;
 }

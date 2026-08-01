@@ -170,15 +170,17 @@ export function registerSpaceTools(server: McpServer, ctx: ToolContext): void {
         space: spaceRefArg,
         member: memberArg,
         reason: z.string().max(4000).optional().describe('为什么拉它进来，会进事件流'),
+        idempotencyKey: idempotencyArg,
       },
     },
-    async ({ space, member, reason }) =>
+    async ({ space, member, reason, idempotencyKey }) =>
       guard(async () => {
         const result = await ctx.spaceService.addMember({
           spaceRef: space,
           member: parseMemberRef(member),
           actor,
           note: reason ?? null,
+          idempotencyKey: idempotencyKey ?? null,
         });
         return ok(
           result.added
@@ -201,9 +203,10 @@ export function registerSpaceTools(server: McpServer, ctx: ToolContext): void {
         space: spaceRefArg,
         member: memberArg,
         reason: z.string().max(4000).optional().describe('为什么移除，会进事件流'),
+        idempotencyKey: idempotencyArg,
       },
     },
-    async ({ space, member, reason }) =>
+    async ({ space, member, reason, idempotencyKey }) =>
       guard(async () => {
         const parsed = parseMemberRef(member);
         if (parsed.type === 'agent' && parsed.id === ctx.agent.id) {
@@ -221,6 +224,7 @@ export function registerSpaceTools(server: McpServer, ctx: ToolContext): void {
           member: parsed,
           actor,
           note: reason ?? null,
+          idempotencyKey: idempotencyKey ?? null,
         });
         return ok(
           result.removed

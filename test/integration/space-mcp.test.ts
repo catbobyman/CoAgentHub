@@ -290,3 +290,53 @@ describe('成员身份 ≠ 派活能力（票上第 9 条）', () => {
     assert.match(textOf(delegated), /已派单/);
   });
 });
+
+describe('幂等键铺满空间工具面（11 号票；SPEC §10：全员幂等）', () => {
+  it('add_space_member / remove_space_member 带同键重放：返回首次结果，副作用不重做', async () => {
+    const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
+    const worker = await env.createAgent({ name: 'w1' });
+    await env.taskService.delegate({
+      title: '干活',
+      spec: '。',
+      assignee: worker.id,
+      delegatedBy: actorOf(manager.id),
+    });
+
+    const client = await connect(manager.token);
+    const created = await client.callTool({
+      name: 'create_space',
+      arguments: { title: '幂等小队' },
+    });
+    const spaceId = /已建协作空间：(spc_\w+)/.exec(textOf(created))![1]!;
+
+    // add：同键重放必须逐字返回首次结果（"已把 … 加进"），而不是改口"本来就在"
+    const addArgs = {
+      space: spaceId,
+      member: `agent:${worker.id}`,
+      idempotencyKey: 'add-1',
+    };
+    const firstAdd = await client.callTool({ name: 'add_space_member', arguments: addArgs });
+    const replayedAdd = await client.callTool({ name: 'add_space_member', arguments: addArgs });
+    assert.match(textOf(firstAdd), /已把 .* 加进/);
+    assert.equal(textOf(replayedAdd), textOf(firstAdd), '重放的是首次结果原文');
+    assert.equal(await env.spaceService.countMembers(spaceId), 2, '重放不重复加人');
+
+    // remove：同键重放同样回放首次结果，而不是改口"本来就不在"
+    const removeArgs = {
+      space: spaceId,
+      member: `agent:${worker.id}`,
+      idempotencyKey: 'rm-1',
+    };
+    const firstRemove = await client.callTool({
+      name: 'remove_space_member',
+      arguments: removeArgs,
+    });
+    const replayedRemove = await client.callTool({
+      name: 'remove_space_member',
+      arguments: removeArgs,
+    });
+    assert.match(textOf(firstRemove), /已把 .* 移出/);
+    assert.equal(textOf(replayedRemove), textOf(firstRemove), '重放的是首次结果原文');
+    assert.equal(await env.spaceService.countMembers(spaceId), 1, '重放不重复删人');
+  });
+});

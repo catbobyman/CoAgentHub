@@ -1,3 +1,4 @@
+import type { VendorId } from '../adapters/types.js';
 import type { TaskStatus } from './state-machine.js';
 import type { ResultStatus } from './result-document.js';
 
@@ -82,6 +83,12 @@ export interface TaskAgentRef {
   state?: string;
   /** CLI 侧的会话存档 id；用于把"这条人机频道用的是哪个会话"记进 conversation */
   sessionId?: string | null;
+  /**
+   * 执行者所属厂商（11 号票）。**必填**：派单冻结闸门按厂商判（额度是账号级事实，
+   * 见 quota/pool.ts 顶部）——做成可选的话，一个缺 vendor 的画像就能绕过冻结闸，
+   * 而症状是"冻住了还照派"，不报错。
+   */
+  vendor: VendorId;
   teamId: string | null;
   projectId: string | null;
 }

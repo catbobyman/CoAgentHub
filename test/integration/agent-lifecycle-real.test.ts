@@ -12,6 +12,7 @@ import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import { resolveExecutable } from '../../src/kernel/adapters/spawn.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
 import type { VendorId } from '../../src/kernel/adapters/types.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * 打在**真** CLI 上的生命周期验证（票 010）。
@@ -55,6 +56,7 @@ beforeEach(async () => {
   workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-real-life-cwd-'));
   scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-real-life-scratch-'));
   supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry: createAdapterRegistry({

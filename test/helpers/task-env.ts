@@ -7,6 +7,8 @@ import { CoagentError } from '../../src/shared/errors.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
 import { AgentStore } from '../../src/kernel/agents/store.js';
 import { TaskService } from '../../src/kernel/tasks/service.js';
+import { FakeVendorPoolGate } from './quota-gate.js';
+import type { VendorId } from '../../src/kernel/adapters/types.js';
 import { WorktreeService } from '../../src/kernel/worktrees/service.js';
 import { RepoRegistryService } from '../../src/kernel/repos/service.js';
 import { ProjectService } from '../../src/kernel/projects/service.js';
@@ -54,6 +56,12 @@ export interface TaskTestEnv {
   lifecycleCalls: Array<{ action: string; target: string; detail?: unknown }>;
   tasksRoot: string;
   /**
+   * 厂商池冻结闸门替身（11 号票）。TaskService 的**必填**依赖；默认全部放行，
+   * 测试用 `quota.freeze(vendor)` / `quota.unfreeze(vendor)` 直接控制冻结态，
+   * 用 `quota.assertCalls` 断言"判没判冻、判了几次"。
+   */
+  quota: FakeVendorPoolGate;
+  /**
    * worktrees 根（临时目录，07 号票）。真 WorktreeService——编码任务的现场
    * 是不是真建出来了、分支是不是真指着 base，正是要断言的东西，假掉它就等于不验。
    * 测试里用**临时目录里的真 git 仓库**（registerRepo 登记后即可 delegate 带 repos）。
@@ -78,6 +86,8 @@ export interface TaskTestEnv {
   createAgent(input?: {
     name?: string;
     role?: 'manager' | 'leader' | 'worker';
+    /** 默认 claude-code；跨厂商用例（11 号票冻结闸）用 codex / kimi */
+    vendor?: VendorId;
   }): Promise<{ id: string; name: string; token: string }>;
   close(): Promise<void>;
 }
@@ -152,6 +162,8 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
 
   const worktreeService = new WorktreeService({ worktreesRoot, db: testDb.db });
 
+  const quota = new FakeVendorPoolGate();
+
   const taskService = new TaskService({
     db: testDb.db,
     eventLog,
@@ -163,6 +175,8 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     // 真 RepoRegistryService（临时 repos.yaml，每次现读）。
     worktrees: worktreeService,
     repos: new RepoRegistryService({ reposFile, teamsRoot }),
+    // 11 号票的必填依赖：冻结闸门替身（默认全放行，测试按需冻结）。
+    quota,
   });
 
   const projectService = new ProjectService({
@@ -235,6 +249,7 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     lifecycle,
     lifecycleCalls,
     tasksRoot,
+    quota,
     worktreesRoot,
     worktreeService,
     reposFile,
@@ -263,7 +278,7 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
       const name = input.name ?? `w${counter}`;
       const created = await agentStore.create({
         name,
-        vendor: 'claude-code',
+        vendor: input.vendor ?? 'claude-code',
         cwd: agentCwd,
         role: input.role ?? 'worker',
         sessionId: `session-${name}`,

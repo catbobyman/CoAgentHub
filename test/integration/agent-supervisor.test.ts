@@ -11,6 +11,7 @@ import { AgentSupervisor } from '../../src/kernel/agents/supervisor.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../../src/kernel/agents/events.js';
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * Agent 监督者：进程生命周期、事件落库、崩溃后有限次 resume（SPEC §6）。
@@ -55,6 +56,7 @@ async function makeSupervisor(behavior: Behavior = {}, overrides: Record<string,
     },
   });
   return new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,
@@ -342,6 +344,7 @@ describe('Agent 监督者：创建与对话', () => {
       claudeCode: { command: 'definitely-not-installed-cli-xyz' },
     });
     supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,

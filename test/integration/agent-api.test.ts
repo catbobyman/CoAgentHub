@@ -12,6 +12,7 @@ import { AgentSupervisor } from '../../src/kernel/agents/supervisor.js';
 import { createManagerService, type ManagerService } from '../../src/kernel/agents/manager.js';
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import { TEST_AUTH, authFetch } from '../helpers/api-auth.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * `/api/agents` 的契约：字段命名（小驼峰）与严格校验。
@@ -39,6 +40,7 @@ before(async () => {
 
   const eventLog = new EventLog(harness.db);
   supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: harness.db,
     eventLog,
     registry: createAdapterRegistry({

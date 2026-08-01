@@ -16,6 +16,7 @@ import { AGENT_EVENT_TYPES } from '../../src/kernel/agents/events.js';
 import type { AppendEventInput, KernelEvent } from '../../src/kernel/events/types.js';
 import { createTestDb, type TestDb } from '../helpers/db.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 class BlockingSession implements AgentSession {
   readonly agentId: string;
@@ -220,6 +221,7 @@ beforeEach(async () => {
     vendors: () => ['claude-code'],
   };
   supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,
@@ -326,6 +328,7 @@ describe('AgentSupervisor emergency preemption fence', () => {
       },
     };
     const localSupervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog: new EventLog(testDb.db),
       registry: { get: () => adapter, vendors: () => ['claude-code'] },
@@ -400,6 +403,7 @@ describe('AgentSupervisor emergency preemption fence', () => {
 
     blockSends = false;
     restartedSupervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog: new EventLog(testDb.db),
       registry,
@@ -418,6 +422,7 @@ describe('AgentSupervisor emergency preemption fence', () => {
     const delayedLog = new DelayedMessageEventLog(testDb.db);
     eventLog = delayedLog;
     supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,
@@ -441,6 +446,7 @@ describe('AgentSupervisor emergency preemption fence', () => {
 
     blockSends = false;
     restartedSupervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog: new EventLog(testDb.db),
       registry,
@@ -459,6 +465,7 @@ describe('AgentSupervisor emergency preemption fence', () => {
     const delayedLog = new DelayedMessageAndCancellationEventLog(testDb.db);
     eventLog = delayedLog;
     supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,
@@ -496,6 +503,7 @@ describe('AgentSupervisor emergency preemption fence', () => {
     const delayedLog = new DelayedMessageBatchEventLog(testDb.db, cancelledCount);
     eventLog = delayedLog;
     supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,

@@ -13,6 +13,7 @@ import { AgentSupervisor } from '../../src/kernel/agents/supervisor.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../../src/kernel/agents/events.js';
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import { VendorPools } from '../../src/kernel/quota/pool.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * 额度冻结全链路（11 号票阶段一；SPEC §2 约束 2、§6）：
@@ -64,6 +65,7 @@ async function setup(behavior: Behavior) {
     },
   });
   supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,

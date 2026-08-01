@@ -17,18 +17,18 @@ import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../agents/events.js
  *
  * ## 阶段一 / 阶段二的边界（改这个文件之前先看清自己在哪一阶段）
  *
- * 阶段一（本文件现在的全部）：
+ * 阶段一（本文件 + 阶段二已接线的部分）：
  *   - per-vendor 池状态与并发上限的**数据结构**；
  *   - 冻结消费者：订阅 `agent.quota.limited`，`exhausted === true` 冻结该厂商池并通知人；
  *   - 解冻：`releaseExpired(now)` 由 AgentMonitor.sweep 每轮调用（唯一周期定时器纪律，
  *     见 agents/monitor.ts 顶部），到点解冻并通知人；
- *   - {@link VendorPoolGate} 四个方法的完整实现——但**计数接线是阶段二的**：
- *     现在没有任何生产代码调用 tryAcquireTurn / releaseTurn，inFlight 恒为 0。
+ *   - {@link VendorPoolGate} 的完整实现。计数接线已落在阶段二的两路消费侧：
+ *     supervisor 回合并发门控（tryAcquireTurn / releaseTurn / adjustPending）
+ *     与 taskService 派单冻结闸（assertDispatchAllowed）。
  *
- * 阶段二（另行排期，本文件预留了全部接缝）：
- *   - 派单/回合路径在 supervisor 与 taskService 两路调用 gate 的四个方法；
- *   - `releaseTurn` 的返回值（因此而有位的 vendor）被拿去冲排队队列；
- *   - `releaseExpired` 的返回值同理（解冻的 vendor 可能有积压的派单）。
+ * 阶段二遗留（如有后续票再议）：
+ *   - `releaseTurn` / `releaseExpired` 的返回值目前不被消费——等位者台账在
+ *     supervisor 一侧按 vendor 索引，被释放/被解冻的是哪家调用方自己知道。
  *
  * ## 池状态刻意只在内存里
  *
@@ -40,7 +40,8 @@ import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../agents/events.js
  */
 
 /**
- * 派单/回合路径面对的门面（11 号票阶段二两路并行的**既定签名**，一字不改）。
+ * 派单/回合路径面对的门面（11 号票阶段二两路并行的**既定签名**，原有四法一字不改；
+ * 阶段二只追加了 {@link VendorPoolGate.adjustPending} 这一个排队计数口）。
  *
  * 阶段一由 {@link VendorPools} 实现并挂在 RunningKernel 上；supervisor 与 taskService
  * 在阶段二各自拿这个接口做门控，谁都不认识池的内部状态。
@@ -51,10 +52,18 @@ export interface VendorPoolGate {
   /** 超并发 → false（调用方排队）；冻结 → false。拿到 true 才算占了一个在跑回合位。 */
   tryAcquireTurn(vendor: VendorId): boolean;
   /**
-   * 回合结束释放一个位。返回因此被唤醒/解冻而有位的 vendor（阶段二冲队列用，
-   * 阶段一恒为空数组占位——没有人排队，也就不存在"被唤醒的 vendor"）。
+   * 回合结束释放一个位。返回因此被唤醒/解冻而有位的 vendor（阶段二冲队列用）。
+   *
+   * 当前实现恒为空数组：supervisor 的等位者台账按 vendor 索引，"谁被释放了"
+   * 调用方自己就知道，不需要池再报一遍——所以冲队列直接冲被释放的那个 vendor。
    */
   releaseTurn(vendor: VendorId): VendorId[];
+  /**
+   * 排队计数调整口（阶段二 supervisor 接线用）。pending 只进通知与快照，不参与
+   * 门控判定——它是给人看的"压了多少单"，不是给内核看的闸门。计数必须正负相抵：
+   * 同一条排队消息只许 +1 一次、-1 一次，不然快照会撒谎。
+   */
+  adjustPending(vendor: VendorId, delta: number): void;
   /** 全部厂商池的当下快照（status 汇报、GUI 检查器用）。 */
   poolSnapshot(): ReadonlyArray<{
     vendor: VendorId;
@@ -388,13 +397,14 @@ export class VendorPools implements VendorPoolGate {
   releaseTurn(vendor: VendorId): VendorId[] {
     const pool = this.poolOf(vendor);
     if (pool.inFlight > 0) pool.inFlight -= 1;
-    // 阶段一恒为空数组：排队机制是阶段二的，没有排队者就没有"因此有位的 vendor"。
+    // 恒为空数组：等位者台账在 supervisor 一侧且按 vendor 索引，被释放的是哪家
+    // 调用方自己知道，直接冲那家的等待者即可（见接口签名处的说明）。
     return [];
   }
 
   /**
-   * 排队计数调整口（阶段二接线用）。pending 只进通知与快照，不参与门控判定——
-   * 它是给人看的"压了多少单"，不是给内核看的闸门。
+   * 排队计数调整口（supervisor 回合并发门控接线处）。pending 只进通知与快照，
+   * 不参与门控判定——它是给人看的"压了多少单"，不是给内核看的闸门。
    */
   adjustPending(vendor: VendorId, delta: number): void {
     const pool = this.poolOf(vendor);

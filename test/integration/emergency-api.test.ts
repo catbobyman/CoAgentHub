@@ -13,6 +13,7 @@ import {
 } from '../../src/kernel/emergency/service.js';
 import { createApiServer, type ApiServer } from '../../src/kernel/api/server.js';
 import { TEST_AUTH, authFetch } from '../helpers/api-auth.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 let env: TaskTestEnv;
 let supervisor: AgentSupervisor;
@@ -24,6 +25,7 @@ beforeEach(async () => {
   env = await createTaskTestEnv();
   scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-emergency-api-'));
   supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: env.testDb.db,
     eventLog: env.eventLog,
     registry: createAdapterRegistry({ scratchDir }),

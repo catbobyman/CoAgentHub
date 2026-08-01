@@ -12,6 +12,7 @@ import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../../src/kernel/ag
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import type { WindowsSandboxPolicy } from '../../src/kernel/adapters/codex/adapter.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * **Codex 跑在真的监督者上**：退化路径（按需 spawn + resume）对上层是不是真的透明。
@@ -59,6 +60,7 @@ function buildSupervisor(
     },
   });
   return new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,
@@ -373,6 +375,7 @@ describe('Codex 落进内核：事件与 Claude 同构，退化路径对上层�
       codex: { command: 'codex-not-installed-xyz' },
     });
     supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,
@@ -407,6 +410,7 @@ describe('混编团队：同一个监督者同时带 Claude 与 Codex', () => {
       },
     });
     supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,
@@ -470,6 +474,7 @@ describe('Agent 监督者：急停', () => {
       },
     });
     supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,
@@ -523,6 +528,7 @@ describe('Agent 监督者：急停', () => {
       },
     });
     supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,

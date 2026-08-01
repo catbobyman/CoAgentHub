@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { CoagentError } from '../../shared/errors.js';
 import { AGENT_STATES, type AgentState } from '../agents/types.js';
-import { guard, ok, type ToolContext } from './tool-kit.js';
+import { guard, idempotencyArg, ok, type ToolContext } from './tool-kit.js';
 
 /**
  * 内核 MCP 工具面 —— **Manager 专属组**（SPEC §10 的角色表：这一组只给 `manager`）。
@@ -61,20 +61,33 @@ export interface AgentLifecyclePort {
       lastActiveAt: string;
     }>
   >;
-  create(input: {
-    name: string;
-    vendor: 'claude-code' | 'codex' | 'kimi';
-    /** 省略时平台分配 per-Agent 稳定家目录（07 号票路线 C），见 spawn_worker 的描述 */
-    cwd?: string;
-    role?: 'manager' | 'leader' | 'worker';
-    model?: string | null;
-    systemPrompt?: string | null;
-    teamId?: string | null;
-    projectId?: string | null;
-    autoStart?: boolean;
-  }): Promise<{ id: string; name: string; vendor: string; state: string; cwd: string }>;
-  sleep(idOrName: string): Promise<{ id: string; name: string; state: string }>;
-  wake(idOrName: string): Promise<{ id: string; name: string; state: string }>;
+  create(
+    input: {
+      name: string;
+      vendor: 'claude-code' | 'codex' | 'kimi';
+      /** 省略时平台分配 per-Agent 稳定家目录（07 号票路线 C），见 spawn_worker 的描述 */
+      cwd?: string;
+      role?: 'manager' | 'leader' | 'worker';
+      model?: string | null;
+      systemPrompt?: string | null;
+      teamId?: string | null;
+      projectId?: string | null;
+      autoStart?: boolean;
+    },
+    /** 幂等与调用方（SPEC §10）：给了 key 的重放返回同一个 Agent，不再重建。 */
+    options?: { actor?: string; idempotencyKey?: string | null },
+  ): Promise<{ id: string; name: string; vendor: string; state: string; cwd: string }>;
+  sleep(
+    idOrName: string,
+    reason?: string | null,
+    /** 幂等与调用方（SPEC §10）：同键重放不重做停进程那一套。 */
+    options?: { actor?: string; idempotencyKey?: string | null },
+  ): Promise<{ id: string; name: string; state: string }>;
+  wake(
+    idOrName: string,
+    /** 幂等与调用方（SPEC §10）：同键重放不重做拉起与补投。 */
+    options?: { actor?: string; idempotencyKey?: string | null },
+  ): Promise<{ id: string; name: string; state: string }>;
   get(idOrName: string): Promise<{ id: string; name: string; cwd: string; state: string }>;
   requestHuman(input: {
     agentId: string;
@@ -83,6 +96,8 @@ export interface AgentLifecyclePort {
     urgency?: 'info' | 'warn' | 'blocker';
     taskId?: string | null;
     conversationId?: string | null;
+    /** 幂等键：同键重放不再往人的收件箱里塞第二条一模一样的待办 */
+    idempotencyKey?: string | null;
   }): Promise<void>;
 }
 
@@ -191,9 +206,10 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
               '按模板实例化时不要给——身份在模板文件里',
           ),
         projectId: z.string().min(1).max(128).optional().describe('归属项目（prj_…）'),
+        idempotencyKey: idempotencyArg,
       },
     },
-    async ({ name, team, member, vendor, cwd, model, prompt, projectId }) =>
+    async ({ name, team, member, vendor, cwd, model, prompt, projectId, idempotencyKey }) =>
       guard(async () => {
         // team / member 必须成对：只给一个是最容易犯的错，而"静默忽略另一半"
         // 会退化成手写模式起一个没有身份的 Worker，且不报错。
@@ -223,6 +239,22 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
                 '那样改动才会留在资产里，下次起人还生效。',
               { details: { team, member, overrides } },
             );
+          }
+          // 幂等重放（SPEC §10）：实例化的幂等落在服务层 Agent 创建那一环
+          // （监督者的 agent_create 守卫），但模板路径走的是 TeamAssetService.instantiate，
+          // 它不认幂等键——所以这里先按"这次调用会用的名字"查一次：已存在就说明
+          // 是重放，直接回同一个 Agent，而不是再跑一遍 instantiate 撞名称冲突。
+          // 名字是唯一的（agents 表唯一约束），"同名字 = 同一个 Agent"成立。
+          const agentName = name ?? `${team}-${member}`;
+          if (idempotencyKey !== undefined) {
+            const existing = await lifecycle.get(agentName).catch(() => null);
+            if (existing !== null) {
+              return ok(
+                `幂等命中：Agent ${existing.name}（${existing.id}）已经存在（状态 ${existing.state}），` +
+                  '本次是同一键的重放，没有重复实例化。' +
+                  `现在可以 delegate_task 时把 assignee 写成 "${existing.name}"。`,
+              );
+            }
           }
           const result = await ctx.teams.instantiate({
             team,
@@ -255,16 +287,23 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
           );
         }
 
-        const created = await lifecycle.create({
-          name,
-          vendor: vendor ?? 'claude-code',
-          // cwd 省略 = 平台分配 per-Agent 家目录；见工具描述
-          ...(cwd !== undefined ? { cwd } : {}),
-          role: 'worker',
-          ...(model !== undefined ? { model } : {}),
-          ...(prompt !== undefined ? { systemPrompt: prompt } : {}),
-          ...(projectId !== undefined ? { projectId } : {}),
-        });
+        const created = await lifecycle.create(
+          {
+            name,
+            vendor: vendor ?? 'claude-code',
+            // cwd 省略 = 平台分配 per-Agent 家目录；见工具描述
+            ...(cwd !== undefined ? { cwd } : {}),
+            role: 'worker',
+            ...(model !== undefined ? { model } : {}),
+            ...(prompt !== undefined ? { systemPrompt: prompt } : {}),
+            ...(projectId !== undefined ? { projectId } : {}),
+          },
+          // 服务层幂等（SPEC §10）：同键重放返回同一个 Agent，不再重建
+          {
+            actor: `agent:${ctx.agent.id}`,
+            ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+          },
+        );
         return ok(
           [
             `已起 Worker：${created.name}（${created.id}）`,
@@ -289,9 +328,10 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
       inputSchema: {
         agent: z.string().min(1).max(200).describe('Agent 的 id 或名称'),
         reason: z.string().max(2000).optional().describe('为什么让它睡，会进事件日志'),
+        idempotencyKey: idempotencyArg,
       },
     },
-    async ({ agent, reason }) =>
+    async ({ agent, reason, idempotencyKey }) =>
       guard(async () => {
         const target = await lifecycle.get(agent);
         if (target.id === ctx.agent.id) {
@@ -304,7 +344,10 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
             { details: { agentId: ctx.agent.id } },
           );
         }
-        const slept = await lifecycle.sleep(target.id);
+        const slept = await lifecycle.sleep(target.id, reason ?? null, {
+          actor: `agent:${ctx.agent.id}`,
+          ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        });
         return ok(
           `Agent「${slept.name}」已休眠（状态 ${slept.state}）${reason ? `：${reason}` : ''}。` +
             '给它派单时内核会自动唤醒它。',
@@ -321,11 +364,17 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
         'delegate_task 会自动唤醒执行者。它的真正用途是从 **error 态**恢复：' +
         '一个连续启动失败的 Agent 不会被消息唤醒，得先排掉根因再显式唤醒（重试计数会清零）。' +
         '被人停用（disabled）的唤不醒，那要人自己启用。',
-      inputSchema: { agent: z.string().min(1).max(200).describe('Agent 的 id 或名称') },
+      inputSchema: {
+        agent: z.string().min(1).max(200).describe('Agent 的 id 或名称'),
+        idempotencyKey: idempotencyArg,
+      },
     },
-    async ({ agent }) =>
+    async ({ agent, idempotencyKey }) =>
       guard(async () => {
-        const woken = await lifecycle.wake(agent);
+        const woken = await lifecycle.wake(agent, {
+          actor: `agent:${ctx.agent.id}`,
+          ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        });
         return ok(`Agent「${woken.name}」已唤醒（状态 ${woken.state}），欠它的消息也已补投。`);
       }),
   );
@@ -352,9 +401,10 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
           .describe('blocker = 没有这个决定就干不下去，默认 info'),
         taskId: z.string().min(1).max(128).optional().describe('相关任务（tsk_…），有就带上'),
         conversationId: z.string().min(1).max(128).optional().describe('相关会话（cnv_…）'),
+        idempotencyKey: idempotencyArg,
       },
     },
-    async ({ question, context, urgency, taskId, conversationId }) =>
+    async ({ question, context, urgency, taskId, conversationId, idempotencyKey }) =>
       guard(async () => {
         await lifecycle.requestHuman({
           agentId: ctx.agent.id,
@@ -363,6 +413,7 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
           ...(urgency !== undefined ? { urgency } : {}),
           taskId: taskId ?? null,
           conversationId: conversationId ?? null,
+          idempotencyKey: idempotencyKey ?? null,
         });
         return ok(
           '已放进人的收件箱（`coagent inbox list` 看得见）。' +

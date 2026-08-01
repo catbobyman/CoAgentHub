@@ -12,6 +12,7 @@ import { AgentSupervisor } from '../../src/kernel/agents/supervisor.js';
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import { buildMcpConfig, MCP_SERVER_NAME } from '../../src/kernel/mcp/config.js';
 import { TASK_DIR_ENTRIES } from '../../src/kernel/tasks/directory.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * 拉起 Worker 时到底注入了什么（SPEC §9.2 三层裁剪、§10 工具面）。
@@ -85,6 +86,7 @@ beforeEach(async () => {
   });
 
   supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,
