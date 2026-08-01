@@ -52,8 +52,9 @@ import type {
  * 3. **Windows 上 OS 沙箱不可用**（SPEC §2 约束 1 的实证）：显式要沙箱时每条命令都会
  *    以 `windows sandbox: orchestrator_helper_launch_canceled: ShellExecuteExW failed
  *    to launch setup helper: 1223` 失败——它要拉一个需要 UAC 提权的 setup helper，
- *    而无头内核永远满足不了 UAC。**因此 Windows 上默认拒绝创建 Codex Agent**，
- *    见 {@link windowsSandboxRefusal}；显式放权后的降级见 {@link buildPermissionArgs}。
+ *    而无头内核永远满足不了 UAC。因此 Windows 上默认走 `bypass` 降级
+ *    （补偿手段是 07 号票落地的 worktree 弱隔离），降级见 {@link buildPermissionArgs}；
+ *    不接受无沙箱 Codex 的人可以显式开 `refuse-create`，见 {@link windowsSandboxRefusal}。
  * 4. **`--full-auto` 还在，但已废弃**（SPEC §2 约束 6 的版本陷阱）：0.145.0 打一句
  *    `warning: --full-auto is deprecated; use --sandbox workspace-write instead` 就继续跑。
  *    这里一律不用它。
@@ -78,11 +79,13 @@ export interface CodexAdapterOptions {
   /**
    * Windows 上要求沙箱时怎么办。
    *
-   * - `refuse-create`（默认）：**拒绝创建 Codex Agent**，见 {@link windowsSandboxRefusal}。
-   * - `bypass`：改用 `--dangerously-bypass-approvals-and-sandbox`，
+   * - `bypass`（默认）：改用 `--dangerously-bypass-approvals-and-sandbox`，
    *   并产出一条 error 事件把这次降级说清楚。隔离退回平台自管（SPEC §2 约束 1：
-   *   v1 用 git worktree 弱隔离）。不这么做的话 Worker 一条命令都跑不了，
-   *   而症状是"Agent 干活全失败"，排查起来极贵。
+   *   v1 用 git worktree 弱隔离，07 号票已落地）。不这么做的话 Worker 一条命令都
+   *   跑不了，而症状是"Agent 干活全失败"，排查起来极贵。
+   * - `refuse-create`：**拒绝创建 Codex Agent**，见 {@link windowsSandboxRefusal}。
+   *   worktree 是弱隔离而非强沙箱——"我不接受无沙箱的 Codex"的人用这一档，
+   *   它是这个意思的唯一表达方式，不要因为默认档是 bypass 就删掉它。
    * - `as-requested`：照原样把沙箱模式传下去，命令会失败。想要"跑不成也不放权"
    *   的人可以选它。
    *
@@ -128,16 +131,19 @@ const WINDOWS_SANDBOX_UNAVAILABLE =
 /**
  * Windows 上该不该拒绝创建这个 Codex Agent；可以创建则返回 null。
  *
- * ## 为什么默认是拒绝
+ * ## 这一档为什么还在（默认档曾是它，07 号票落地后改回 bypass）
  *
  * 降级本身的判断是对的——不降级则 Worker 每条命令都失败，症状是"Agent 干活全失败"，
- * 排查极贵。但 SPEC §2 约束 1 给"无沙箱"配的补偿手段是 git worktree 弱隔离，
- * 那是 07 号票、**尚未落地**。于是现状是降级发生了、补偿没到位：在 Windows 上建一个
- * Codex Worker 等于交给它一个对整机无限制、且无人值守的 shell，而唯一的告知是一条
- * error 事件——无人值守场景下没人会去看。
+ * 排查极贵。SPEC §2 约束 1 给"无沙箱"配的补偿手段是 git worktree 弱隔离，
+ * **已由 07 号票落地**，于是默认档按票面回写标记改回 `bypass`。
+ *
+ * 但 worktree 是**弱隔离**而非强沙箱：它管住"写到哪里"，管不住"这台机器上还能
+ * 碰什么"。总会有人不接受一个对整机无限制、且无人值守的 shell——`refuse-create`
+ * 是"我不接受无沙箱的 Codex"这句话的唯一表达方式，**这一档不许删**。
  *
  * 这跟本项目已立的「**能力必须可声明为"没有"，严禁"设了没生效且不报错"**」是同一条
- * 原则：改之前的行为恰恰是"你要沙箱，我给你无沙箱"。
+ * 原则：这一档的用户要的是"建都不让建"，那就得在建的那一刻说清，而不是放行之后
+ * 留一条无人值守时没人会看的 error 事件。
  *
  * ## 与权限档位无关，是故意的
  *
@@ -152,10 +158,6 @@ const WINDOWS_SANDBOX_UNAVAILABLE =
  * 都只调它，**谁都不许就地另写一份条件**。写两份的下场是可预见的：一处按平台判、
  * 一处顺带把 `permission.mode` 掺进去，于是同一套配置在两个执法点给出不同答案。
  * 这种分叉不会报错，只会让某一条路径悄悄放行。
- *
- * ## 07 号票落地后
- *
- * worktree 弱隔离到位时把默认值改回 `bypass`（票 07 里留了回写标记）。
  */
 export function windowsSandboxRefusal(options: {
   platform: NodeJS.Platform;
@@ -163,16 +165,17 @@ export function windowsSandboxRefusal(options: {
 }): string | null {
   if (options.platform !== 'win32' || options.windowsSandbox !== 'refuse-create') return null;
   return (
-    `拒绝在 Windows 上创建 Codex Agent。${WINDOWS_SANDBOX_UNAVAILABLE}——` +
+    `拒绝在 Windows 上创建 Codex Agent（agents.vendors.codex.windowsSandbox = "refuse-create"）。` +
+    `${WINDOWS_SANDBOX_UNAVAILABLE}——` +
     `也就是说 Windows 上的 Codex Agent 只有"完全无沙箱"一种跑得起来的形态。\n` +
-    `而 SPEC §2 约束 1 给无沙箱配的补偿手段是 git worktree 弱隔离（07 号票），尚未落地，` +
-    `此刻放行等于交给这个 Agent 一个对整机无限制、且无人值守的 shell，` +
-    `所以平台不替你做这个决定。\n` +
+    `SPEC §2 约束 1 给无沙箱配的补偿手段是 git worktree 弱隔离（07 号票，已落地），` +
+    `但它是弱隔离而非强沙箱：你选了 refuse-create，平台尊重这个选择，` +
+    `在建记录之前就拦住，而不是放行之后留一条无人值守时没人会看的 error 事件。\n` +
     `两条出路，选一条：\n` +
-    `  1. 承认风险、显式放权：把 ${configFilePath()} 里的 ` +
+    `  1. 接受 worktree 弱隔离作为补偿：把 ${configFilePath()} 里的 ` +
     `agents.vendors.codex.windowsSandbox 设为 "bypass"（或设环境变量 ` +
-    `COAGENTHUB_CODEX_WINDOWS_SANDBOX=bypass）。此后 Codex Agent 以 ` +
-    `--dangerously-bypass-approvals-and-sandbox 运行，隔离退回平台自管。\n` +
+    `COAGENTHUB_CODEX_WINDOWS_SANDBOX=bypass；这也是默认档）。此后 Codex Agent 以 ` +
+    `--dangerously-bypass-approvals-and-sandbox 运行，隔离退回平台自管的 worktree。\n` +
     `  2. 换用 Claude Code：建 Agent 时加 \`--vendor claude-code\`。它不依赖 OS 沙箱，` +
     `在 Windows 上照样按 agents.permissionMode 收紧权限。`
   );
@@ -246,7 +249,7 @@ interface PermissionArgs {
  * 见 {@link CodexAdapterOptions.windowsSandbox}。降级**必须可见**——
  * 返回的 degradation 会被当成 error 事件写进日志。
  *
- * 默认档（`refuse-create`）下这里**抛错**而不是返回参数。这是第二道闸门：
+ * `refuse-create` 档下这里**抛错**而不是返回参数。这是第二道闸门：
  * 建 Agent 那一步由 {@link CliAdapter.probe} 拦（拦得早，不留记录），但
  * `autoStart: false` 建的 Agent 不走 probe，被消息唤醒时直奔 start。少了这一道，
  * 它会静默落到下面某个 return 上，而没有任何地方说过一句话——又是一次
@@ -264,8 +267,8 @@ interface PermissionArgs {
  *
  * 有人会觉得 `permissionMode: 'bypass'` 的人"已经全局放权了，不该再被拦"。不成立：
  * 那一档说的是"我不要审批"，而 `windowsSandbox` 说的是"我认不认可在 Windows 上跑一个
- * 没有 OS 沙箱的 Codex"——后者更具体，且它的默认值是"不认可"。想在 Windows 上用
- * Codex 就设 `windowsSandbox: "bypass"`：**一个开关，一处语义**。
+ * 没有 OS 沙箱的 Codex"——后者更具体；选了 `refuse-create` 的人已经明确说了"不认可"，
+ * 那 permissionMode 是什么都改变不了这个决定。**一个开关，一处语义**。
  */
 export function buildPermissionArgs(
   permission: PermissionPolicy,
@@ -340,7 +343,7 @@ export function buildPermissionArgs(
         `--dangerously-bypass-approvals-and-sandbox。` +
         `隔离退回平台自管（SPEC §2 约束 1：v1 用 git worktree 弱隔离）；` +
         `要改回"跑不成也不放权"，把 agents.vendors.codex.windowsSandbox 设为 "as-requested"；` +
-        `要连建都不让建，设为 "refuse-create"（那是默认值）。`,
+        `要连建都不让建，设为 "refuse-create"。`,
       unsupported,
     };
   }
@@ -829,9 +832,11 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): CliAdapte
   const commandArgs = options.commandArgs ?? [];
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  // 默认拒绝而不是默认降级：见 windowsSandboxRefusal。07 号票的 worktree 弱隔离
-  // 落地后改回 'bypass'。
-  const windowsSandbox = options.windowsSandbox ?? 'refuse-create';
+  // 默认 bypass：07 号票的 worktree 弱隔离（SPEC §2 约束 1 给"无沙箱"配的补偿手段）
+  // 已落地，按票面回写标记撤销 21 号票顺带修·甲的默认闸门。
+  // refuse-create 档保留：它是"我不接受无沙箱的 Codex"的唯一表达方式，
+  // 判据见 windowsSandboxRefusal。
+  const windowsSandbox = options.windowsSandbox ?? 'bypass';
   const ignoreUserConfig = options.ignoreUserConfig ?? false;
 
   return {

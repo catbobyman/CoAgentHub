@@ -14,6 +14,7 @@ import type {
   TeamAsset,
   TeamMemberAsset,
   TeamRepoAsset,
+  WorkspaceRepoLookup,
 } from './types.js';
 import { isFullyQualifiedAbsolutePath } from './paths.js';
 import { parseYaml, stringifyYaml } from './yaml.js';
@@ -70,7 +71,11 @@ export function listTeamNames(teamsRoot: string): string[] {
  * 半份资产是最坏的形态：一个成员的身份提示词读不到时，返回"这个成员没有身份"
  * 会让它带着空身份被实例化出来，行为退化成一个通用 Worker，而人看不出区别。
  */
-export function loadTeamAsset(teamsRoot: string, name: string): TeamAsset {
+export function loadTeamAsset(
+  teamsRoot: string,
+  name: string,
+  workspace: WorkspaceRepoLookup | null = null,
+): TeamAsset {
   const teamName = assertTeamName(name);
   const dir = path.join(teamsRoot, teamName);
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
@@ -119,7 +124,7 @@ export function loadTeamAsset(teamsRoot: string, name: string): TeamAsset {
 
   const reposYamlPath = path.join(dir, REPOS_YAML);
   const hasRepos = fs.existsSync(reposYamlPath);
-  const repos: TeamRepoAsset[] = hasRepos ? loadRepos(reposYamlPath) : [];
+  const repos: TeamRepoAsset[] = hasRepos ? loadRepos(reposYamlPath, workspace) : [];
 
   return {
     name: teamName,
@@ -180,34 +185,119 @@ function loadMember(
   };
 }
 
-function loadRepos(file: string): TeamRepoAsset[] {
-  const doc = validateYamlDoc(reposYamlSchema, parseYaml(readTextFile(file), { file }), file);
+/**
+ * 读一份团队 repos.yaml，逐条解析成 TeamRepoAsset。
+ *
+ * ## path 可选化的三分支（07 号票，设计文档 07 §五结论 3）
+ *
+ * - 只写 `name` → 去 Workspace 注册表（{@link WorkspaceRepoLookup}）查，查不到报错，
+ *   错误里同时指出团队文件与注册表文件——人的下一步动作就在那两个文件里；
+ * - 写了 `path` → 就地声明，等价于"这个团队私有地认得这个仓库"，行为与 05 号票一致；
+ * - 写了 `path`、注册表里又有**同名不同路径**的条目 → 报错不猜，附两处文件与行号
+ *   （与 team.yaml 的 name ≠ 目录名同一条纪律：可携带资产两处不一致，最可能就是
+ *   只改了一处）。
+ *
+ * `workspace` 为 null 表示调用方没有装配注册表：此时含 name-only 条目的文件会直接
+ * 报"装配缺口"，而不是静默跳过解析——必填优于可选，缺了要响。
+ */
+function loadRepos(file: string, workspace: WorkspaceRepoLookup | null): TeamRepoAsset[] {
+  const lineNumbers = new Map<unknown, number>();
+  const raw = parseYaml(readTextFile(file), { file, lines: lineNumbers });
+  const doc = validateYamlDoc(reposYamlSchema, raw, file);
+  // zod 校验过后 raw 的形态已定；行号挂在 raw 的对象上（zod 产出的对象是新的）
+  const rawEntries = (raw as { repos?: unknown[] }).repos ?? [];
+  const lineOf = (index: number): number | null => lineNumbers.get(rawEntries[index]) ?? null;
   const seen = new Set<string>();
-  return (doc.repos ?? []).map((repo) => {
+  return (doc.repos ?? []).map((repo, index) => {
     if (seen.has(repo.name)) {
       throw new CoagentError('invalid_request', `${file} 里仓库名 "${repo.name}" 重复。`, {
         details: { file, repo: repo.name },
       });
     }
     seen.add(repo.name);
-    if (!isFullyQualifiedAbsolutePath(repo.path)) {
-      throw new CoagentError(
-        'invalid_request',
-        `${file} 里仓库 "${repo.name}" 的 path 不是完整绝对路径（${repo.path}）。` +
-          '相对路径没有明确的基准点；Windows 的根相对路径还会继承 daemon 当前驱动器。' +
-          '猜错的后果是 worktree 建到别的地方去。请写完整驱动器路径或 UNC 路径。',
-        { details: { file, repo: repo.name, path: repo.path } },
-      );
+
+    const registered = workspace?.findByName(repo.name) ?? null;
+    let resolvedPath: string;
+    if (repo.path !== undefined) {
+      if (!isFullyQualifiedAbsolutePath(repo.path)) {
+        throw new CoagentError(
+          'invalid_request',
+          `${file} 里仓库 "${repo.name}" 的 path 不是完整绝对路径（${repo.path}）。` +
+            '相对路径没有明确的基准点；Windows 的根相对路径还会继承 daemon 当前驱动器。' +
+            '猜错的后果是 worktree 建到别的地方去。请写完整驱动器路径或 UNC 路径。',
+          { details: { file, repo: repo.name, path: repo.path } },
+        );
+      }
+      if (registered !== null && !sameRepoPath(registered.path, repo.path)) {
+        const teamLine = lineOf(index);
+        throw new CoagentError(
+          'invalid_request',
+          `${file}${teamLine !== null ? ` 第 ${teamLine} 行` : ''}：仓库 "${repo.name}" 的 path 是 ${repo.path}，` +
+            `但 Workspace 注册表 ${workspace!.file}${registered.line !== null ? ` 第 ${registered.line} 行` : ''}` +
+            ` 注册的同名仓库在 ${registered.path}。两处不一致时平台不猜哪个对——` +
+            '团队目录与注册表都是可携带资产，同名不同路径最可能就是只改了一处。' +
+            '把两边改成同一个路径，或者给团队这条登记换个名字。',
+          {
+            details: {
+              file,
+              line: teamLine,
+              repo: repo.name,
+              teamPath: repo.path,
+              registryFile: workspace!.file,
+              registryLine: registered.line,
+              registryPath: registered.path,
+            },
+          },
+        );
+      }
+      resolvedPath = repo.path;
+    } else {
+      if (workspace === null) {
+        throw new CoagentError(
+          'invalid_request',
+          `${file} 里仓库 "${repo.name}" 只写了 name，要去 Workspace 注册表查路径，` +
+            '但本次装载没有提供注册表——这是装配缺口，不是配置错误。' +
+            '调用方要么传入注册表（repos 域的 loadWorkspaceRepoRegistry），' +
+            '要么这份团队资产就不能含 name-only 条目。',
+          { details: { file, repo: repo.name } },
+        );
+      }
+      if (registered === null) {
+        const teamLine = lineOf(index);
+        throw new CoagentError(
+          'invalid_request',
+          `${file}${teamLine !== null ? ` 第 ${teamLine} 行` : ''}：仓库 "${repo.name}" 只写了 name，` +
+            `要去 Workspace 注册表查路径，但 ${workspace.file} 里没有这个名字的注册。` +
+            '请在注册表里补一条同名条目，或在团队这条登记里直接写 path。',
+          { details: { file, line: teamLine, repo: repo.name, registryFile: workspace.file } },
+        );
+      }
+      resolvedPath = registered.path;
     }
+
     return {
       name: repo.name,
-      path: repo.path,
+      path: resolvedPath,
       description: repo.description ?? null,
       // 路径不存在**不算校验失败**：模板拷到新机器时仓库多半还没克隆。
       // 但要如实标出来，`team show` 会显示它，07 号票建 worktree 时才硬失败。
-      exists: fs.existsSync(repo.path),
+      exists: fs.existsSync(resolvedPath),
     };
   });
+}
+
+/**
+ * 两处登记的仓库路径是不是指向同一个仓库。
+ *
+ * 只做到 `path.resolve` 的词法归一，**不 realpath**：注册时仓库可能尚未克隆
+ * （路径不存在不算校验失败），而 realpath 对不存在的路径直接失败。Windows 上
+ * 忽略大小写——NTFS 默认大小写不敏感，同一路径两种写法不该被当成"不一致"；
+ * 判据只有这一份，loadRepos 的同名不同路径检查与 repos 域的管辖归属共用。
+ */
+export function sameRepoPath(a: string, b: string): boolean {
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
 /**
@@ -215,7 +305,10 @@ function loadRepos(file: string): TeamRepoAsset[] {
  *
  * 跳过的症状是"我明明建了这个团队，list 里没有"，而人无从知道是哪一行写错了。
  */
-export function loadAllTeamAssets(teamsRoot: string): {
+export function loadAllTeamAssets(
+  teamsRoot: string,
+  workspace: WorkspaceRepoLookup | null = null,
+): {
   teams: TeamAsset[];
   broken: BrokenTeamAsset[];
 } {
@@ -223,7 +316,7 @@ export function loadAllTeamAssets(teamsRoot: string): {
   const broken: BrokenTeamAsset[] = [];
   for (const name of listTeamNames(teamsRoot)) {
     try {
-      teams.push(loadTeamAsset(teamsRoot, name));
+      teams.push(loadTeamAsset(teamsRoot, name, workspace));
     } catch (error) {
       const coagent = toCoagentError(error);
       broken.push({
@@ -241,7 +334,10 @@ export function loadAllTeamAssets(teamsRoot: string): {
  * 只读各团队的仓库注册表。它故意不经 {@link loadTeamAsset}：成员名单或
  * 身份提示词读坏，不代表同目录下的 repos.yaml 就不再声明管辖边界。
  */
-export function loadAllTeamRepositoryAssets(teamsRoot: string): {
+export function loadAllTeamRepositoryAssets(
+  teamsRoot: string,
+  workspace: WorkspaceRepoLookup | null = null,
+): {
   teams: Array<{ name: string; repos: TeamRepoAsset[] }>;
   broken: BrokenTeamAsset[];
 } {
@@ -267,7 +363,7 @@ export function loadAllTeamRepositoryAssets(teamsRoot: string): {
       continue;
     }
     try {
-      teams.push({ name: assertTeamName(name), repos: loadRepos(file) });
+      teams.push({ name: assertTeamName(name), repos: loadRepos(file, workspace) });
     } catch (error) {
       const coagent =
         error instanceof CoagentError

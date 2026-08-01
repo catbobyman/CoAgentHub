@@ -577,4 +577,56 @@ CREATE UNIQUE INDEX agents_team_leader_uidx ON agents (team_id)
   WHERE role = 'leader' AND state <> 'disabled' AND team_id IS NOT NULL;
 `,
   },
+  {
+    version: '010_task_worktrees',
+    sql: `
+-- per-task worktree 台账（07 号票；SPEC §8.4；设计文档 07 §七）。
+--
+-- 破例建表的理由与 agents / tasks / projects 相同：worktree 的当前态
+-- （在哪、分支是什么、清理走到哪一步）必须**可查询且唯一**，内核清理、
+-- 重派幂等复用、启动对账（10 号票）都要读它；从事件流折叠既慢又容易与真相分叉。
+-- 创建/清理/降级仍然产生事件（由调用方写），事件日志依旧是变更历史的单点真相。
+--
+-- **刻意不给 tasks 表加 repo 列**：跨仓库任务 = 一个 task_id 多行（一对多），
+-- 加列只能表达"最多挂一个仓库"（设计 §十三边界条件 5）。
+CREATE TABLE task_worktrees (
+  task_id        TEXT        NOT NULL,
+  -- Workspace 注册表（repos.yaml）里的仓库名。不加外键：注册表是文件资产，
+  -- 不是数据库对象，名字本身就是引用。
+  repo_name      TEXT        NOT NULL,
+
+  -- 建 worktree 那一刻的仓库绝对路径快照。注册表后来改了 path 不影响既存现场。
+  repo_path      TEXT        NOT NULL,
+  -- <worktrees根>/<taskId>/<repoName>/（设计 §六）。存绝对路径而不是每次现算，
+  -- 与 tasks.dir 同款理由。
+  worktree_path  TEXT        NOT NULL,
+  -- coagent/task/<taskId>。带 coagent/ 前缀，用户在仓库里一眼分辨哪些 ref 是平台造的。
+  branch         TEXT        NOT NULL,
+  -- 任务分支的起点（裁决点 7：显式指定 / origin/HEAD / 当前 HEAD，实际用的必须留痕）。
+  base_commit    TEXT        NOT NULL,
+  -- 清理时分支的头。验收方按分支验，这个坐标与 base 一起圈定交付范围。
+  head_commit    TEXT,
+
+  -- active / kept / archived / removed / cleanup_failed。
+  -- 取值与迁移规则在 kernel/worktrees/types.ts，刻意不用 CHECK 约束（与任务状态机同款理由）。
+  state          TEXT        NOT NULL DEFAULT 'active',
+  -- keep / archive / delete（裁决点 5，默认 delete 带干净度准入）。
+  cleanup_policy TEXT        NOT NULL DEFAULT 'delete',
+  -- 清理的如实记录：降级原因（"工作区脏，delete 自动降级 keep"）、归档落点等。
+  cleanup_note   TEXT,
+  -- cleanup_failed 的可见记录（§十三边界条件 7：重试仍失败不静默放弃）。
+  last_error     TEXT,
+
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  PRIMARY KEY (task_id, repo_name)
+);
+
+-- "这个仓库现在挂着几个 worktree"查这里，不数目录（设计 §六）。
+CREATE INDEX task_worktrees_repo_idx  ON task_worktrees (repo_name);
+-- 启动对账按 state 捞"还挂着/清失败"的现场。
+CREATE INDEX task_worktrees_state_idx ON task_worktrees (state);
+`,
+  },
 ];

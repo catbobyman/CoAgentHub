@@ -64,7 +64,8 @@ export interface AgentLifecyclePort {
   create(input: {
     name: string;
     vendor: 'claude-code' | 'codex' | 'kimi';
-    cwd: string;
+    /** 省略时平台分配 per-Agent 稳定家目录（07 号票路线 C），见 spawn_worker 的描述 */
+    cwd?: string;
     role?: 'manager' | 'leader' | 'worker';
     model?: string | null;
     systemPrompt?: string | null;
@@ -152,8 +153,10 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
         '这份身份只活在这一个 Agent 上，人在文件里看不到它，**角色一律是 worker**——' +
         '要 Leader 就必须走模板那条，因为 Leader 是团队的组织结构。临时活才用这条。' +
         '\n\n**没有"建新团队/新成员"的工具**——那要经 `request_human` 问人（SPEC §5）。' +
-        '\ncwd 省略时用你自己的工作目录；**编码类任务应当显式指定仓库目录**，' +
-        '因为 CLI 的会话按目录作用域，目录选错了之后每次续接都回错地方。',
+        '\n\ncwd **通常省略**：平台会给它一个专属的稳定家目录（~/.coagenthub/agents/<id>/，' +
+        '永不变、永不在任务收尾时删除）。编码任务的代码现场是任务的 git worktree，' +
+        '绝对路径随派单消息给出，**不要**为此把 cwd 指到仓库目录——所有 Worker 共用同一个' +
+        'cwd 会破坏各 CLI 按目录作用域的会话存档。只有确知自己在做什么时才显式给。',
       inputSchema: {
         name: z
           .string()
@@ -167,7 +170,12 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
           .enum(['claude-code', 'codex'])
           .optional()
           .describe('CLI 厂商，默认 claude-code。按模板实例化时不要给——厂商写在模板里'),
-        cwd: z.string().min(1).max(4096).optional().describe('工作目录（绝对路径），默认同你'),
+        cwd: z
+          .string()
+          .min(1)
+          .max(4096)
+          .optional()
+          .describe('工作目录（绝对路径）。省略 = 平台分配 per-Agent 稳定家目录（推荐）'),
         model: z
           .string()
           .min(1)
@@ -187,8 +195,6 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
     },
     async ({ name, team, member, vendor, cwd, model, prompt, projectId }) =>
       guard(async () => {
-        const me = await lifecycle.get(ctx.agent.id);
-
         // team / member 必须成对：只给一个是最容易犯的错，而"静默忽略另一半"
         // 会退化成手写模式起一个没有身份的 Worker，且不报错。
         if ((team === undefined) !== (member === undefined)) {
@@ -222,7 +228,9 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
             team,
             member,
             ...(name !== undefined ? { name } : {}),
-            cwd: cwd ?? me.cwd,
+            // 省略时不补 Manager 的 cwd——监督者会分配 per-Agent 家目录（07 号票路线 C）。
+            // 让所有 Worker 共用 Manager 的 cwd 正是这条路线要修掉的隐患（设计 §三红利 1）。
+            ...(cwd !== undefined ? { cwd } : {}),
             ...(projectId !== undefined ? { projectId } : {}),
             actor: `agent:${ctx.agent.id}`,
           });
@@ -250,7 +258,8 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
         const created = await lifecycle.create({
           name,
           vendor: vendor ?? 'claude-code',
-          cwd: cwd ?? me.cwd,
+          // cwd 省略 = 平台分配 per-Agent 家目录；见工具描述
+          ...(cwd !== undefined ? { cwd } : {}),
           role: 'worker',
           ...(model !== undefined ? { model } : {}),
           ...(prompt !== undefined ? { systemPrompt: prompt } : {}),

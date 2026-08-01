@@ -128,7 +128,14 @@ export type TeamYamlDoc = z.infer<typeof teamYamlSchema>;
 
 const repoSchema = z.strictObject({
   name: z.string().min(1).max(120),
-  path: z.string().min(1).max(4096),
+  /**
+   * 07 号票起**可省**（设计文档 07 §五结论 3，向后兼容的加法）：
+   * 省了就去 Workspace 级注册表（~/.coagenthub/repos.yaml）按 name 查路径；
+   * 写了就是"这个团队私有地认得这个仓库"。同名但路径与注册表不一致时，
+   * 装载层报错不猜（与 team.yaml 的 name ≠ 目录名同一条纪律）。
+   * 解析与执法在 store.ts 的 loadRepos——schema 层只管"写没写、形态对不对"。
+   */
+  path: z.string().min(1).max(4096).optional(),
   description: z.string().max(2000).nullish(),
 });
 

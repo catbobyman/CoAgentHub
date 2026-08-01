@@ -93,7 +93,16 @@ function toRecord(row: AgentRow): AgentRecord {
 export class AgentStore {
   constructor(private readonly db: Queryable) {}
 
-  async create(input: CreateAgentInput & { sessionId: string }): Promise<AgentRecord> {
+  /**
+   * 建记录。`cwd` 在这里重新收回到**必填**：家目录默认值是监督者的决定，
+   * 落到存储层时 cwd 必须已经是确定的最终值（它一旦写进去就没有更新通道）。
+   *
+   * `id` 通常由本层生成；监督者在"默认 per-Agent 家目录"路径上需要先知道 id
+   * 才能拼出家目录路径（<agents>/<agentId>/），那种情况由调用方传入。
+   */
+  async create(
+    input: CreateAgentInput & { cwd: string; sessionId: string; id?: string },
+  ): Promise<AgentRecord> {
     const existing = await this.findByName(input.name);
     if (existing !== null) {
       throw new CoagentError(
@@ -126,7 +135,7 @@ export class AgentStore {
        VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9,$10,$11,$12)
        RETURNING ${COLUMNS}`,
         [
-          newId('agent'),
+          input.id ?? newId('agent'),
           input.name,
           input.vendor,
           role,

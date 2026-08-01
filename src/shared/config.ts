@@ -248,13 +248,15 @@ export interface CodexVendorConfig {
   /**
    * Windows 上请求沙箱时怎么办（SPEC §2 约束 1）。
    *
-   * - `refuse-create`（默认）：**拒绝创建 Codex Agent**，并在错误里给出两条出路。
-   *   Windows 上 Codex 拿不到任何 OS 沙箱（要拉一个需 UAC 提权的 setup helper，
-   *   无头内核满足不了），而 SPEC §2 约束 1 给无沙箱配的补偿手段是 git worktree
-   *   弱隔离——那是 07 号票、尚未落地。默认降级等于"你要沙箱，我给你无沙箱"，
-   *   正是本项目明令禁止的失败形态。07 落地后这里改回 `bypass`。
-   * - `bypass`：降级为 `--dangerously-bypass-approvals-and-sandbox`，
+   * - `bypass`（默认）：降级为 `--dangerously-bypass-approvals-and-sandbox`，
    *   并在事件日志里留一条说明。不降级则 Worker 每条命令都失败。
+   *   默认敢给 bypass，是因为 SPEC §2 约束 1 给"无沙箱"配的补偿手段——
+   *   git worktree 弱隔离（07 号票）——已经落地；它是弱隔离而非强沙箱，
+   *   不接受这一点的人用下面两档。
+   * - `refuse-create`：**拒绝创建 Codex Agent**，并在错误里给出两条出路。
+   *   Windows 上 Codex 拿不到任何 OS 沙箱（要拉一个需 UAC 提权的 setup helper，
+   *   无头内核满足不了）；worktree 只是弱隔离，"我不接受无沙箱的 Codex"
+   *   这一档就是留给不接受弱隔离的人。
    * - `as-requested`：照原样传沙箱模式，命令会失败。要"跑不成也不放权"的人选它。
    *   **注意它与 `refuse-create` 不是一回事**：这一档 Agent 建得起来、看着在跑，
    *   只是什么都干不成。
@@ -504,9 +506,12 @@ function loadAgentsConfig(
     });
   }
 
+  // 默认 bypass：07 号票的 worktree 弱隔离已落地，SPEC §2 约束 1 给"无沙箱"配的
+  // 补偿手段到位，21 号票顺带修·甲加的那道默认闸门按票面回写标记撤销。
+  // refuse-create 档保留——它是"我不接受无沙箱的 Codex"的唯一表达方式。
   const windowsSandbox = (env.COAGENTHUB_CODEX_WINDOWS_SANDBOX ??
     codex.windowsSandbox ??
-    'refuse-create') as CodexVendorConfig['windowsSandbox'];
+    'bypass') as CodexVendorConfig['windowsSandbox'];
   if (!WINDOWS_SANDBOX_POLICIES.includes(windowsSandbox)) {
     throw new CoagentError(
       'invalid_request',

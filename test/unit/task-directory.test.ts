@@ -44,6 +44,7 @@ describe('任务目录骨架 (SPEC §8.2)', () => {
       'result.md',
       'spec.md',
       'workspace',
+      'worktree.md',
     ]);
     for (const entry of TASK_DIR_ENTRIES) {
       assert.ok(fs.existsSync(path.join(dir, entry)), `缺少 ${entry}`);

@@ -69,16 +69,18 @@ interface Behavior {
   ignoreSigterm?: boolean;
   loggedOut?: boolean;
   holdTurnMs?: number;
+  stdinDeadlineMs?: number;
 }
 
 /**
  * @param overrides 平台与 Windows 沙箱档位的注入口。
  *
- * **默认显式写 `windowsSandbox: 'bypass'`**：21 号票顺带修·甲之后，这一项的默认档
- * 是"在 Windows 上拒绝创建 Codex Agent"，而本文件绝大多数用例要验的是一次性进程
- * 形态（排队、resume、崩溃重试、强杀），与沙箱无关——不显式放权的话它们会在
- * Windows 上全部被那道闸门挡下，而挡下的原因与它们要验的东西毫无关系。
- * 闸门本身的用例在 `Windows 上默认拒绝创建` 那一节，那里反过来显式不给这一项。
+ * **显式写 `windowsSandbox: 'bypass'`**：本文件绝大多数用例要验的是一次性进程
+ * 形态（排队、resume、崩溃重试、强杀），它们跑的恰恰是 bypass 这条路径本身——
+ * 所以即使 07 号票已把默认档改回 bypass，这里仍保留显式：默认值再漂移，
+ * 这些用例也不该跟着换含义。
+ * 闸门本身的用例在「Windows 上的 refuse-create 闸门」那一节，那里显式给
+ * `'refuse-create'`（或显式给 undefined 去锁默认档）。
  */
 function adapterWith(behavior: Behavior = {}, overrides: Partial<CodexAdapterOptions> = {}) {
   return createCodexAdapter({
@@ -297,12 +299,13 @@ describe('Codex 审批策略 → 旗标（SPEC §2 约束 5、6）', () => {
 });
 
 /**
- * 21 号票顺带修·甲：Windows 上默认拒绝创建 Codex Agent。
+ * Windows 上的 refuse-create 闸门：21 号票顺带修·甲立、07 号票回写撤默认档。
  *
- * 立论：本项目已立的原则是「能力必须可声明为"没有"，严禁"设了没生效且不报错"」。
- * 改之前的行为恰恰是"你要沙箱，我给你无沙箱"——降级发生了，而 SPEC §2 约束 1 给
- * 无沙箱配的补偿手段（git worktree 弱隔离，07 号票）尚未落地，那条 error 事件在
- * 无人值守场景下也没人会去看。
+ * 立论不变：本项目已立的原则是「能力必须可声明为"没有"，严禁"设了没生效且不报错"」。
+ * 变的是**默认档**——SPEC §2 约束 1 给"无沙箱"配的补偿手段（git worktree 弱隔离）
+ * 已由 07 号票落地，默认值按票面回写标记从 refuse-create 改回 bypass。
+ * refuse-create 档**保留**：worktree 是弱隔离而非强沙箱，"我不接受无沙箱的
+ * Codex"的人需要这一档，且它是这个意思的唯一表达方式。
  *
  * 闸门落在**两处**，缺一不可：
  *   - `probe()`：这是监督者"把'这家用不了'的判断全部挡在建记录之前"的那个钩子。
@@ -315,10 +318,16 @@ describe('Codex 审批策略 → 旗标（SPEC §2 约束 5、6）', () => {
  * 平台一律显式注入，不用 `skip: process.platform !== 'win32'`：那样写的话两条分支
  * 里永远只有一条被跑到，而"非 Windows 完全不受影响"正是本节要锁死的性质之一。
  */
-describe('Windows 上默认拒绝创建 Codex Agent（21 号票顺带修·甲）', () => {
-  it('默认档就是拒绝：不写配置时 windowsSandbox 不再是 bypass', () => {
+describe('Windows 上的 refuse-create 闸门（21 号票立、07 号票回写撤默认档）', () => {
+  it('07 号票回写：默认档改回 bypass，不写配置时 Windows 上 probe 放行', async () => {
     // 判据取自纯函数，与 createCodexAdapter 的默认值分别锁住，
-    // 免得"函数认 refuse-create、适配器默认仍是 bypass"这种半截修复
+    // 免得"函数与默认值各说一套"这种半截回写
+    assert.equal(windowsSandboxRefusal({ platform: 'win32', windowsSandbox: 'bypass' }), null);
+    const probe = await adapterWith({}, { windowsSandbox: undefined, platform: 'win32' }).probe();
+    assert.equal(probe.available, true, 'worktree 弱隔离已落地，默认闸门按票面回写标记撤销');
+  });
+
+  it('纯函数判据不变：只在 win32 + refuse-create 这一组拒', () => {
     assert.equal(windowsSandboxRefusal({ platform: 'win32', windowsSandbox: 'refuse-create' }) !== null, true);
     assert.equal(windowsSandboxRefusal({ platform: 'win32', windowsSandbox: 'bypass' }), null);
     assert.equal(windowsSandboxRefusal({ platform: 'win32', windowsSandbox: 'as-requested' }), null);
@@ -326,12 +335,13 @@ describe('Windows 上默认拒绝创建 Codex Agent（21 号票顺带修·甲）
     assert.equal(windowsSandboxRefusal({ platform: 'darwin', windowsSandbox: 'refuse-create' }), null);
   });
 
-  it('probe 在 Windows 上判为不可用，理由给出两条出路并说清为什么没有沙箱', async () => {
-    const probe = await adapterWith({}, { windowsSandbox: undefined, platform: 'win32' }).probe();
+  it('refuse-create 档下 probe 在 Windows 上判为不可用，理由给出两条出路并说清为什么没有沙箱', async () => {
+    const probe = await adapterWith({}, { windowsSandbox: 'refuse-create', platform: 'win32' }).probe();
 
-    assert.equal(probe.available, false, '默认档下不该放行——放行就等于悄悄给一个无沙箱的 shell');
+    assert.equal(probe.available, false, '显式选了 refuse-create 就不该放行');
     const reason = String(probe.reason);
-    // 出路一：显式承认风险
+    assert.match(reason, /refuse-create/, '要指名是哪一档触发的拒绝');
+    // 出路一：接受 worktree 弱隔离作为补偿
     assert.match(reason, /windowsSandbox/, '要指名是哪个配置项');
     assert.match(reason, /"bypass"|bypass/, '要给出该写什么值');
     assert.match(reason, /COAGENTHUB_CODEX_WINDOWS_SANDBOX/, '环境变量那条路同样要给');
@@ -339,18 +349,19 @@ describe('Windows 上默认拒绝创建 Codex Agent（21 号票顺带修·甲）
     assert.match(reason, /claude-code/, '要给出"换用 Claude Code"这条出路');
     // 为什么 Windows 上没有沙箱
     assert.match(reason, /UAC/, '要说清沙箱为什么在 Windows 上拿不到');
-    assert.match(reason, /worktree|07/, '要说清补偿手段尚未落地，否则读者无从判断这道闸门何时会撤');
+    assert.match(reason, /worktree/, '要指名补偿手段是什么');
+    assert.match(reason, /弱隔离/, '必须说清它是弱隔离而非强沙箱——这正是这一档存在的理由');
   });
 
   it('probe 的拒绝不去起任何进程——它是策略判断，与 CLI 装没装无关', async () => {
-    await adapterWith({}, { windowsSandbox: undefined, platform: 'win32' }).probe();
+    await adapterWith({}, { windowsSandbox: 'refuse-create', platform: 'win32' }).probe();
     assert.deepEqual(readRecords(), [], '策略拒绝不该有任何调起记录');
   });
 
   it('start 也拦得住：autoStart=false 建的 Agent 被唤醒时不许静默退化成 as-requested', async () => {
     const { sink } = collector();
     await assert.rejects(
-      () => adapterWith({}, { windowsSandbox: undefined, platform: 'win32' }).start(spec(), sink),
+      () => adapterWith({}, { windowsSandbox: 'refuse-create', platform: 'win32' }).start(spec(), sink),
       (error: any) => {
         assert.equal(error.code, 'precondition_failed');
         assert.match(String(error.message), /windowsSandbox/);
@@ -369,7 +380,7 @@ describe('Windows 上默认拒绝创建 Codex Agent（21 号票顺带修·甲）
    *
    * 四档全覆盖，不是为了凑数：漏掉任何一档，那一档就会重新变成绕过口。
    */
-  it('buildPermissionArgs 在默认档下对**四档 mode 一视同仁**地抛错', () => {
+  it('buildPermissionArgs 在 refuse-create 档下对**四档 mode 一视同仁**地抛错', () => {
     for (const mode of ['default', 'accept-edits', 'plan', 'bypass'] as const) {
       assert.throws(
         () => buildPermissionArgs({ mode }, { platform: 'win32', windowsSandbox: 'refuse-create' }),
@@ -650,6 +661,44 @@ describe('Codex 一次性进程形态（SPEC §6 退化路径）', () => {
       () => session.send({ text: '停', interrupt: true }),
       (error: any) => error.code === 'precondition_failed' && /打断/.test(error.message),
     );
+  });
+});
+
+/**
+ * 07 号票任务 B（设计 §十五.3 的实测坑）：`codex exec` 会**继承父进程 stdin**
+ * 并挂死等待（探测时实测吃了 8 分钟）。核对结论：内核侧已挡住，等效
+ * `< /dev/null` 的是两件套，缺一不可——
+ *   - spawn.ts 的 spawnCli 两条路径都 `stdio: ['pipe','pipe','pipe']`：
+ *     子进程拿到独立管道，绝不是父进程的 stdin；
+ *   - adapter.ts 的 spawnTurn 起进程后立刻 `child.stdin?.end(prompt)`：
+ *     prompt 写完即 EOF（execCli 探测路径同样 stdin.end()）。
+ * 哪一端退化（stdio 改成 inherit、或漏了 end()），真 CLI 都会挂死在等 stdin。
+ * 假 CLI 的 stdinDeadlineMs 探针为此而设：期限内等不到 EOF 就记一条
+ * stdinTimedOut 并 exit(7)，让用例立刻红且带诊断，而不是挂到超时才报
+ * "等回合结束超时"。
+ */
+describe('Codex 子进程的 stdin 必须被关闭（07 号票任务 B）', () => {
+  it('prompt 经独立管道送达并立刻 EOF：不继承父进程 stdin，回合不挂死', async () => {
+    const { sink, waitFor } = collector();
+    const session = await adapterWith({ stdinDeadlineMs: 5000 }).start(spec(), sink);
+    openSessions.push(session);
+
+    let exited = false;
+    void session.exited.then(() => {
+      exited = true;
+    });
+
+    await session.send({ text: '干活' });
+    await waitFor((e) => e.kind === 'turn_end', '回合结束', 10_000);
+
+    const records = readRecords();
+    assert.equal(records.length, 1, '一个回合起一次 CLI');
+    assert.equal(records[0]!.prompt, '干活', 'prompt 必须经 stdin 管道送达');
+    assert.ok(
+      !records.some((r) => r.stdinTimedOut),
+      '子进程在期限内没等到 stdin EOF——stdio 被改成继承或漏了 end()，真 CLI 会在这里挂死',
+    );
+    assert.equal(exited, false, '回合正常收尾，会话不该崩');
   });
 });
 

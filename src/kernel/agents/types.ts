@@ -115,7 +115,14 @@ export interface AgentRecord {
 export interface CreateAgentInput {
   name: string;
   vendor: VendorId;
-  cwd: string;
+  /**
+   * 工作目录（绝对路径）。**省略时由监督者分配 per-Agent 平台家目录**
+   * （`~/.coagenthub/agents/<agentId>/`，07 号票路线 C）——这是 Worker/Leader 的
+   * 推荐形态：cwd 恒定、互不共享，代码现场（worktree）经派单消息告知而不是占住 cwd。
+   * 显式给出的入口仍在：Manager 的家（config.paths.manager）、人指定目录建 Agent。
+   * 一经落库即不可更新（{@link AgentStore.update} 的白名单刻意不含 cwd）。
+   */
+  cwd?: string;
   role?: AgentRole;
   model?: string | null;
   systemPrompt?: string | null;

@@ -41,6 +41,7 @@ import {
   renderResumeMessage,
   renderRevisionMessage,
   renderUnblockMessage,
+  type DispatchWorktreeInfo,
 } from '../prompts/dispatch.js';
 import {
   createTaskDirectory,
@@ -48,6 +49,7 @@ import {
   readSpec,
   removeTaskDirectory,
   taskDirLayout,
+  writeWorktreeProjection,
 } from './directory.js';
 import { ProjectStore } from '../projects/store.js';
 import { PROJECT_EVENT_TYPES } from '../projects/events.js';
@@ -55,6 +57,10 @@ import { isProjectOpenForWork } from '../projects/state-machine.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import { SPACE_EVENT_TYPES } from '../spaces/events.js';
 import type { TeamAssetLookup, TeamRepositoryResolution } from '../teams/types.js';
+import type { WorktreeService } from '../worktrees/service.js';
+import { TaskWorktreeStore } from '../worktrees/store.js';
+import type { TaskWorktreeRecord } from '../worktrees/types.js';
+import type { RepositoryRouteResolution } from '../teams/service.js';
 import { actorToMember, formatMemberRef, type SpaceMemberRef } from '../spaces/state-machine.js';
 import {
   CONVERSATION_EVENT_TYPES,
@@ -67,7 +73,7 @@ import {
   evaluateLoopGuard,
   type LoopGuardSettings,
 } from './loop-guard.js';
-import { isSuccessResultStatus, type ResultStatus } from './result-document.js';
+import { type CodeLocation, isSuccessResultStatus, type ResultStatus } from './result-document.js';
 import {
   assertTransition,
   isTaskSettled,
@@ -84,6 +90,7 @@ import {
   ESCALATE_REASONS,
   REQUEST_TYPES,
   type AgentDispatcher,
+  type DelegateRepoRef,
   type DispatchMessage,
   type EscalateReason,
   type ListTasksFilter,
@@ -93,6 +100,7 @@ import {
   type TaskAgentRef,
   type TaskRecord,
   type UndeliveredReason,
+  type WorkspaceRepoResolver,
 } from './types.js';
 
 /**
@@ -141,6 +149,19 @@ export interface TaskServiceOptions {
    */
   teams: TeamAssetLookup;
   /**
+   * per-task worktree 服务（07 号票）。**必填**，与 spaces 同款理由：
+   * 编码任务的现场创建、submit 的干净度检查都落在它上面；做成可选的话，
+   * 忘了注入的症状是"派单消息里说好了 worktree 而磁盘上什么都没有"——
+   * 又是那句"设了没生效且不报错"。
+   */
+  worktrees: WorktreeService;
+  /**
+   * 仓库名 → 绝对路径的解析（07 号票；Workspace 注册表）。**必填**：delegate
+   * 输入里的 repos 是名字，建 worktree 要的是路径；查不到必须当场炸
+   * （错误里带已注册名单），不许静默跳过。
+   */
+  repos: WorkspaceRepoResolver;
+  /**
    * 防循环三段式的两个上限（21 号票）。不给则用 {@link DEFAULT_LOOP_GUARD_SETTINGS}
    * ——测试与暂不关心这两个值的调用方可以不传。真实内核由 shared/config.ts 接入
    * （`agents.maxChainDepth` / `agents.maxNoProgressMessages`），见 daemon.ts。
@@ -171,6 +192,12 @@ export interface DelegateTaskInput {
   requiresHumanAcceptance?: boolean;
   /** 派单附注，进派单消息 */
   note?: string | null;
+  /**
+   * 编码任务的目标仓库（07 号票；设计 §七）。**多仓库 = 数组**（跨仓库任务
+   * 一任务多 worktree），不落 tasks 表列——一对多装不进一列，真相源是
+   * task_worktrees 台账。给了才会建 worktree；不给 = 非编码任务。
+   */
+  repos?: DelegateRepoRef[];
   /** 客户端幂等键（SPEC §10）。重复派单会建出第二个任务，所以这条链必须可幂等。 */
   idempotencyKey?: string | null;
 }
@@ -409,6 +436,8 @@ export class TaskService {
   private readonly idempotency: IdempotencyGuard;
 
   private readonly loopGuard: LoopGuardSettings;
+  /** worktree 台账的只读+降级写入口（07 号票）。真相源；创建/清理归 WorktreeService。 */
+  private readonly worktreeLedger: TaskWorktreeStore;
 
   constructor(private readonly options: TaskServiceOptions) {
     this.tasks = new TaskStore(options.db);
@@ -417,6 +446,9 @@ export class TaskService {
     this.inbox = new InboxProjection(options.eventLog);
     this.idempotency = new IdempotencyGuard(options.eventLog);
     this.loopGuard = options.loopGuard ?? DEFAULT_LOOP_GUARD_SETTINGS;
+    // worktree 台账（task_worktrees）是真相源（设计 §七双联）。submit 的干净度
+    // 检查与「代码落点」校验读它；写只发生在 WorktreeService 与降级记录两处。
+    this.worktreeLedger = new TaskWorktreeStore(options.db);
   }
 
   /**
@@ -1779,7 +1811,14 @@ export class TaskService {
     // 加上内容指纹之后，"同一次调用的重试"仍然命中，"换了活的复用键"则不会。
     const scope: IdempotencyScope = {
       callerId: input.delegatedBy,
-      subjectId: `${input.conversationId ?? '-'}:${fingerprint(input.title, input.assignee, input.spec)}`,
+      subjectId: `${input.conversationId ?? '-'}:${fingerprint(
+        input.title,
+        input.assignee,
+        input.spec,
+        // 目标仓库也在内容指纹里：同键重试仍命中，"同键但换了仓库"不会把上一个
+        // 没有这些 worktree 的任务静默回放给调用方。
+        ...(input.repos ?? []).map((repo) => `${repo.name}@${repo.base ?? ''}`),
+      )}`,
       key: input.idempotencyKey,
     };
     // 必须串行化：idempotent 是"先查再做再记"，两个并发的同键调用会双双查不到
@@ -1836,6 +1875,22 @@ export class TaskService {
     // 动态层那边对同一件事也是降级处理（见 prompts/collect.ts），两处口径一致。
     // 显式参数才是"人/Manager 刚刚敲进来、可能敲错"的那个，它必须当场炸。
     const effectiveTeamId = constrainedOrRequestedTeamId ?? assignee.teamId ?? null;
+
+    // 目标仓库的重复名在"什么都还没建"时拦下：重复名多半是把同一行贴了两次，
+    // 幂等复用会让第二个静默变成第一个，而派单方以为派出了两个现场。
+    const repoRefs = input.repos ?? [];
+    const seenRepoNames = new Set<string>();
+    for (const repoRef of repoRefs) {
+      if (seenRepoNames.has(repoRef.name)) {
+        throw new CoagentError(
+          'invalid_request',
+          `派单输入里仓库 "${repoRef.name}" 出现了两次。一个任务在同一个仓库只有一个 worktree；` +
+            '去掉重复的一行再派。',
+          { details: { repo: repoRef.name } },
+        );
+      }
+      seenRepoNames.add(repoRef.name);
+    }
 
     const taskId = newId('task');
     const dir = path.join(this.options.tasksRoot, taskId);
@@ -1901,8 +1956,63 @@ export class TaskService {
       });
       undo.push(async () => removeTaskDirectory(dir));
 
+      // 2.5) 编码任务的 worktree（07 号票；设计 §十三.2：任务目录之后、派单消息之前）。
+      //
+      // 每个目标仓库各建一个（幂等复用见 WorktreeService：同 (taskId, repoName)
+      // 不新建第二条分支）。补偿是补偿式不是事务：撤销失败绝不吞——
+      // runCompensations 会把失败记进 delegate_failed 事件的 cleanupErrors；
+      // 崩在补偿跑完之前留下的孤儿 worktree 归启动对账（10 号票）兜。
+      const createdWorktrees: Array<{
+        repoName: string;
+        repoPath: string;
+        worktreePath: string;
+        branch: string;
+        base: string;
+        baseCommit: string;
+        reused: boolean;
+      }> = [];
+      for (const repoRef of repoRefs) {
+        // 注册表是文件资产，每次现读；查不到当场炸（错误里带已注册名单），不静默跳过
+        const registered = this.options.repos.show(repoRef.name);
+        const created = await this.options.worktrees.create({
+          taskId,
+          repoName: registered.name,
+          repoPath: registered.path,
+          ...(repoRef.base !== undefined ? { base: repoRef.base } : {}),
+        });
+        const repoName = registered.name;
+        undo.push(async () => {
+          await this.options.worktrees.cleanup({ taskId, repoName, policy: 'delete' });
+        });
+        createdWorktrees.push({
+          repoName,
+          repoPath: registered.path,
+          worktreePath: created.record.worktreePath,
+          branch: created.record.branch,
+          base: created.base,
+          baseCommit: created.baseCommit,
+          reused: created.reused,
+        });
+      }
+      if (createdWorktrees.length > 0) {
+        // 双联的目录侧：台账是真相源，worktree.md 是内核唯一写者的只读投影（设计 §七）
+        writeWorktreeProjection(dir, createdWorktrees);
+        await this.options.eventLog.append({
+          type: TASK_EVENT_TYPES.worktreeCreated,
+          actor: input.delegatedBy,
+          taskId,
+          teamId: task.teamId,
+          projectId: task.projectId,
+          ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+          payload: { worktrees: createdWorktrees },
+        });
+      }
+
       // 3) 开任务线程并发派单消息
-      const dispatchText = renderDispatchMessage(task, { note: input.note ?? null });
+      const dispatchText = renderDispatchMessage(task, {
+        note: input.note ?? null,
+        worktrees: createdWorktrees,
+      });
       await this.options.eventLog.append({
         type: TASK_EVENT_TYPES.created,
         actor: input.delegatedBy,
@@ -1931,6 +2041,7 @@ export class TaskService {
           dir: task.dir,
           note: input.note ?? null,
           message: dispatchText,
+          ...(createdWorktrees.length > 0 ? { worktrees: createdWorktrees } : {}),
         },
       });
 
@@ -2133,7 +2244,14 @@ export class TaskService {
     };
   }
 
-  /** 把仓库匹配的每一种分支都翻译成用户可见理由；不存在静默的“没匹配上”。 */
+  /**
+   * 把仓库匹配的每一种分支都翻译成用户可见理由；不存在静默的“没匹配上”。
+   *
+   * 四档（设计 07 §九）：命中唯一团队 / 已注册但无团队管辖（中间态，给两条出路后
+   * 按默认路径走）/ 不在任何注册仓库内（明示）/ 多团队管辖（在 resolveRepositoryRoute
+   * 里直接报错，走不到这里）。registeredRepo 由 TeamAssetService 在装配了 Workspace
+   * 注册表时填；undefined = 无法区分中间两档，如实用通用"未命中"措辞。
+   */
   private repositoryRoutingReason(input: {
     cwd: string | null;
     resolution: TeamRepositoryResolution | null;
@@ -2161,6 +2279,25 @@ export class TaskService {
             .map((team) => team.name)
             .join('、')}`;
     if (resolution.match === null) {
+      const registeredRepo = (resolution as RepositoryRouteResolution).registeredRepo;
+      if (registeredRepo != null) {
+        // 第三档（中间态）：仓库已注册但无人管辖——给两条出路，然后按默认路径走
+        return (
+          `当前目录「${resolution.directory}」在已注册的仓库「${registeredRepo.name}」` +
+          `（${registeredRepo.path}）内，但没有团队声明管辖它；不做团队猜测，按默认路径继续。` +
+          '要路由给某个团队：用 `--team <团队>` 显式指定，' +
+          `或在 teams/<团队>/repos.yaml 里加一条「${registeredRepo.name}」的管辖声明${unreadable}`
+        );
+      }
+      if (registeredRepo === null) {
+        // 第四档：不在任何注册仓库内——必须明说，否则用户无从判断是
+        // "平台没认出我的仓库"还是"根本没有这个功能"（设计 07 §九）
+        return (
+          `当前目录「${resolution.directory}」不在任何已注册的仓库内` +
+          `（Workspace 注册表与所有团队的 repos.yaml 都未覆盖它）；` +
+          `不做团队猜测，按默认路径继续${unreadable}`
+        );
+      }
       return `当前目录「${resolution.directory}」未命中任何团队的 repos.yaml；` +
         `不做团队猜测，按常规规则继续${unreadable}`;
     }
@@ -2585,6 +2722,15 @@ export class TaskService {
         // 内核读文件、内核判成败（SPEC §8.1：状态入库、内容落盘）
         const parsed = readResultDocument(task.dir);
 
+        // 07 号票：有 worktree 台账 = 编码任务，提交时多两道如实检查（设计 §七）——
+        // 1.「代码落点」段对照台账校验：验收方验的是分支，不是模型自述；
+        // 2. 工作区干净度：脏**不阻断**提交，但清理档自动降级 keep 并写事件。
+        const ledgerRows = await this.worktreeLedger.listByTask(task.id);
+        if (ledgerRows.length > 0) {
+          this.assertCodeLocationsMatchLedger(parsed.codeLocations, ledgerRows);
+        }
+        const worktreeCleanliness = await this.checkWorktreesOnSubmit(task, ledgerRows, request.actor);
+
         let updated = await this.applyTransition(task, 'submit_task', {
           actor: request.actor,
           note: request.note ?? null,
@@ -2604,6 +2750,7 @@ export class TaskService {
             summary: parsed.summary,
             success: isSuccessResultStatus(parsed.status),
             resultPath: taskDirLayout(task.dir).result,
+            ...(worktreeCleanliness.length > 0 ? { worktreeCleanliness } : {}),
           },
         });
 
@@ -2644,6 +2791,274 @@ export class TaskService {
         };
       }),
     );
+  }
+
+  /**
+   * 改派/重派消息里的编码现场段：从台账现读（真相源），只带还活着的现场。
+   * base 标签（'origin/main' 之类）只在创建那一刻知道、台账只存 baseCommit，
+   * 所以这里 base 照实给 commit id——不给它编一个标签。
+   */
+  private async worktreeDispatchInfo(taskId: string): Promise<DispatchWorktreeInfo[]> {
+    const rows = await this.worktreeLedger.listByTask(taskId);
+    return rows
+      .filter((row) => row.state === 'active')
+      .map((row) => ({
+        repoName: row.repoName,
+        repoPath: row.repoPath,
+        worktreePath: row.worktreePath,
+        branch: row.branch,
+        base: row.baseCommit,
+        baseCommit: row.baseCommit,
+      }));
+  }
+
+  /**
+   * 「代码落点」段对照 worktree 台账校验（07 号票；设计 §七）。
+   *
+   * 纪律与状态行同款：格式上容忍写法变体（解析层），语义上一个字都不让——
+   * 仓库名、分支、base 必须与台账逐字一致，head 必须是完整 commit id。
+   * 错误信息里直接给出该写的准确内容，Worker 一次就能改对。
+   */
+  private assertCodeLocationsMatchLedger(
+    locations: CodeLocation[] | null,
+    rows: readonly TaskWorktreeRecord[],
+  ): void {
+    const expected = rows.map(
+      (row) =>
+        `- 仓库：${row.repoName}；分支：${row.branch}；base：${row.baseCommit}；` +
+        `head：<提交时 ${row.branch} 的头 commit（git -C <worktree> rev-parse HEAD）>`,
+    );
+    const hint =
+      '这个任务有编码现场，result.md 必须含「代码落点」段，每个仓库一行，坐标照台账填：\n' +
+      expected.join('\n');
+    if (locations === null || locations.length === 0) {
+      throw new CoagentError(
+        'invalid_request',
+        `result.md 缺少「代码落点」段（或段里没有任何有效条目）。${hint}`,
+        { details: { expected } },
+      );
+    }
+    for (const row of rows) {
+      const loc = locations.find((candidate) => candidate.repoName === row.repoName);
+      if (loc === undefined) {
+        throw new CoagentError(
+          'invalid_request',
+          `「代码落点」段缺仓库 ${row.repoName} 的一行。${hint}`,
+          { details: { repo: row.repoName, expected } },
+        );
+      }
+      if (loc.branch !== row.branch) {
+        throw new CoagentError(
+          'invalid_request',
+          `「代码落点」段里仓库 ${row.repoName} 的分支写的是 "${loc.branch ?? '（空）'}"，` +
+            `台账里是 ${row.branch}。照抄台账，不要凭记忆写。\n${hint}`,
+          { details: { repo: row.repoName, written: loc.branch, expected: row.branch } },
+        );
+      }
+      if (loc.base !== row.baseCommit) {
+        throw new CoagentError(
+          'invalid_request',
+          `「代码落点」段里仓库 ${row.repoName} 的 base 写的是 "${loc.base ?? '（空）'}"，` +
+            `台账里是 ${row.baseCommit}。照抄台账，不要凭记忆写。\n${hint}`,
+          { details: { repo: row.repoName, written: loc.base, expected: row.baseCommit } },
+        );
+      }
+      if (!/^[0-9a-f]{40}$/i.test(loc.head ?? '')) {
+        throw new CoagentError(
+          'invalid_request',
+          `「代码落点」段里仓库 ${row.repoName} 的 head 不是完整 commit id（40 位十六进制）：` +
+            `"${loc.head ?? '（空）'}"。填提交那一刻分支的头——git -C ${row.worktreePath} rev-parse HEAD 的输出。`,
+          { details: { repo: row.repoName, written: loc.head } },
+        );
+      }
+    }
+    const unknown = locations.filter(
+      (candidate) => !rows.some((row) => row.repoName === candidate.repoName),
+    );
+    if (unknown.length > 0) {
+      throw new CoagentError(
+        'invalid_request',
+        `「代码落点」段里有台账不认识的仓库：${unknown.map((u) => u.repoName).join('、')}。` +
+          `这个任务的编码现场只有：${rows.map((row) => row.repoName).join('、')}。`,
+        { details: { unknown: unknown.map((u) => u.repoName), expected: rows.map((r) => r.repoName) } },
+      );
+    }
+  }
+
+  /**
+   * submit 时的干净度检查（设计 §七"提交干净度"、裁决点 6）。
+   *
+   * 只读 `git status --porcelain`。脏（含"检查本身失败、判断不了"）**不阻断**提交，
+   * 但该 worktree 的清理档自动降级 keep：未提交改动不是交付物，删掉现场等于
+   * 静默丢代码。降级与原因写台账 + 写事件，验收方看得见。
+   */
+  private async checkWorktreesOnSubmit(
+    task: TaskRecord,
+    rows: readonly TaskWorktreeRecord[],
+    actor: string,
+  ): Promise<Array<{ repoName: string; clean: boolean; detail: string }>> {
+    const summary: Array<{ repoName: string; clean: boolean; detail: string }> = [];
+    for (const row of rows) {
+      // 已不在手上的现场（清理过/清理中）不再评——那归 cleanup 自己的准入门
+      if (row.state !== 'active') continue;
+      let cleanliness: { clean: boolean; detail: string };
+      try {
+        // 走 WorktreeService 的 git command/env 注入（P2-7）：与 cleanup 准入
+        // 共用同一份 git 配置，不直调 git.ts 的默认 git。
+        cleanliness = await this.options.worktrees.checkCleanliness(row.worktreePath);
+      } catch (error) {
+        // "判断不了干净"按脏处理：准入条件的全部理由就是"删之前必须确定干净"
+        cleanliness = { clean: false, detail: `干净度检查本身失败：${errorMessage(error)}` };
+      }
+      summary.push({ repoName: row.repoName, clean: cleanliness.clean, detail: cleanliness.detail });
+      if (cleanliness.clean || row.cleanupPolicy === 'keep') continue;
+      const reason = `submit_task 时工作区不干净，清理档自动降级为 keep：${cleanliness.detail}`;
+      await this.worktreeLedger.update(task.id, row.repoName, {
+        cleanupPolicy: 'keep',
+        cleanupNote: reason,
+      });
+      await this.options.eventLog.append({
+        type: TASK_EVENT_TYPES.worktreeDowngraded,
+        actor,
+        taskId: task.id,
+        teamId: task.teamId,
+        projectId: task.projectId,
+        payload: {
+          repoName: row.repoName,
+          worktreePath: row.worktreePath,
+          detail: cleanliness.detail,
+          previousPolicy: row.cleanupPolicy,
+          downgradedTo: 'keep',
+          reason,
+        },
+      });
+    }
+    return summary;
+  }
+
+  /**
+   * 任务落定（验收关单 / 撤单）时按台账档位逐现场清理（07 号票；票面
+   * "任务结束按策略清理"；设计 §十三.7：清理幂等，"目录已不存在"不算失败）。
+   *
+   * - **档位照台账当前值**（不给 policy 覆盖）：submit 已把脏现场降级 keep 的
+   *   就尊重那档，这里不重评干净度——submit 评过了；
+   * - 回炉（revision → assigned）**不走这里**：幂等复用语义，现场留给下一棒；
+   * - 已收场的现场（kept/removed/archived）跳过；active 与 cleanup_failed
+   *   （上次没清掉的）借落定再清一次；
+   * - **清理失败不阻断关单/撤单**——任务本身已成功/已取消；台账已被 cleanup
+   *   自己记成 cleanup_failed，这里再把事件面补上（task.worktree.cleanup_failed），
+   *   两处都看得见；
+   * - 非编码任务（台账无行）零开销跳过——一次空查询，没有 git 子进程。
+   */
+  private async cleanupWorktreesOnSettle(
+    task: TaskRecord,
+    options: { actor: string; trigger: 'accept' | 'cancel' },
+  ): Promise<void> {
+    let rows: TaskWorktreeRecord[];
+    try {
+      rows = await this.worktreeLedger.listByTask(task.id);
+    } catch (error) {
+      // 台账都读不出来时绝不能把关单/撤单搞挂——记守护日志，现场留给人查
+      this.options.onError?.(error);
+      return;
+    }
+    const pending = rows.filter((row) => row.state === 'active' || row.state === 'cleanup_failed');
+    for (const row of pending) {
+      try {
+        const result = await this.options.worktrees.cleanup({
+          taskId: task.id,
+          repoName: row.repoName,
+          // archive 档要打包留在任务目录（deliverables/worktree-archive/<repoName>/）
+          taskDir: task.dir,
+        });
+        await this.options.eventLog
+          .append({
+            type: TASK_EVENT_TYPES.worktreeCleaned,
+            actor: options.actor,
+            taskId: task.id,
+            teamId: task.teamId,
+            projectId: task.projectId,
+            payload: {
+              trigger: options.trigger,
+              repoName: row.repoName,
+              worktreePath: row.worktreePath,
+              branch: row.branch,
+              policy: result.policy,
+              removed: result.removed,
+              archivePath: result.archivePath,
+              downgraded: result.downgraded,
+              downgradeReason: result.downgradeReason,
+              headCommit: result.record.headCommit,
+            },
+          })
+          .catch((logError) => this.options.onError?.(logError));
+      } catch (error) {
+        // 清理失败不阻断关单/撤单（见方法头注）。台账已被 cleanup 记成
+        // cleanup_failed；事件面也补上，两处可见。
+        this.options.onError?.(error);
+        await this.options.eventLog
+          .append({
+            type: TASK_EVENT_TYPES.worktreeCleanupFailed,
+            actor: options.actor,
+            taskId: task.id,
+            teamId: task.teamId,
+            projectId: task.projectId,
+            payload: {
+              trigger: options.trigger,
+              repoName: row.repoName,
+              worktreePath: row.worktreePath,
+              policy: row.cleanupPolicy,
+              error: errorMessage(error),
+            },
+          })
+          .catch((logError) => this.options.onError?.(logError));
+      }
+    }
+  }
+
+  /**
+   * 改派移交前的 worktree 健康复核（设计 §八；P2-5 的最小如实版本）。
+   *
+   * 复核"目录在、源仓库登记在、任务分支在"，**不健康不阻断改派**——结构性
+   * 隔离（不同 cwd、独立 index/HEAD）仍在，复核只是如实告知；但必须写事件
+   * （task.worktree.handoff_unhealthy）让人看得见。"有没有别的进程正在占用"
+   * 在 Windows 上没有可靠只读判据，做不到的那部分登记为票文件已知限制。
+   * 非编码任务（台账无行）零开销跳过。
+   */
+  private async warnUnhealthyWorktreesOnHandoff(task: TaskRecord, actor: string): Promise<void> {
+    let rows: TaskWorktreeRecord[];
+    try {
+      rows = await this.worktreeLedger.listByTask(task.id);
+    } catch (error) {
+      this.options.onError?.(error);
+      return;
+    }
+    for (const row of rows) {
+      if (row.state !== 'active') continue;
+      let health: { healthy: boolean; problems: string[] };
+      try {
+        health = await this.options.worktrees.checkHealth({ taskId: task.id, repoName: row.repoName });
+      } catch (error) {
+        // 复核本身失败按"不健康"如实报——判不了就不能假装健康
+        health = { healthy: false, problems: [`健康复核本身失败：${errorMessage(error)}`] };
+      }
+      if (health.healthy) continue;
+      await this.options.eventLog
+        .append({
+          type: TASK_EVENT_TYPES.worktreeHandoffUnhealthy,
+          actor,
+          taskId: task.id,
+          teamId: task.teamId,
+          projectId: task.projectId,
+          payload: {
+            repoName: row.repoName,
+            worktreePath: row.worktreePath,
+            branch: row.branch,
+            problems: health.problems,
+          },
+        })
+        .catch((logError) => this.options.onError?.(logError));
+    }
   }
 
   /**
@@ -2877,6 +3292,9 @@ export class TaskService {
       note: options.note,
       ...(options.agentId ? { agentId: options.agentId } : {}),
     });
+    // 票面"任务结束按策略清理"：验收关单是一个落定挂点（另一个是撤单）。
+    // 清理失败不阻断关单——任务本身已成功，失败写事件如实记录。
+    await this.cleanupWorktreesOnSettle(updated, { actor: options.actor, trigger: 'accept' });
     await this.resolveTaskNotifications(updated, 'approved', options.actor, options.note);
     await this.afterCompleted(updated);
     return updated;
@@ -2991,6 +3409,9 @@ export class TaskService {
             notified,
           },
         });
+        // 票面"任务结束按策略清理"：撤单也是一个落定挂点。清理失败不阻断
+        // 撤单——任务本身已取消，失败写事件如实记录。
+        await this.cleanupWorktreesOnSettle(cancelled, { actor: request.actor, trigger: 'cancel' });
         return cancelled;
       }),
     );
@@ -3235,6 +3656,10 @@ export class TaskService {
           patch: { assigneeAgentId: nextAssignee.id },
         });
 
+        // 设计 §八：移交前复核旧 worktree 健康（P2-5 最小如实版本）——不健康
+        // 不阻断改派，但写事件如实记录；非编码任务零开销跳过。
+        await this.warnUnhealthyWorktreesOnHandoff(reassigned, request.actor);
+
         let spaceReplaced = false;
         let previousAssigneeNotified = false;
         try {
@@ -3276,6 +3701,9 @@ export class TaskService {
             await this.sendTaskAgent(nextAssignee.id, reassigned.id, {
               text: renderDispatchMessage(reassigned, {
                 note: `这是一次改派，请接手既有任务目录。${note}`,
+                // 新 Worker 从没见过原派单消息，编码现场必须再交代一遍
+                //（台账是真相源；幂等复用 = 还是原来那份现场，不新建）。
+                worktrees: await this.worktreeDispatchInfo(reassigned.id),
               }),
               actor: request.actor,
             });

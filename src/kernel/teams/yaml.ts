@@ -91,6 +91,13 @@ const AMBIGUOUS_BOOLEANS = new Set([
 export interface ParseYamlOptions {
   /** 文件名/路径，只用于错误信息——人要能直接跳到那一行去改 */
   file: string;
+  /**
+   * 给了就把"每个映射/序列从第几行开始"记进这个 Map（键是解析出来的对象本身，
+   * 行号 1 起算）。装载层做跨文件报错时要能指到具体一行（07 号票：团队 repos.yaml
+   * 与 Workspace 注册表同名不同路径 → 错误里附两处文件与行号）。
+   * 不给就什么都不记——绝大多数调用方不关心行号。
+   */
+  lines?: Map<unknown, number>;
 }
 
 interface Line {
@@ -108,6 +115,8 @@ class YamlReader {
   constructor(
     readonly lines: Line[],
     private readonly file: string,
+    /** 见 {@link ParseYamlOptions.lines}；undefined = 不记录 */
+    readonly lineNumbers?: Map<unknown, number>,
   ) {}
 
   fail(line: Line | null, message: string): never {
@@ -221,7 +230,7 @@ export function parseYaml(text: string, options: ParseYamlOptions): unknown {
     return { n: i + 1, indent: leading.length, text: raw.slice(leading.length).trimEnd() };
   });
 
-  const reader = new YamlReader(lines, options.file);
+  const reader = new YamlReader(lines, options.file, options.lines);
 
   // 前导 --- 可有可无；第二个 --- / ... 就是多文档，明确不收
   const first = reader.peek();
@@ -261,6 +270,8 @@ const isDocumentMarker = (line: Line): boolean =>
 
 function parseMapping(reader: YamlReader, indent: number): Record<string, unknown> {
   const result: Record<string, unknown> = {};
+  const startLine = reader.peek();
+  if (startLine !== null) reader.lineNumbers?.set(result, startLine.n);
   for (;;) {
     const line = reader.peek();
     if (line === null || line.indent < indent || isDocumentMarker(line)) return result;
@@ -323,6 +334,8 @@ function parseSequence(
   options: { endsOnSiblingKey?: boolean } = {},
 ): unknown[] {
   const result: unknown[] = [];
+  const startLine = reader.peek();
+  if (startLine !== null) reader.lineNumbers?.set(result, startLine.n);
   for (;;) {
     const line = reader.peek();
     if (line === null || line.indent < indent || isDocumentMarker(line)) return result;

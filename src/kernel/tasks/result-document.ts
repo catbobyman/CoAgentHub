@@ -40,6 +40,22 @@ export interface ParsedResultDocument {
   status: ResultStatus;
   /** 给人看的一句话摘要，进事件日志与 Inbox 列表 */
   summary: string;
+  /**
+   * 「代码落点」段（07 号票；设计 §七）：每个目标仓库一行坐标。
+   * `null` = 整段不存在；`[]` = 段存在但没有有效条目（含写了「无」的情况）。
+   * 段本身是否存在要区分：编码任务缺这段是**没写**，不是"写了空的"。
+   */
+  codeLocations: CodeLocation[] | null;
+}
+
+/** result.md「代码落点」段里一行的解析结果。原样保留行文本，供错误提示引用。 */
+export interface CodeLocation {
+  repoName: string;
+  branch: string | null;
+  base: string | null;
+  head: string | null;
+  /** 原始行（去掉列表符号后） */
+  line: string;
 }
 
 /**
@@ -53,6 +69,66 @@ const STATUS_LINE =
   /^[ \t]*(?:[-*+][ \t]*)?(?:\*\*|__)?[ \t]*(?:状态|狀態|Status)[ \t]*(?:\*\*|__)?[ \t]*[:：][ \t]*(?:\*\*|__)?[ \t]*([A-Za-z_]+)/im;
 
 const SUMMARY_HEADING = /^#{1,6}[ \t]*(?:摘要|小结|小結|总结|Summary)[ \t]*$/im;
+
+/**
+ * 「代码落点」段的标题与条目（07 号票）。与状态行同款纪律：容忍中英标签、
+ * 全半角冒号、分号/逗号分隔——Worker 是语言模型，格式上多容忍一个变体
+ * 比逼它精确复刻便宜；但**值**的语义校验在 submit_task 对照台账做，不在这里猜。
+ */
+const CODE_LOCATION_HEADING = /^#{1,6}[ \t]*(?:代码落点|代码位置|Code Locations?)[ \t]*$/im;
+const ANY_HEADING = /^#{1,6}[ \t]/;
+const REPO_FIELD = /(?:仓库名?|repo(?:sitory)?)\s*[:：]\s*([^\s；;，,]+)/i;
+const BRANCH_FIELD = /(?:分支|branch)\s*[:：]\s*([^\s；;，,]+)/i;
+const BASE_FIELD = /base\s*[:：]\s*([^\s；;，,]+)/i;
+const HEAD_FIELD = /head\s*[:：]\s*([^\s；;，,]+)/i;
+
+/**
+ * 解析「代码落点」段。段不存在返回 null；段存在则逐列表行解析，
+ * 没有「仓库」字段的行（说明文字、「无」）不产生条目。
+ */
+export function parseCodeLocations(text: string): CodeLocation[] | null {
+  const headingMatch = CODE_LOCATION_HEADING.exec(text);
+  if (headingMatch === null) return null;
+  // 段正文 = 标题之后到下一个同级/更高标题之间。HTML 注释整块剥掉——
+  // 模板里的写法示例就放在注释里，不能让它被当成 Worker 真填的内容。
+  const rest = text.slice(headingMatch.index + headingMatch[0].length);
+  const body = rest.split(/\r?\n/);
+  const collected: string[] = [];
+  let inComment = false;
+  for (const rawLine of body) {
+    if (ANY_HEADING.test(rawLine.trim())) break;
+    let line = rawLine;
+    // 逐字符剥 HTML 注释（<!-- --> 可跨行）
+    let stripped = '';
+    for (let i = 0; i < line.length; ) {
+      if (!inComment && line.startsWith('<!--', i)) {
+        inComment = true;
+        i += 4;
+      } else if (inComment && line.startsWith('-->', i)) {
+        inComment = false;
+        i += 3;
+      } else {
+        if (!inComment) stripped += line[i];
+        i += 1;
+      }
+    }
+    line = stripped.replace(/^[ \t]*[-*+][ \t]+/, '').trim();
+    if (line !== '') collected.push(line);
+  }
+  const locations: CodeLocation[] = [];
+  for (const line of collected) {
+    const repo = REPO_FIELD.exec(line);
+    if (repo === null) continue;
+    locations.push({
+      repoName: repo[1]!,
+      branch: BRANCH_FIELD.exec(line)?.[1] ?? null,
+      base: BASE_FIELD.exec(line)?.[1] ?? null,
+      head: HEAD_FIELD.exec(line)?.[1] ?? null,
+      line,
+    });
+  }
+  return locations;
+}
 
 const SUMMARY_LIMIT = 1000;
 
@@ -114,7 +190,7 @@ export function parseResultDocument(text: string): ParsedResultDocument {
       ? statusLineIndex + 1
       : text.slice(0, headingMatch.index).split(/\r?\n/).length;
 
-  return { status, summary: firstParagraphAfter(lines, summaryStart) };
+  return { status, summary: firstParagraphAfter(lines, summaryStart), codeLocations: parseCodeLocations(text) };
 }
 
 /**
@@ -139,6 +215,13 @@ export function renderResultTemplate(): string {
     '## 交付物',
     '',
     '<列出 deliverables/ 下的文件，或代码所在分支。>',
+    '',
+    '## 代码落点',
+    '',
+    '<!-- 编码任务（任务目录 worktree.md 里列了现场的）必填，每个仓库一行：',
+    '     - 仓库：<仓库名>；分支：<任务分支>；base：<base commit>；head：<提交时分支头 commit>',
+    '     非编码任务写「无」。submit_task 时内核会拿这一段对照 worktree 台账校验。 -->',
+    '<编码任务每个仓库一行；非编码任务写「无」。>',
     '',
     '## 遗留与风险',
     '',

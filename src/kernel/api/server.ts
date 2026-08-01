@@ -9,6 +9,7 @@ import { appendEventSchema, eventQuerySchema, parseOrThrow } from './schemas.js'
 import { kernelAuthMiddleware, type KernelCredential } from './auth.js';
 import { registerAgentRoutes } from './agent-routes.js';
 import { registerProjectRoutes } from './project-routes.js';
+import { registerRepoRoutes } from './repo-routes.js';
 import { registerSpaceRoutes } from './space-routes.js';
 import { registerTaskRoutes } from './task-routes.js';
 import { registerTeamRoutes } from './team-routes.js';
@@ -20,6 +21,7 @@ import type { AgentLifecyclePort } from '../mcp/manager-tools.js';
 import type { AgentStore } from '../agents/store.js';
 import type { ManagerService } from '../agents/manager.js';
 import type { ProjectService } from '../projects/service.js';
+import type { RepoRegistryService } from '../repos/service.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import type { TaskService } from '../tasks/service.js';
 import type { TeamAssetService } from '../teams/service.js';
@@ -73,6 +75,8 @@ export interface ApiServerOptions {
    * 悄悄退化成"只能手写提示词"的版本（理由见下面注册 MCP 时的说明）。
    */
   teamService?: TeamAssetService;
+  /** Workspace 仓库注册表查询服务；给了就挂上 /api/repos 那一组端点（07 号票，只读） */
+  repoService?: RepoRegistryService;
   /** 人类范围急停编排；生产内核必传，轻量 API 契约测试可不挂这一组端点。 */
   emergencyService?: EmergencyService;
   /**
@@ -271,6 +275,10 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
 
   if (options.teamService !== undefined) {
     registerTeamRoutes(app, { teamService: options.teamService, wrap });
+  }
+
+  if (options.repoService !== undefined) {
+    registerRepoRoutes(app, { repoService: options.repoService, wrap });
   }
 
   if (options.emergencyService !== undefined) {

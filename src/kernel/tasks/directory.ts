@@ -14,7 +14,8 @@ import { parseResultDocument, renderResultTemplate, type ParsedResultDocument } 
  * ├── progress/        # 过程记录       —— Worker 所有（协议义务）
  * ├── result.md        # 结构化结果     —— Worker 所有
  * ├── deliverables/    # 报告类交付物
- * └── workspace/       # 非编码任务的工作区
+ * ├── workspace/       # 非编码任务的工作区
+ * └── worktree.md      # 编码现场清单   —— 内核所有的只读投影（07 号票）
  * ```
  *
  * 骨架**一次建全**，不搞"用到再建"：Worker 找不到 progress/ 时会自己挑个位置放，
@@ -22,6 +23,11 @@ import { parseResultDocument, renderResultTemplate, type ParsedResultDocument } 
  *
  * 所有权是**约定 + 观察者警告**，不是文件系统权限（SPEC §8.2）：规则写进平台协议层
  * 提示词（见 kernel/prompts/protocol.ts），越权写只发警告事件、不阻止。
+ *
+ * worktree.md 是双联的目录侧（设计 07 §七）：DB 台账（task_worktrees）是真相源，
+ * 这份文件是**内核唯一写者的只读投影**——Worker 靠读文件干活，派单消息会被冲出
+ * 上下文窗口，文件不会。Worker 改它 = 越权写，与 spec.md 同款口径。
+ * 内核在建完 worktree 后重写它（{@link writeWorktreeProjection}）。
  */
 
 /** 骨架条目全集。新增条目必须同时更新平台协议层提示词，否则 Worker 不知道它存在。 */
@@ -33,6 +39,7 @@ export const TASK_DIR_ENTRIES = [
   'result.md',
   'deliverables',
   'workspace',
+  'worktree.md',
 ] as const;
 
 export interface TaskDirLayout {
@@ -44,6 +51,8 @@ export interface TaskDirLayout {
   result: string;
   deliverables: string;
   workspace: string;
+  /** 编码现场清单（内核所有的只读投影，07 号票） */
+  worktree: string;
 }
 
 /** 任务目录内各条目的绝对路径。**别处不要再 path.join 拼这些名字。** */
@@ -57,6 +66,7 @@ export function taskDirLayout(dir: string): TaskDirLayout {
     result: path.join(dir, 'result.md'),
     deliverables: path.join(dir, 'deliverables'),
     workspace: path.join(dir, 'workspace'),
+    worktree: path.join(dir, 'worktree.md'),
   };
 }
 
@@ -101,6 +111,72 @@ function renderPlanTemplate(): string {
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+// ---------------------------------------------------------------------------
+// worktree.md：编码现场清单（内核所有的只读投影，07 号票；设计 §七）
+// ---------------------------------------------------------------------------
+
+/** 投影里的一行现场。与 task_worktrees 台账的列一一对应（台账是真相源）。 */
+export interface WorktreeProjectionEntry {
+  /** Workspace 注册表里的仓库名 */
+  repoName: string;
+  /** 注册表解析出的仓库绝对路径 */
+  repoPath: string;
+  /** worktree 工作副本的绝对路径（Worker 在这里干活） */
+  worktreePath: string;
+  /** coagent/task/<taskId> */
+  branch: string;
+  /** 实际用的 base（显式值 / 'origin/xxx' / 'HEAD'） */
+  base: string;
+  baseCommit: string;
+}
+
+/**
+ * 渲染 worktree.md。**措辞是陈述句不是祈使句**——它是给人与 Worker 读的事实清单，
+ * 真正需要执法的纪律在平台协议层提示词里（设计 §七的措辞纪律）。
+ */
+export function renderWorktreeProjection(entries: readonly WorktreeProjectionEntry[]): string {
+  const lines = [
+    '# 编码现场（worktree）清单',
+    '',
+    '<!-- 本文件由内核所有（07 号票），是 task_worktrees 台账的只读投影。',
+    '     Worker 不要改它——改它是越权写，与 spec.md 同款口径（SPEC §8.2）。',
+    '     真相源是数据库台账；这里写的若与台账不一致，以台账为准。 -->',
+    '',
+  ];
+  if (entries.length === 0) {
+    lines.push('本任务没有编码现场（非编码任务，或派单时未声明目标仓库）。', '');
+    return lines.join('\n');
+  }
+  for (const entry of entries) {
+    lines.push(
+      `## 仓库 ${entry.repoName}`,
+      '',
+      `- 仓库路径：${entry.repoPath}`,
+      `- 工作副本（在这里干活）：${entry.worktreePath}`,
+      `- 任务分支：${entry.branch}`,
+      `- base：${entry.base}（${entry.baseCommit}）`,
+      '',
+    );
+  }
+  lines.push(
+    '能被 git 追踪的改动一律提交到上面的任务分支；提交前若仓库根目录有',
+    'CLAUDE.md / AGENTS.md，先读它再开工。',
+    '',
+  );
+  return lines.join('\n');
+}
+
+/**
+ * 写/重写 worktree.md。内核唯一写者：delegate 建完 worktree 后调一次；
+ * 非编码任务保留骨架时写下的"没有编码现场"。
+ */
+export function writeWorktreeProjection(
+  dir: string,
+  entries: readonly WorktreeProjectionEntry[],
+): void {
+  fs.writeFileSync(taskDirLayout(dir).worktree, renderWorktreeProjection(entries), 'utf8');
+}
+
 /**
  * 幂等性刻意不做在这里：目录已存在一律报 `conflict`。
  *
@@ -127,6 +203,9 @@ export function createTaskDirectory(dir: string, input: CreateTaskDirectoryInput
     fs.writeFileSync(layout.spec, renderSpec(input), 'utf8');
     fs.writeFileSync(layout.plan, renderPlanTemplate(), 'utf8');
     fs.writeFileSync(layout.result, renderResultTemplate(), 'utf8');
+    // worktree.md 骨架先写"没有编码现场"；编码任务在 delegate 建完 worktree 后
+    // 由 writeWorktreeProjection 重写——那一刻之前内核也不知道现场在哪。
+    fs.writeFileSync(layout.worktree, renderWorktreeProjection([]), 'utf8');
     return layout;
   } catch (error) {
     let cleanupFailed = false;

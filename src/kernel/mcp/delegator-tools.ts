@@ -281,6 +281,26 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
               ' Worker 本来就带着它，通常你不必显式给',
           ),
         note: z.string().max(4000).optional().describe('给执行者的额外交代，可省'),
+        repos: z
+          .array(
+            // strict：未知键（如把 base 写成 branch）必须报错，不静默剥离——
+            // 剥离的症状是 Manager 以为指定了分支起点，实际走了默认分支。
+            z.strictObject({
+              name: z.string().min(1).max(200).describe('Workspace 注册表（repos.yaml）里的仓库名'),
+              base: z
+                .string()
+                .min(1)
+                .max(200)
+                .optional()
+                .describe('任务分支起点（分支/标签/commit）；不指定取该仓库默认分支，实际用的会写进派单消息'),
+            }),
+          )
+          .max(8)
+          .optional()
+          .describe(
+            '编码任务的目标仓库（多仓库就传多个）。内核会为每个仓库开一个 worktree，' +
+              '把绝对路径与实际 base 写进派单消息与任务目录的 worktree.md；非编码任务不要传',
+          ),
         requiresHumanAcceptance: z
           .boolean()
           .optional()
@@ -296,6 +316,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
       projectId,
       teamId,
       note,
+      repos,
       requiresHumanAcceptance,
       idempotencyKey,
     }) =>
@@ -319,6 +340,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           projectId: projectId ?? null,
           teamId: effectiveTeamId,
           note: note ?? null,
+          ...(repos !== undefined ? { repos } : {}),
           ...(requiresHumanAcceptance !== undefined ? { requiresHumanAcceptance } : {}),
           idempotencyKey: idempotencyKey ?? null,
         });
@@ -331,6 +353,9 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
             ...(task.teamId ? [`归属团队：${task.teamId}`] : []),
             `任务目录：${task.dir}`,
             `需求已写入：${layout.spec}`,
+            ...(repos !== undefined && repos.length > 0
+              ? [`编码现场：内核已为 ${repos.map((r) => r.name).join('、')} 建好 worktree，清单见 ${layout.worktree}，路径与 base 已写进派单消息。`]
+              : []),
             `验收方式：${task.requiresHumanAcceptance ? '需人工验收（你通过后还要人放行）' : '自动验收（你通过即关单）'}`,
             '',
             'Worker 已经收到派单消息。它提交后内核会主动把验收请求投给你，不必轮询。',
