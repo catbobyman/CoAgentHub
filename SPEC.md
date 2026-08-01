@@ -55,9 +55,9 @@ CoAgenthub 是一个**轻量、单机、单用户自部署的多 Agent 协作平
 ## 2. 硬约束登记（票 001，全部决策的前提）
 
 1. **隔离必须平台自管**：Kimi 完全无沙箱（仅 yolo/afk 两极），Codex OS 沙箱在 Windows 缺位。v1 用 git worktree 弱隔离；Docker 已是前置依赖，容器强沙箱留作后续增强。
-2. **订阅额度按账号共享**（5h 窗口 + 周上限）：并发扇出可让全队同时停摆。额度耗尽是**一等故障态**；只有 Claude Code 的 stream-json 带可编程 `rate_limit` 事件。
+2. **订阅额度按账号共享**（5h 窗口 + 周上限）：并发扇出可让全队同时停摆。额度耗尽是**一等故障态**；只有 Claude Code 的 stream-json 带可编程 `rate_limit` 事件。kimi-code 侧限流有两种形态：计费周期上限表现为续轮 403 + 文案 "You've reached your usage limit for this billing cycle"（已偶得实测），429 经 `meta:turn.step.retrying` 事件的 `status_code` 上报（有源码证据、行为未触发）——判据须同时认这两种（`wayfinder/research/kimi-jsonl-schema.md` §12 第 1 条、§15）。
 3. **三家 JSONL 事件 schema 互不兼容**（Kimi 未文档化）：必须做 per-CLI 归一化适配器。
-4. **Claude Code 会话按项目目录作用域**：resume 必须回原 cwd。
+4. **Claude Code 与 kimi-code 会话均按 cwd 强作用域**：resume 必须回原 cwd（kimi-code 跨目录 resume 直接退出 1）。与 per-task worktree 的冲突由 07 号票路线 C 结构性解决——Worker 的 cwd 恒定为 per-Agent 家目录，不随 worktree 变化（`wayfinder/research/kimi-jsonl-schema.md` §6.2、§15）。
 5. **运行中逐操作审批回调仅 Claude Code 支持**（`--permission-prompt-tool`/Agent SDK）；Codex/Kimi 只有静态策略。
 6. 版本陷阱：Codex `--full-auto` 已删除；Claude Code `--bare` 将成 `-p` 默认（届时 MCP/hooks 需显式传 flag）。
 
@@ -167,7 +167,7 @@ Workspace（数据顶级，单例）
 
 ## 6. Agent 生命周期（票 004）
 
-- **进程形态：常驻交互进程**。活跃 Agent 保持长运行 CLI 进程，消息即时注入；个别 CLI 交互模式不健壮时，该适配器可退化为按需 spawn+resume（对上层透明）。
+- **进程形态：常驻交互进程**。活跃 Agent 保持长运行 CLI 进程，消息即时注入；个别 CLI 交互模式不健壮时，该适配器可退化为按需 spawn+resume（对上层透明）。「常驻交互」不是三家通用前提：kimi-code 无 stdin 输入流，长运行进程根本无法被喂新消息，其适配器直接走 spawn-per-message 退化路径，并经 `AdapterCapabilities.processModel` 如实声明（值为 `oneshot`）（`wayfinder/research/kimi-jsonl-schema.md` §2.4、§15）。
 - **生命周期三态**：`Active`（进程在）/ `Sleeping`（无进程 + 会话存档，消息可唤醒）/ `Disabled`（显式停用，不唤醒）。
 - **休眠**：空闲超过 idleTimeout（可配置）内核优雅终止进程；定向消息到来时重启进程并 resume 原会话（**回原 cwd**）。
 - **打断语义**：新消息默认排队，回合结束后以"历史区 + 当前消息"格式化注入（AgentTeams 防串台协议）；人可选"立即打断"；急停必打断；**Agent 间永不互相打断**。
