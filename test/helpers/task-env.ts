@@ -7,6 +7,8 @@ import { CoagentError } from '../../src/shared/errors.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
 import { AgentStore } from '../../src/kernel/agents/store.js';
 import { TaskService } from '../../src/kernel/tasks/service.js';
+import { WorktreeService } from '../../src/kernel/worktrees/service.js';
+import { RepoRegistryService } from '../../src/kernel/repos/service.js';
 import { ProjectService } from '../../src/kernel/projects/service.js';
 import { CollaborationSpaceService } from '../../src/kernel/spaces/service.js';
 import { TeamAssetService, type TeamAgentPort } from '../../src/kernel/teams/service.js';
@@ -51,6 +53,18 @@ export interface TaskTestEnv {
   /** 生命周期动作的记录：每次 sleep/wake/create/requestHuman 都追加一条 */
   lifecycleCalls: Array<{ action: string; target: string; detail?: unknown }>;
   tasksRoot: string;
+  /**
+   * worktrees 根（临时目录，07 号票）。真 WorktreeService——编码任务的现场
+   * 是不是真建出来了、分支是不是真指着 base，正是要断言的东西，假掉它就等于不验。
+   * 测试里用**临时目录里的真 git 仓库**（registerRepo 登记后即可 delegate 带 repos）。
+   */
+  worktreesRoot: string;
+  /** 真 WorktreeService（git 命令是真的，落点在临时目录） */
+  worktreeService: WorktreeService;
+  /** Workspace 注册表文件（临时目录）。用 {@link TaskTestEnv.registerRepo} 登记仓库。 */
+  reposFile: string;
+  /** 往 Workspace 注册表里登记一个仓库（重写整份 repos.yaml，name → 绝对路径）。 */
+  registerRepo(name: string, repoPath: string, description?: string): void;
   /** 投递记录：每次 send 都追加一条 */
   delivered: Array<{ agentId: string; message: DispatchMessage }>;
   /**
@@ -75,6 +89,10 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
   const tasksRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-tasks-'));
   const teamsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-teams-'));
   const agentCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-agentcwd-'));
+  const worktreeDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-wtroot-'));
+  const worktreesRoot = path.join(worktreeDataRoot, 'worktrees');
+  const reposFile = path.join(worktreeDataRoot, 'repos.yaml');
+  fs.mkdirSync(worktreesRoot, { recursive: true });
   const delivered: TaskTestEnv['delivered'] = [];
 
   const control = { failNextSendTo: null as string | null };
@@ -132,6 +150,8 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     teams: teamService,
   });
 
+  const worktreeService = new WorktreeService({ worktreesRoot, db: testDb.db });
+
   const taskService = new TaskService({
     db: testDb.db,
     eventLog,
@@ -139,6 +159,10 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     agents: dispatcher,
     spaces: spaceService,
     teams: teamService,
+    // 07 号票的必填依赖：真 WorktreeService（临时目录里的真 git）+
+    // 真 RepoRegistryService（临时 repos.yaml，每次现读）。
+    worktrees: worktreeService,
+    repos: new RepoRegistryService({ reposFile, teamsRoot }),
   });
 
   const projectService = new ProjectService({
@@ -188,6 +212,7 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
   };
 
   let counter = 0;
+  const registeredRepos: Array<{ name: string; path: string; description?: string }> = [];
 
   return {
     testDb,
@@ -210,6 +235,22 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     lifecycle,
     lifecycleCalls,
     tasksRoot,
+    worktreesRoot,
+    worktreeService,
+    reposFile,
+    registerRepo(name, repoPath, description) {
+      // 注册表是文件资产、每次现读：重写整份即可（测试里仓库就几个）。
+      // 与既有测试同款写法：路径统一成正斜杠、裸标量不加引号（teams/yaml.ts 的
+      // 解析纪律），JSON.stringify 的转义那不是它支持的语法。
+      registeredRepos.push({ name, path: repoPath, ...(description !== undefined ? { description } : {}) });
+      const lines = ['repos:'];
+      for (const repo of registeredRepos) {
+        lines.push(`  - name: ${repo.name}`);
+        lines.push(`    path: ${repo.path.replace(/\\/g, '/')}`);
+        if (repo.description !== undefined) lines.push(`    description: ${repo.description}`);
+      }
+      fs.writeFileSync(reposFile, `${lines.join('\n')}\n`, 'utf8');
+    },
     delivered,
     get failNextSendTo() {
       return control.failNextSendTo;
@@ -235,6 +276,7 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
       removeTempDir(tasksRoot);
       removeTempDir(teamsRoot);
       removeTempDir(agentCwd);
+      removeTempDir(worktreeDataRoot);
     },
   };
 }

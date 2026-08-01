@@ -18,6 +18,19 @@ export const TASK_EVENT_TYPES = {
   statusSpaceSyncRolledBack: 'task.status.space_sync_rolled_back',
   /** Worker 提交结果，payload 带 result.md 解析出的结构化状态与摘要 */
   resultSubmitted: 'task.result.submitted',
+  /**
+   * delegate 为编码任务建好 worktree（07 号票）。payload.worktrees 是数组，
+   * 每项带 repoName / repoPath / worktreePath / branch / **实际用的 base** 与
+   * baseCommit（裁决点 7：起点不许静默）/ reused（幂等复用还是新建）。
+   */
+  worktreeCreated: 'task.worktree.created',
+  /**
+   * submit_task 时工作区不干净（07 号票；设计 §七"提交干净度"）：
+   * **不阻断提交**，但该 worktree 的清理档自动降级 keep，本事件就是那句
+   * "为什么留着"的如实记录。payload: repoName / worktreePath / detail /
+   * previousPolicy / downgradedTo。
+   */
+  worktreeDowngraded: 'task.worktree.downgraded',
   /** 任务线程里的一条消息（Worker 的进度播报、人的插话） */
   message: 'task.thread.message',
   /**

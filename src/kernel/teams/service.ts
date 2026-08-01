@@ -25,6 +25,7 @@ import type {
   TeamMemberAsset,
   TeamMemberRole,
   TeamRepositoryResolution,
+  WorkspaceRepoLookup,
 } from './types.js';
 
 /**
@@ -65,7 +66,44 @@ export interface TeamServiceOptions {
   teamsRoot: string;
   eventLog: EventLog;
   agents: TeamAgentPort;
+  /**
+   * Workspace 仓库注册表接缝（07 号票，设计 07 §五结论 2/3）。
+   *
+   * **惰性取值**：每次用到现读一份——注册表是文件资产，手改即生效；装配时读一份
+   * 存起来会悄悄过期。daemon 侧装配 `() => loadWorkspaceRepoRegistry(paths.reposFile)`。
+   *
+   * 缺省 = 未装配，行为如实而不静默降级（与 agents/supervisor.ts 的 paths 同款模式：
+   * 可选装配，缺了在需要时响）：name-only 管辖条目走到解析时由装载层
+   * （store.ts 的 loadRepos）报"装配缺口"；路由的"已注册但无团队管辖"中间态
+   * 退化为通用"未命中"措辞（registeredRepo 为 undefined，见 {@link RepositoryRouteResolution}）。
+   */
+  workspaceRepos?: () => WorkspaceRepoRouteRegistry;
   onLog?: (message: string) => void;
+}
+
+/**
+ * TeamAssetService 对 Workspace 注册表的全部要求：按名查询（团队 name-only 条目的
+ * 路径解析）+ 条目清单（路由的"已注册但无团队管辖"中间态判定）。
+ *
+ * repos 域的 WorkspaceRepoRegistry 结构上天然满足它；teams 不 import repos 的
+ * 存储细节，依赖方向保持 repos → teams 一条（设计 07 §五）。
+ */
+export interface WorkspaceRepoRouteRegistry extends WorkspaceRepoLookup {
+  readonly repos: ReadonlyArray<{ name: string; path: string }>;
+}
+
+/**
+ * {@link TeamAssetService.resolveRepositoryRoute} 的完整返回：在接口形状
+ * （{@link TeamRepositoryResolution}）上多加注册表中间态，供 do 路由区分
+ * "已注册但无团队管辖"与"不在任何注册仓库内"（设计 07 §九四档的中间两档）。
+ */
+export interface RepositoryRouteResolution extends TeamRepositoryResolution {
+  /**
+   * 调用目录命中的最深注册仓库（嵌套注册取最长匹配，与团队管辖同一份包含判据）。
+   * 对象 = 在已注册仓库内；null = 装配了注册表、但不在任何注册仓库内；
+   * undefined = 本次未装配注册表，两种情形无法区分，理由文案如实退化为通用"未命中"。
+   */
+  registeredRepo?: { name: string; path: string } | null;
 }
 
 export interface TeamListResult {
@@ -139,12 +177,22 @@ export class TeamAssetService implements TeamAssetLookup {
 
   /** 全部团队。**每次现读文件**——文件是真相，手改即生效。 */
   async list(): Promise<TeamListResult> {
-    return loadAllTeamAssets(this.options.teamsRoot);
+    return loadAllTeamAssets(this.options.teamsRoot, this.workspaceRegistryOrNull());
   }
 
   /** 一个团队，读不到就抛错。 */
   async require(name: string): Promise<TeamAsset> {
-    return loadTeamAsset(this.options.teamsRoot, name);
+    return loadTeamAsset(this.options.teamsRoot, name, this.workspaceRegistryOrNull());
+  }
+
+  /**
+   * 装配了注册表就现读一份；没装配返回 null。
+   *
+   * null ≠ "注册表是空的"：它意味着**这次装配没有注册表可查**。name-only 条目
+   * 走到 loadRepos 时会如实报"装配缺口"，而不是被误当成"注册表里没有这个名字"。
+   */
+  private workspaceRegistryOrNull(): WorkspaceRepoRouteRegistry | null {
+    return this.options.workspaceRepos?.() ?? null;
   }
 
   /** {@link TeamAssetLookup}：协作空间域用它验 `team:<name>` 成员真的存在。 */
@@ -158,8 +206,12 @@ export class TeamAssetService implements TeamAssetLookup {
    * 这里用路径边界而不是字符串前缀：`C:\shop-old` 不能命中 `C:\shop`。调用 cwd
    * 必须存在且严格 realpath；登记根只在尚未 clone（ENOENT）时保留 resolve 后的
    * 词法路径。已存在路径经 realpath 统一链接别名，同时保留文件系统实际 casing。
+   *
+   * 装配了 Workspace 注册表时，未命中管辖的分支还会回答"在不在某个**注册**仓库内"
+   * （{@link RepositoryRouteResolution.registeredRepo}）——do 路由靠它区分
+   * "已注册但无团队管辖"与"不在任何注册仓库内"（设计 07 §九四档的中间两档）。
    */
-  async resolveRepositoryRoute(directory: string): Promise<TeamRepositoryResolution> {
+  async resolveRepositoryRoute(directory: string): Promise<RepositoryRouteResolution> {
     if (!isFullyQualifiedAbsolutePath(directory)) {
       throw new CoagentError(
         'invalid_request',
@@ -172,8 +224,9 @@ export class TeamAssetService implements TeamAssetLookup {
 
     const displayDirectory = path.resolve(directory);
     const canonicalDirectory = canonicalInvocationDirectory(displayDirectory);
+    const workspace = this.workspaceRegistryOrNull();
     const { broken } = await this.list();
-    const repositories = loadAllTeamRepositoryAssets(this.options.teamsRoot);
+    const repositories = loadAllTeamRepositoryAssets(this.options.teamsRoot, workspace);
     if (repositories.broken.length > 0) {
       throw new CoagentError(
         'precondition_failed',
@@ -208,7 +261,14 @@ export class TeamAssetService implements TeamAssetLookup {
     );
 
     if (candidates.length === 0) {
-      return { directory: displayDirectory, match: null, unreadableTeams: broken };
+      return {
+        directory: displayDirectory,
+        match: null,
+        unreadableTeams: broken,
+        // 未装配注册表时留 undefined：两种"没命中"无法区分，理由文案如实用通用措辞
+        registeredRepo:
+          workspace === null ? undefined : deepestRegisteredRepo(workspace, canonicalDirectory),
+      };
     }
 
     // monorepo 根与更深的 service 根同时登记时，最具体的那个才是管辖边界。
@@ -621,6 +681,50 @@ export class TeamAssetService implements TeamAssetLookup {
     const live = await this.options.agents.liveLeaders(team.name);
     if (live.length > 0) throw teamLeaderConflict(team.name, live);
   }
+}
+
+/**
+ * 调用目录命中的最深**注册**仓库（不管辖归属，只回答"在不在某个注册仓库内"）。
+ *
+ * 包含判据与团队管辖同款（canonicalPathContains + realpath 归一）；注册条目可能
+ * 尚未 clone，ENOENT 保留词法路径（与团队登记同款纪律），其余解析失败 fail-closed。
+ * 嵌套注册取最长匹配：注册了 /a 又注册了 /a/sub，在 /a/sub/x 里取 sub（设计 07 §九）。
+ */
+function deepestRegisteredRepo(
+  registry: WorkspaceRepoRouteRegistry,
+  canonicalDirectory: string,
+): { name: string; path: string } | null {
+  let deepest: { name: string; path: string; canonicalRoot: string } | null = null;
+  for (const repo of registry.repos) {
+    let canonicalRoot = path.resolve(repo.path);
+    try {
+      canonicalRoot = fs.realpathSync.native(canonicalRoot);
+    } catch (error) {
+      const code = filesystemErrorCode(error);
+      if (code !== 'ENOENT') {
+        throw new CoagentError(
+          'precondition_failed',
+          `Workspace 注册表登记的仓库「${repo.name}」无法解析真实路径` +
+            `（${repo.path}，${code ?? '未知文件系统错误'}）。` +
+            '只有尚未 clone 导致的 ENOENT 可以保留词法路径；权限错误或符号链接循环不会被静默忽略。',
+          {
+            details: {
+              repositoryName: repo.name,
+              repositoryPath: repo.path,
+              filesystemCode: code,
+            },
+            cause: error,
+          },
+        );
+      }
+      // 尚未 clone 的注册条目保留 resolve 后的词法路径
+    }
+    if (!canonicalPathContains(canonicalRoot, canonicalDirectory)) continue;
+    if (deepest === null || canonicalRoot.length > deepest.canonicalRoot.length) {
+      deepest = { name: repo.name, path: repo.path, canonicalRoot };
+    }
+  }
+  return deepest === null ? null : { name: deepest.name, path: deepest.path };
 }
 
 /** 路径比较专用规范化；展示仍保留 repos.yaml 原文。 */

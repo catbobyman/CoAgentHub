@@ -33,14 +33,54 @@ function taskBriefing(task: TaskRecord): string[] {
     `你的结果：${layout.result}`,
     `交付物：${layout.deliverables}`,
     `工作区：${layout.workspace}`,
+    `编码现场清单（只读，内核维护）：${layout.worktree}`,
   ];
 }
 
-export function renderDispatchMessage(task: TaskRecord, options: { note?: string | null } = {}): string {
+/** 派单消息里一行编码现场（07 号票）。值全部来自 task_worktrees 台账/创建结果。 */
+export interface DispatchWorktreeInfo {
+  repoName: string;
+  repoPath: string;
+  /** worktree 工作副本的绝对路径——Worker 的代码改动发生在这里 */
+  worktreePath: string;
+  branch: string;
+  /** 实际用的 base（显式值 / 'origin/xxx' / 'HEAD'），不许静默（裁决点 7） */
+  base: string;
+  baseCommit: string;
+}
+
+/**
+ * 派单消息的编码现场段（设计 §六/§十五 C1 仓库层）。
+ *
+ * CLAUDE.md / AGENTS.md 那句是**约定不是执法**：三家 CLI 的 --add-dir 都只放开
+ * 文件访问、不触发项目指令文件采集（§十五实测），所以仓库自带的规矩只能点名
+ * 让模型自己去读。真正需要执法的纪律留在平台协议层。
+ */
+function worktreeBriefing(worktrees: readonly DispatchWorktreeInfo[]): string[] {
+  return [
+    '',
+    '编码现场（worktree，本任务的目标仓库各一份）：',
+    ...worktrees.map(
+      (wt) =>
+        `- 仓库 ${wt.repoName}（${wt.repoPath}）：在 ${wt.worktreePath} 里干活，` +
+        `改动提交到分支 ${wt.branch}（base ${wt.base} @ ${wt.baseCommit}）。`,
+    ),
+    '你的 cwd 不是这些仓库——用上面的绝对路径。能被 git 追踪的改动一律提交到任务分支；',
+    '提交前若仓库根目录有 CLAUDE.md / AGENTS.md，先读它。',
+    'result.md 里必须填「代码落点」段：每个仓库一行（仓库名、分支、base commit、head commit），',
+    '内核会拿它对照 worktree 台账校验。',
+  ];
+}
+
+export function renderDispatchMessage(
+  task: TaskRecord,
+  options: { note?: string | null; worktrees?: readonly DispatchWorktreeInfo[] } = {},
+): string {
   return [
     `【派单】${task.title}`,
     '',
     ...taskBriefing(task),
+    ...(options.worktrees && options.worktrees.length > 0 ? worktreeBriefing(options.worktrees) : []),
     ...(task.requiresHumanAcceptance ? ['验收：本任务标了「需人工验收」，提交后由人放行。'] : []),
     ...(options.note ? ['', `派单方附注：${options.note}`] : []),
     '',

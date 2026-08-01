@@ -26,6 +26,9 @@ import { NOTIFICATION_EVENT_TYPES } from './agents/events.js';
 import { AgentStore } from './agents/store.js';
 import { createManagerService, DEFAULT_MANAGER_NAME, type ManagerService } from './agents/manager.js';
 import { TaskService } from './tasks/service.js';
+import { WorktreeService } from './worktrees/service.js';
+import { RepoRegistryService } from './repos/service.js';
+import { loadWorkspaceRepoRegistry } from './repos/store.js';
 import { ProjectService } from './projects/service.js';
 import { CollaborationSpaceService } from './spaces/service.js';
 import { TeamAssetService } from './teams/service.js';
@@ -345,8 +348,10 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         // 有多久没出过声），只是一个看任务线程、一个看归一化事件流。
         // 两个独立的数字只会让人调错那一个。
         turnWatchdogMs: config.agents.taskStallTimeoutMs,
-        // 任务目录根。理由见 SupervisorSettings.additionalDirectories。
-        additionalDirectories: [config.paths.tasks],
+        // 任务目录根 + worktrees 根（07 号票路线 C：worktree 经 additionalDirectories
+        // 放行，粒度是根——K4 的既有决策原样复用，逐任务收窄那笔账不重付）。
+        // 理由见 SupervisorSettings.additionalDirectories。
+        additionalDirectories: [config.paths.tasks, config.paths.worktrees],
       },
       // 每个 Agent 拿到指向自己那条 URL 的 MCP 配置：端点共用，身份靠 token 区分。
       mcpConfigFor: async (agent) => {
@@ -399,6 +404,9 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       teamsRoot: config.paths.teams,
       eventLog,
       agents: supervisor,
+      // Workspace 注册表接缝（07 号票）：惰性取值、每次现读——注册表是文件资产，
+      // 手改即生效；装配时读一份存起来会悄悄过期。
+      workspaceRepos: () => loadWorkspaceRepoRegistry(config.paths.reposFile),
       onLog: (message) => logger.info(message),
     });
     // 内置模板随包分发（票上第 6 条）。只在目录不存在时写，此后一个字都不改——
@@ -425,6 +433,14 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       onError: (error) => logger.error('协作空间服务出错', error),
     });
 
+    // Workspace 仓库注册表查询服务（07 号票）。一个实例两处用：TaskService 拿它把
+    // 派单里的仓库名解析成路径，REST 面拿它回答 /api/repos。本身无状态、每次现读
+    // 文件资产，共享实例不存在过期问题。
+    const repoService = new RepoRegistryService({
+      reposFile: config.paths.reposFile,
+      teamsRoot: config.paths.teams,
+    });
+
     const taskService = new TaskService({
       db,
       eventLog,
@@ -432,6 +448,10 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       agents: supervisor,
       spaces: spaceService,
       teams: teamService,
+      // 07 号票：编码任务的 worktree 现场与"仓库名 → 路径"解析。必填依赖——
+      // 缺了的话 delegate 带 repos 会在内核里炸，而不是静默不建现场。
+      worktrees: new WorktreeService({ worktreesRoot: config.paths.worktrees, db }),
+      repos: repoService,
       // 防循环三段式的两个上限（21 号票），来自 shared/config.ts（可配置，
       // 且启动时已校验 maxNoProgressMessages > maxChainDepth）。
       loopGuard: {
@@ -566,6 +586,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       projectService,
       spaceService,
       teamService,
+      repoService,
       emergencyService,
       agentStore,
       managerService,

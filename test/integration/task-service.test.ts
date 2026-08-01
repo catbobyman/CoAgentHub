@@ -7,6 +7,8 @@ import { createTestDb, type TestDb } from '../helpers/db.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
 import { TaskService, type TaskServiceOptions } from '../../src/kernel/tasks/service.js';
+import { WorktreeService } from '../../src/kernel/worktrees/service.js';
+import type { WorkspaceRepoResolver } from '../../src/kernel/tasks/types.js';
 import { CollaborationSpaceService } from '../../src/kernel/spaces/service.js';
 import { ProjectService } from '../../src/kernel/projects/service.js';
 import {
@@ -108,6 +110,22 @@ const noTeams = {
   }),
 };
 
+/**
+ * 07 号票把 worktrees / repos 做成 TaskService 的**必填**依赖（缺了 delegate 带
+ * repos 会炸而不是静默不建现场）。本文件的用例都不派编码任务——给真实现
+ * （真 WorktreeService 落在任务根旁的未用目录）与一个永远查不到的注册表替身，
+ * 它们在这条链上不会被调用。
+ */
+const noRepos: WorkspaceRepoResolver = {
+  show(name: string) {
+    throw new CoagentError('not_found', `测试替身：Workspace 注册表里没有仓库 "${name}"。`);
+  },
+};
+
+function unusedWorktreeService(db: TestDb['db']): WorktreeService {
+  return new WorktreeService({ worktreesRoot: path.join(tasksRoot, '.worktrees-unused'), db });
+}
+
 beforeEach(async () => {
   testDb = await createTestDb();
   eventLog = new EventLog(testDb.db);
@@ -119,7 +137,16 @@ beforeEach(async () => {
     agents: dispatcher,
     teams: noTeams,
   });
-  service = new TaskService({ db: testDb.db, eventLog, tasksRoot, agents: dispatcher, spaces, teams: noTeams });
+  service = new TaskService({
+    db: testDb.db,
+    eventLog,
+    tasksRoot,
+    agents: dispatcher,
+    spaces,
+    teams: noTeams,
+    worktrees: unusedWorktreeService(testDb.db),
+    repos: noRepos,
+  });
 });
 
 afterEach(async () => {
@@ -133,7 +160,17 @@ afterEach(async () => {
  * 不影响其余测试用的那个默认配置的 `service`。
  */
 function createServiceWithLoopGuard(loopGuard: TaskServiceOptions['loopGuard']): TaskService {
-  return new TaskService({ db: testDb.db, eventLog, tasksRoot, agents: dispatcher, spaces, teams: noTeams, loopGuard });
+  return new TaskService({
+    db: testDb.db,
+    eventLog,
+    tasksRoot,
+    agents: dispatcher,
+    spaces,
+    teams: noTeams,
+    loopGuard,
+    worktrees: unusedWorktreeService(testDb.db),
+    repos: noRepos,
+  });
 }
 
 const delegate = (overrides: Partial<Parameters<TaskService['delegate']>[0]> = {}) =>
@@ -402,6 +439,8 @@ describe('先建任务、后指派（Ticket 19）', () => {
       agents: dispatcher,
       spaces,
       teams: noTeams,
+      worktrees: unusedWorktreeService(precisionDb),
+      repos: noRepos,
     });
     const injected = new Error('注入：微秒场景的状态事件失败');
     const append = eventLog.append.bind(eventLog);
@@ -1218,6 +1257,8 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       agents: dispatcher,
       spaces,
       teams: noTeams,
+      worktrees: unusedWorktreeService(testDb.db),
+      repos: noRepos,
       onError: (error) => observedErrors.push(error),
     });
     const injected = new Error('注入：blocked Inbox resolve 写入失败');

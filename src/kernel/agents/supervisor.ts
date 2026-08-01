@@ -63,13 +63,16 @@ export interface SupervisorSettings {
    * 每个 Agent 在自己 cwd 之外还必须能读写的目录，原样传给适配器
    * （为什么非有不可见 {@link AgentSpawnSpec.additionalDirectories}）。
    *
-   * 实际内容是任务目录**根** `~/.coagenthub/tasks/`，而不是"当前这个任务的目录"：
+   * 实际内容是任务目录**根** `~/.coagenthub/tasks/` 与 worktrees **根**
+   * `~/.coagenthub/worktrees/`（07 号票路线 C），而不是"当前这个任务的目录"：
    * 可访问目录只能在拉进程时定死，而进程是常驻的、先于任何派单存在（SPEC §6）。
    * 逐任务收窄就得每次派单都重启 Agent，既毁掉常驻形态也丢掉会话上下文。
    *
-   * 代价要说清楚：一个 Worker 因此能读到别的任务的目录。SPEC §8.2 把这一层
-   * 定为"约定 + 观察者警告"（提示词里写规矩、内核 watch 目录发警告），
-   * 而那个观察者是 09 号票的事，**目前尚未落地**——也就是说眼下这里只有约定。
+   * 代价要说清楚：一个 Worker 因此能读到别的任务的目录、别的任务的 worktree。
+   * SPEC §8.2 把这一层定为"约定 + 观察者警告"（提示词里写规矩、内核 watch 目录
+   * 发警告），而那个观察者是 09 号票的事，**目前尚未落地**——也就是说眼下这里
+   * 只有约定。worktree 侧另有结构性隔离：不同工作目录、独立 index、独立 HEAD、
+   * 分支互斥（设计 07 §八）。
    */
   additionalDirectories?: string[];
   /**

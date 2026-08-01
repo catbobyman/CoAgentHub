@@ -100,12 +100,17 @@ export const createAgentSchema = z.strictObject({
    * **必须是绝对路径。** 相对路径会按守护进程的当前目录解析，而守护进程的
    * cwd 与调用者毫无关系——CLI 侧已经就地 resolve 过了，但 GUI / curl 直接调
    * 就会把一个错误的目录永久写进库，之后每次 resume 都回错地方且不报错。
+   *
+   * **可省略**（07 号票路线 C）：省略时由监督者分配 per-Agent 平台家目录
+   * `~/.coagenthub/agents/<agentId>/`——恒定、平台独占、不随任务生灭，
+   * 这是推荐形态；显式给 cwd 是把 Agent 的会话锚点钉到你选的目录上。
    */
   cwd: z
     .string()
     .min(1)
     .max(4096)
-    .refine((value) => path.isAbsolute(value), 'cwd 必须是绝对路径（会话按项目目录作用域，相对路径会解析到守护进程的目录）'),
+    .refine((value) => path.isAbsolute(value), 'cwd 必须是绝对路径（会话按项目目录作用域，相对路径会解析到守护进程的目录）')
+    .optional(),
   role: z.enum(['manager', 'leader', 'worker']).optional(),
   model: z.string().min(1).max(200).nullish(),
   systemPrompt: z.string().max(200_000).nullish(),
