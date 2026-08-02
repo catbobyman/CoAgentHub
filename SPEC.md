@@ -297,7 +297,7 @@ Agent 操作平台的唯一状态通道。三层分权：
 | 内核 | TypeScript / Node，单守护进程（与 Claude Agent SDK、Codex TS SDK 同语言） |
 | 数据库 | PostgreSQL——内核启动时自动拉起 Docker 容器托管，数据卷 `~/.coagenthub/pgdata`；**Docker Desktop 为前置依赖** |
 | GUI | 内核直供本地 Web（localhost），事件流 WebSocket |
-| GUI 前端栈 | Vite + React + TypeScript，轻 store（Zustand 或 useReducer）；`vite build` 产物进 `dist/gui/` 随 npm 包分发，内核 express 静态托管 + SPA fallback；开发期 Vite dev server 代理 `/api` 与 `/ws` 至内核；GUI 复用 `src/shared/` 的 zod schema 做 WS 消息校验。**不用 Next.js（自带 server，与内核直供静态 GUI 冲突）、不用 Redux**；选 React 因 GUI 为 WS 事件流驱动的重状态界面（§12 三视图形态），且逐票由 coding agent 实现，取其最低出错率与生态覆盖 |
+| GUI 前端栈 | Vite + React + TypeScript，轻 store（Zustand 或 useReducer）；`vite build` 产物进 `dist/gui/` 随 npm 包分发，内核 express 静态托管 + SPA fallback；开发期 Vite dev server 代理 `/api` 与 `/ws` 至内核；GUI 复用 `src/shared/` 的 zod schema 做 WS 消息校验。**不用 Next.js（自带 server，与内核直供静态 GUI 冲突）、不用 Redux**；选 React 因 GUI 为 WS 事件流驱动的重状态界面（§12 三视图形态），且逐票由 coding agent 实现，取其最低出错率与生态覆盖。多语言与多主题为**地基要求**：文案走类型化消息目录、视觉走语义令牌 + `[data-theme]`（v1 仅中文单主题；内核文本按原样展示） |
 | 分发 | npm 包：`npx coagenthub` 一键启动 / `npm i -g` |
 | 用户数据 | 统一 `~/.coagenthub/`（配置、团队、任务目录、日志、pgdata、本地凭据 `kernel-token`） |
 
