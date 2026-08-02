@@ -113,30 +113,36 @@ interface TeamJson {
   unmatchedInstances: Array<{ name: string }>;
 }
 
-describe('内置编码模板 v0 随包分发（票上第 6 条）', () => {
-  it('守护进程一起来，coding 团队就在盘上，且 list 读得到', async () => {
+describe('内置三套模板随包分发（05 号票第 6 条出 v0，20 号票精修为三套）', () => {
+  it('守护进程一起来，coding / research / writing 就在盘上，且 list 读得到', async () => {
     const listed = await runCli(['team', 'list', '--json']);
     assert.equal(listed.code, 0, listed.stderr);
     const list = json<TeamListJson>(listed);
 
-    assert.equal(list.count, 1);
-    assert.equal(list.teams[0]!.name, 'coding');
+    assert.equal(list.count, 3);
     assert.deepEqual(
-      list.teams[0]!.members.map((m) => [m.name, m.role]),
+      list.teams.map((t) => t.name),
+      ['coding', 'research', 'writing'],
+    );
+    const coding = list.teams.find((t) => t.name === 'coding')!;
+    assert.deepEqual(
+      coding.members.map((m) => [m.name, m.role]),
       [
-        ['leader', 'leader'],
+        ['lead', 'leader'],
         ['dev', 'worker'],
-        ['review', 'worker'],
+        ['reviewer', 'worker'],
       ],
     );
     // 身份提示词不是空壳
-    for (const member of list.teams[0]!.members) {
-      assert.ok(member.promptChars > 80, `${member.name} 的身份提示词太短`);
+    for (const member of coding.members) {
+      assert.ok(member.promptChars > 80, `coding/${member.name} 的身份提示词太短`);
     }
 
     // 真文件，不是内存里的东西
     assert.ok(fs.existsSync(path.join(teamsDir(), 'coding', 'team.yaml')));
     assert.ok(fs.existsSync(path.join(teamsDir(), 'coding', 'prompts', 'dev.md')));
+    assert.ok(fs.existsSync(path.join(teamsDir(), 'research', 'prompts', 'searcher.md')));
+    assert.ok(fs.existsSync(path.join(teamsDir(), 'writing', 'prompts', 'editor.md')));
     assert.deepEqual(list.broken, []);
   });
 
@@ -163,7 +169,7 @@ describe('coagent team create / show / add / remove', () => {
     const created = await runCli([
       'team',
       'create',
-      'research',
+      'fieldwork',
       '--title',
       '调研小队',
       '--leader',
@@ -174,28 +180,28 @@ describe('coagent team create / show / add / remove', () => {
     ]);
     assert.equal(created.code, 0, created.stderr);
     const team = json<TeamJson>(created);
-    assert.equal(team.name, 'research');
+    assert.equal(team.name, 'fieldwork');
     assert.equal(team.memberCount, 2);
-    assert.ok(fs.existsSync(path.join(teamsDir(), 'research', 'prompts', 'digger.md')));
+    assert.ok(fs.existsSync(path.join(teamsDir(), 'fieldwork', 'prompts', 'digger.md')));
 
-    const added = await runCli(['team', 'add', 'research', 'writer', '--vendor', 'codex', '--json']);
+    const added = await runCli(['team', 'add', 'fieldwork', 'writer', '--vendor', 'codex', '--json']);
     assert.equal(added.code, 0, added.stderr);
     assert.equal(json<{ promptCreated: boolean }>(added).promptCreated, true);
 
-    const shown = json<TeamJson>(await runCli(['team', 'show', 'research', '--json']));
+    const shown = json<TeamJson>(await runCli(['team', 'show', 'fieldwork', '--json']));
     assert.equal(shown.memberCount, 3);
     assert.equal(shown.members.find((m) => m.name === 'writer')!.vendor, 'codex');
 
-    const removed = await runCli(['team', 'remove', 'research', 'writer', '--json']);
+    const removed = await runCli(['team', 'remove', 'fieldwork', 'writer', '--json']);
     assert.equal(removed.code, 0, removed.stderr);
     assert.equal(json<{ removed: string }>(removed).removed, 'writer');
     // 身份提示词文件保留：那是模板作者写的内容
-    assert.ok(fs.existsSync(path.join(teamsDir(), 'research', 'prompts', 'writer.md')));
+    assert.ok(fs.existsSync(path.join(teamsDir(), 'fieldwork', 'prompts', 'writer.md')));
   });
 
   it('人类可读输出必须告诉人**去改哪个文件** —— 团队是文件资产，不是设置界面', async () => {
-    await runCli(['team', 'create', 'research', '--member', 'digger', '--quiet']);
-    const shown = await runCli(['team', 'show', 'research']);
+    await runCli(['team', 'create', 'fieldwork', '--member', 'digger', '--quiet']);
+    const shown = await runCli(['team', 'show', 'fieldwork']);
     assert.equal(shown.code, 0, shown.stderr);
 
     assert.match(shown.stdout, /team\.yaml/);
@@ -208,14 +214,14 @@ describe('coagent team create / show / add / remove', () => {
   });
 
   it('add 会明说"重写 team.yaml，注释不保留"；remove 会明说"Agent 仍在"', async () => {
-    await runCli(['team', 'create', 'research', '--member', 'digger', '--quiet']);
-    const added = await runCli(['team', 'add', 'research', 'writer']);
+    await runCli(['team', 'create', 'fieldwork', '--member', 'digger', '--quiet']);
+    const added = await runCli(['team', 'add', 'fieldwork', 'writer']);
     assert.match(added.stdout, /注释不会保留/);
 
-    await runCli(['team', 'spawn', 'research', 'digger', '--no-start', '--quiet']);
-    const removed = await runCli(['team', 'remove', 'research', 'digger']);
+    await runCli(['team', 'spawn', 'fieldwork', 'digger', '--no-start', '--quiet']);
+    const removed = await runCli(['team', 'remove', 'fieldwork', 'digger']);
     assert.match(removed.stdout, /仍在/);
-    assert.match(removed.stdout, /research-digger/);
+    assert.match(removed.stdout, /fieldwork-digger/);
   });
 
   it('团队名写错 → 退出码 3（not_found），错误是中文一句话', async () => {
@@ -239,14 +245,14 @@ describe('coagent team create / show / add / remove', () => {
 
 describe('文件为真相（票上第 1 条）', () => {
   it('手改 team.yaml 之后，下一条命令就是新值 —— 不必重启守护进程', async () => {
-    await runCli(['team', 'create', 'research', '--member', 'digger', '--quiet']);
+    await runCli(['team', 'create', 'fieldwork', '--member', 'digger', '--quiet']);
     assert.equal(
-      json<TeamJson>(await runCli(['team', 'show', 'research', '--json'])).members[0]!.vendor,
+      json<TeamJson>(await runCli(['team', 'show', 'fieldwork', '--json'])).members[0]!.vendor,
       'claude-code',
     );
 
     fs.writeFileSync(
-      path.join(teamsDir(), 'research', 'team.yaml'),
+      path.join(teamsDir(), 'fieldwork', 'team.yaml'),
       [
         'title: 我自己改的',
         'members:',
@@ -258,16 +264,16 @@ describe('文件为真相（票上第 1 条）', () => {
       'utf8',
     );
 
-    const after = json<TeamJson>(await runCli(['team', 'show', 'research', '--json']));
+    const after = json<TeamJson>(await runCli(['team', 'show', 'fieldwork', '--json']));
     assert.equal(after.title, '我自己改的');
     assert.equal(after.members[0]!.vendor, 'codex');
     assert.equal(after.members[0]!.model, 'gpt-5-codex');
   });
 
   it('手写的 repos.yaml 直接生效，路径不存在会被标出来但不算错', async () => {
-    await runCli(['team', 'create', 'research', '--member', 'digger', '--quiet']);
+    await runCli(['team', 'create', 'fieldwork', '--member', 'digger', '--quiet']);
     fs.writeFileSync(
-      path.join(teamsDir(), 'research', 'repos.yaml'),
+      path.join(teamsDir(), 'fieldwork', 'repos.yaml'),
       [
         'repos:',
         '  - name: app',
@@ -279,7 +285,7 @@ describe('文件为真相（票上第 1 条）', () => {
       'utf8',
     );
 
-    const shown = await runCli(['team', 'show', 'research', '--json']);
+    const shown = await runCli(['team', 'show', 'fieldwork', '--json']);
     const team = json<TeamJson>(shown);
     assert.deepEqual(
       team.repos.map((r) => [r.name, r.exists]),
@@ -289,14 +295,14 @@ describe('文件为真相（票上第 1 条）', () => {
       ],
     );
 
-    const human = await runCli(['team', 'show', 'research']);
+    const human = await runCli(['team', 'show', 'fieldwork']);
     assert.match(human.stdout, /这个路径此刻不存在/);
   });
 
   it('写坏了要当场知道：错误带文件名与行号，且这个团队进 broken 而不是消失', async () => {
-    await runCli(['team', 'create', 'research', '--member', 'digger', '--quiet']);
+    await runCli(['team', 'create', 'fieldwork', '--member', 'digger', '--quiet']);
     fs.writeFileSync(
-      path.join(teamsDir(), 'research', 'team.yaml'),
+      path.join(teamsDir(), 'fieldwork', 'team.yaml'),
       ['members:', '  - name: digger', '    role: worker', '    vender: codex'].join('\n'),
       'utf8',
     );
@@ -305,7 +311,7 @@ describe('文件为真相（票上第 1 条）', () => {
     assert.equal(listed.code, 0, '一个团队写坏了不该让整条 list 失败');
     const list = json<TeamListJson>(listed);
     assert.equal(list.broken.length, 1);
-    assert.equal(list.broken[0]!.name, 'research');
+    assert.equal(list.broken[0]!.name, 'fieldwork');
     assert.match(list.broken[0]!.message, /vender/);
     assert.match(list.broken[0]!.message, /vendor/);
 
@@ -316,9 +322,9 @@ describe('文件为真相（票上第 1 条）', () => {
   });
 
   it('YAML 写法超出子集时报错带行号，人能直接跳过去改', async () => {
-    await runCli(['team', 'create', 'research', '--member', 'digger', '--quiet']);
+    await runCli(['team', 'create', 'fieldwork', '--member', 'digger', '--quiet']);
     fs.writeFileSync(
-      path.join(teamsDir(), 'research', 'team.yaml'),
+      path.join(teamsDir(), 'fieldwork', 'team.yaml'),
       ['members:', '  - name: digger', '    role: worker', '    vendor: yes'].join('\n'),
       'utf8',
     );
@@ -346,11 +352,11 @@ describe('coagent team spawn：人这一侧的按模板实例化', () => {
   });
 
   it('按模板起一个 Agent，身份来自文件，团队归属落库', async () => {
-    // 注意别在这之前手工建出 teams/research —— `team create` 遇到已存在的目录会
+    // 注意别在这之前手工建出 teams/fieldwork —— `team create` 遇到已存在的目录会
     // 正确地拒绝（"团队目录里可能有你自己的内容，平台不覆盖它"）。
-    await runCli(['team', 'create', 'research', '--member', 'digger', '--vendor', 'codex', '--quiet']);
+    await runCli(['team', 'create', 'fieldwork', '--member', 'digger', '--vendor', 'codex', '--quiet']);
     fs.writeFileSync(
-      path.join(teamsDir(), 'research', 'prompts', 'digger.md'),
+      path.join(teamsDir(), 'fieldwork', 'prompts', 'digger.md'),
       '# 我是检索员，只信一手资料\n',
       'utf8',
     );
@@ -359,7 +365,7 @@ describe('coagent team spawn：人这一侧的按模板实例化', () => {
     const spawned = await runCli([
       'team',
       'spawn',
-      'research',
+      'fieldwork',
       'digger',
       '--cwd',
       dataRoot,
@@ -370,21 +376,21 @@ describe('coagent team spawn：人这一侧的按模板实例化', () => {
     const result = json<{ agent: { name: string; vendor: string; state: string }; promptFile: string }>(
       spawned,
     );
-    assert.equal(result.agent.name, 'research-digger');
+    assert.equal(result.agent.name, 'fieldwork-digger');
     assert.equal(result.agent.vendor, 'codex');
     assert.equal(result.agent.state, 'sleeping');
     assert.equal(result.promptFile, 'prompts/digger.md');
 
     // team show 里能看出这个成员位已经有人
-    const team = json<TeamJson>(await runCli(['team', 'show', 'research', '--json']));
+    const team = json<TeamJson>(await runCli(['team', 'show', 'fieldwork', '--json']));
     assert.equal(team.members[0]!.instances.length, 1);
-    assert.equal(team.members[0]!.instances[0]!.name, 'research-digger');
+    assert.equal(team.members[0]!.instances[0]!.name, 'fieldwork-digger');
 
     // agent list 里也看得到它，且带着团队归属
     const agents = json<{ agents: Array<{ name: string; teamId: string | null }> }>(
       await runCli(['agent', 'list', '--json']),
     );
-    assert.equal(agents.agents.find((a) => a.name === 'research-digger')!.teamId, 'research');
+    assert.equal(agents.agents.find((a) => a.name === 'fieldwork-digger')!.teamId, 'fieldwork');
   });
 
   it('内置模板的 leader 成员起得出来（06 号票解锁），第二个被挡住', async () => {
@@ -392,23 +398,23 @@ describe('coagent team spawn：人这一侧的按模板实例化', () => {
       'team',
       'spawn',
       'coding',
-      'leader',
+      'lead',
       '--cwd',
       dataRoot,
       '--no-start',
       '--json',
     ]);
     assert.equal(spawned.code, 0, spawned.stderr);
-    assert.equal(json<{ agent: { name: string } }>(spawned).agent.name, 'coding-leader');
+    assert.equal(json<{ agent: { name: string } }>(spawned).agent.name, 'coding-lead');
 
     // 一个团队只能有一个 Leader（SPEC §5）：换个名字也不行
     const second = await runCli([
       'team',
       'spawn',
       'coding',
-      'leader',
+      'lead',
       '--name',
-      'coding-leader-2',
+      'coding-lead-2',
       '--cwd',
       dataRoot,
       '--no-start',
