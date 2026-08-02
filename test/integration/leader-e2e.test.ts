@@ -43,7 +43,7 @@ let leaderStateFile: string;
  * 演示用的团队，**现建现用，全员 claude-code**（成员名带 `coagenthub-test-` 前缀所在的
  * 团队名，符合测试资源命名约定）。
  *
- * 刻意不用内置的 `coding` 模板：它的 `review` 成员是 `vendor: codex`
+ * 刻意不用内置的 `coding` 模板：它的 `reviewer` 成员是 `vendor: codex`
  * （teams/builtin.ts），而这个文件只假掉了 claude 那个二进制。照 mixed-team-e2e
  * 补一套 codex 环境变量当然能过沙箱那关，但接着就会去拉**真的** codex 进程烧真额度——
  * 而这个用例要验的是三层协调链路，不是厂商矩阵（那是 mixed-team-e2e 的事）。

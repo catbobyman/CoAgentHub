@@ -347,23 +347,97 @@ describe('团队目录校验：必须报错的（"写错了要知道"）', () =>
   });
 });
 
-describe('内置编码模板 v0 随包分发（票上第 6 条）', () => {
-  it('写出 coding 团队，读得进来，含 Leader + 开发 + review 三个成员', () => {
-    assert.deepEqual(ensureBuiltinTeams(root), [BUILTIN_CODING_TEAM]);
-    const team = loadTeamAsset(root, BUILTIN_CODING_TEAM);
+describe('内置三套模板随包分发（20 号票精修；SPEC §9.3）', () => {
+  it('写出 coding / research / writing 三套，读得进来，成员与身份提示词齐', () => {
+    assert.deepEqual(ensureBuiltinTeams(root), ['coding', 'research', 'writing']);
+
+    const coding = loadTeamAsset(root, BUILTIN_CODING_TEAM);
     assert.deepEqual(
-      team.members.map((m) => [m.name, m.role]),
+      coding.members.map((m) => [m.name, m.role, m.vendor]),
       [
-        ['leader', 'leader'],
-        ['dev', 'worker'],
-        ['review', 'worker'],
+        ['lead', 'leader', 'claude-code'],
+        ['dev', 'worker', 'claude-code'],
+        ['reviewer', 'worker', 'codex'], // 刻意跨厂商，见 builtin.ts 注释
       ],
     );
+
+    const research = loadTeamAsset(root, 'research');
+    assert.deepEqual(
+      research.members.map((m) => [m.name, m.role]),
+      [
+        ['lead', 'leader'],
+        ['searcher', 'worker'],
+        ['synthesizer', 'worker'],
+      ],
+    );
+
+    const writing = loadTeamAsset(root, 'writing');
+    assert.deepEqual(
+      writing.members.map((m) => [m.name, m.role]),
+      [
+        ['lead', 'leader'],
+        ['drafter', 'worker'],
+        ['editor', 'worker'],
+      ],
+    );
+
     // 身份层不能是空壳：三层裁剪的第二层就是这些文件
-    for (const member of team.members) {
-      assert.ok(member.identityPrompt.length > 80, `${member.name} 的身份提示词太短`);
-      assert.match(member.identityPrompt, /专长/);
+    for (const team of [coding, research, writing]) {
+      for (const member of team.members) {
+        assert.ok(member.identityPrompt.length > 80, `${team.name}/${member.name} 的身份提示词太短`);
+      }
     }
+  });
+
+  it('身份层零协议重复（20 号票改写硬规则 §二.1）：三套提示词都不提协议机制', () => {
+    ensureBuiltinTeams(root);
+    const { teams, broken } = loadAllTeamAssets(root);
+    assert.deepEqual(broken, []);
+    for (const team of teams) {
+      for (const member of team.members) {
+        assert.doesNotMatch(
+          member.identityPrompt,
+          /ack_task|submit_task|send_message|request_revision|result\.md/,
+          `${team.name}/${member.name} 的身份提示词重复了平台协议——协议层由内核无条件注入`,
+        );
+      }
+    }
+  });
+
+  it('编码模板的可选成员 ui：在 team.yaml 里是注释块，取消注释即启用', () => {
+    ensureBuiltinTeams(root);
+    const teamYaml = path.join(root, BUILTIN_CODING_TEAM, 'team.yaml');
+    const text = fs.readFileSync(teamYaml, 'utf8');
+    assert.match(text, /#   - name: ui/);
+    // 未启用时 ui 不在成员名单里，但身份提示词已随包备好
+    assert.equal(loadTeamAsset(root, BUILTIN_CODING_TEAM).members.length, 3);
+    assert.ok(fs.existsSync(path.join(root, BUILTIN_CODING_TEAM, 'prompts', 'ui.md')));
+
+    // 照注释的用法：把行首 "# " 去掉，ui 就是一个合法成员
+    const enabled = text
+      .split('\n')
+      .map((line) => (line.startsWith('#   - name: ui') || line.startsWith('#     ') ? line.slice(2) : line))
+      .join('\n');
+    fs.writeFileSync(teamYaml, enabled, 'utf8');
+    const team = loadTeamAsset(root, BUILTIN_CODING_TEAM);
+    assert.equal(team.members.length, 4);
+    const ui = team.members.find((m) => m.name === 'ui')!;
+    assert.equal(ui.role, 'worker');
+    assert.equal(ui.promptFile, 'prompts/ui.md');
+    assert.match(ui.identityPrompt, /界面工程师/);
+  });
+
+  it('编码模板带 repos.yaml 注释示例（不含真实路径）；研究/写作不带', () => {
+    ensureBuiltinTeams(root);
+    const coding = loadTeamAsset(root, BUILTIN_CODING_TEAM);
+    assert.ok(coding.files.reposYaml !== null, '编码模板该有 repos.yaml 示例');
+    assert.deepEqual(coding.repos, [], '出厂示例不该登记任何真实仓库');
+    const example = fs.readFileSync(coding.files.reposYaml!, 'utf8');
+    assert.match(example, /# /);
+    assert.doesNotMatch(example, /[A-Za-z]:[\\/]/, '示例里不该写死机器路径');
+
+    assert.equal(loadTeamAsset(root, 'research').files.reposYaml, null);
+    assert.equal(loadTeamAsset(root, 'writing').files.reposYaml, null);
   });
 
   it('幂等：第二次调用什么都不写', () => {
@@ -394,6 +468,6 @@ describe('内置编码模板 v0 随包分发（票上第 6 条）', () => {
     ensureBuiltinTeams(root);
     const { teams, broken } = loadAllTeamAssets(root);
     assert.deepEqual(broken, []);
-    assert.equal(teams.length, 1);
+    assert.equal(teams.length, 3);
   });
 });
