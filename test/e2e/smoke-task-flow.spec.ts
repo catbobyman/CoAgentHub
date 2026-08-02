@@ -56,7 +56,9 @@ test('CLI 建任务 → 旁听派单执行 → GUI 两步验收，全程无刷�
 
   // ---- 点进任务房间：TaskMetaBar 显示「待指派」 ----
   await treeNode.click();
-  await expect(page.getByText('待指派', { exact: true })).toBeVisible();
+  // 状态徽章收窄到 TaskMetaBar（aria-label 任务控制）：状态标签统一后检查器
+  // 状态区显示同一份文案，全页 getByText 会撞 strict mode 二义
+  await expect(page.getByLabel('任务控制').getByText('待指派', { exact: true })).toBeVisible();
 
   // ---- CLI 派单 → 假 Worker 被唤醒干活：发言与「待验收」相继出现在时间流 ----
   const assigned = await env.runCli(['task', 'assign', `task:${task.id}`, '--agent', 'e2e-worker', '--json']);
@@ -64,7 +66,7 @@ test('CLI 建任务 → 旁听派单执行 → GUI 两步验收，全程无刷�
 
   await expect(page.getByText('[worker] 已读需求，开始干活。')).toBeVisible({ timeout: 60_000 });
   // Worker submit → 需人工验收 → TaskMetaBar 徽章「待验收」+ 时间流验收卡
-  await expect(page.getByText('待验收', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByLabel('任务控制').getByText('待验收', { exact: true })).toBeVisible({ timeout: 60_000 });
   await expect(page.getByRole('button', { name: '通过验收' })).toBeVisible();
   await expect(page.getByRole('button', { name: '打回' })).toBeVisible();
 
@@ -76,7 +78,7 @@ test('CLI 建任务 → 旁听派单执行 → GUI 两步验收，全程无刷�
   await page.getByRole('button', { name: '通过验收' }).click();
 
   // ---- 内核事件回流：徽章转「已完成」（不做乐观更新，等 WS 刷新） ----
-  await expect(page.getByText('已完成', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByLabel('任务控制').getByText('已完成', { exact: true })).toBeVisible({ timeout: 60_000 });
 
   // ---- 全程零刷新：标记还在 ----
   const marker = await page.evaluate(
