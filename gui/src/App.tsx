@@ -1,28 +1,37 @@
 /**
- * 刻意最小的外壳占位：顶部一行 + 左树 / 主视图 / 检查器三栏空容器。
- * 真正的组件（左树、A 时间流、TaskMetaBar、检查器）由后续实现替换本文件。
- * 地基纪律在此示范：文案全走 t()，样式全走语义令牌（App.module.css）。
+ * 应用装配：ApiClient + TimelineHub（ws-manager）各一个单例，外壳消费。
+ *
+ * - 401 → 会话失效全屏态（内核 401 中文 message 原样直显，里面已指路 coagent gui）；
+ * - WS 生命周期跟随 App：mount 时 start，unmount 时 dispose（StrictMode 的
+ *   mount→cleanup→mount 由 start/dispose 幂等配对吸收）。
  */
-import { useT } from './i18n';
-import styles from './App.module.css';
+import { useEffect, useRef, useState } from 'react';
+import type { ApiClient } from './api/contract.js';
+import { createApiClient } from './api/client.js';
+import { createWsManager, type WsManager } from './api/ws-manager.js';
+import { SessionExpired } from './shell/SessionExpired.js';
+import { Shell } from './shell/Shell.js';
 
 export function App() {
-  const t = useT();
-  return (
-    <div className={styles.shell}>
-      <header className={styles.topbar}>
-        <h1 className={styles.title}>{t('app.title')}</h1>
-        <span className={styles.subtitle}>{t('shell.topbar.subtitle')}</span>
-      </header>
-      <nav className={styles.tree} aria-label={t('shell.tree.label')}>
-        <p className={styles.placeholder}>{t('shell.tree.placeholder')}</p>
-      </nav>
-      <main className={styles.main} aria-label={t('shell.main.label')}>
-        <p className={styles.placeholder}>{t('shell.main.placeholder')}</p>
-      </main>
-      <aside className={styles.inspector} aria-label={t('shell.inspector.label')}>
-        <p className={styles.placeholder}>{t('shell.inspector.placeholder')}</p>
-      </aside>
-    </div>
-  );
+  const [sessionMessage, setSessionMessage] = useState<string | null>(null);
+
+  const apiRef = useRef<ApiClient | null>(null);
+  apiRef.current ??= createApiClient({
+    onUnauthorized: (error) => setSessionMessage(error.message),
+  });
+
+  const hubRef = useRef<WsManager | null>(null);
+  hubRef.current ??= createWsManager();
+
+  useEffect(() => {
+    const hub = hubRef.current;
+    if (hub === null) return;
+    hub.start();
+    return () => hub.dispose();
+  }, []);
+
+  if (sessionMessage !== null) {
+    return <SessionExpired message={sessionMessage} />;
+  }
+  return <Shell api={apiRef.current} hub={hubRef.current} />;
 }

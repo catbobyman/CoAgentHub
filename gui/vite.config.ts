@@ -26,6 +26,9 @@ export default defineConfig({
     proxy: {
       '/api': { target: KERNEL_DEV_TARGET },
       '/ws': { target: KERNEL_DEV_TARGET, ws: true },
+      // /auth 也要走代理：开发期 Set-Cookie 必须落在 Vite origin 上，
+      // 否则后续经代理的 /api、/ws 请求不会带凭据（16 号票记过账的缺口）。
+      '/auth': { target: KERNEL_DEV_TARGET },
     },
   },
 });

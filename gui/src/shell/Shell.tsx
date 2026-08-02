@@ -1,0 +1,121 @@
+/**
+ * 三栏固定外壳（SPEC §12.1）：左树 / 主视图 / 可折叠检查器。
+ *
+ * - selectedObject 是唯一路由状态，hash 是它的持久化投影（刷新回位）；
+ * - 首启动默认选中 Workspace 根（主视图 = 工作台占位，17 号票）；
+ * - 连接横幅挂在上下文栏下方（reconnecting / 补收计数）；
+ * - 检查器内容本波是占位，折叠开关归外壳（介入原语不放这儿——它可被隐藏）。
+ */
+import { useEffect, useMemo, useState } from 'react';
+import type { ApiClient, TimelineHub } from '../api/contract.js';
+import { useT } from '../i18n/index.js';
+import { ConnectionBanner } from './ConnectionBanner.js';
+import { MainView } from './MainView.js';
+import { Sidebar } from './Sidebar.js';
+import { decodeHash, encodeHash, sameSelection, type SelectedObject } from './routing.js';
+import { useShellData } from './useShellData.js';
+import styles from './shell.module.css';
+
+export interface ShellProps {
+  api: ApiClient;
+  hub: TimelineHub;
+}
+
+export function Shell(props: ShellProps) {
+  const t = useT();
+  const data = useShellData(props.api, props.hub);
+  const [selected, setSelected] = useState<SelectedObject>(
+    () => decodeHash(location.hash) ?? { kind: 'workspace' },
+  );
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+
+  // 地址栏 hash → 选中态（手改地址/前进后退）
+  useEffect(() => {
+    const onHashChange = (): void => {
+      const decoded = decodeHash(location.hash);
+      if (decoded !== null) {
+        setSelected((prev) => (sameSelection(prev, decoded) ? prev : decoded));
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  const select = (next: SelectedObject): void => {
+    setSelected((prev) => (sameSelection(prev, next) ? prev : next));
+    const hash = encodeHash(next);
+    if (location.hash !== hash) {
+      history.replaceState(null, '', hash);
+    }
+  };
+
+  // 上下文栏标题：树数据里能找到名字就用名字，找不到用 id/名称本体兜底
+  const contextTitle = useMemo(() => {
+    switch (selected.kind) {
+      case 'workspace':
+        return t('shell.workspace.title');
+      case 'inbox':
+        return t('shell.context.inbox');
+      case 'settings':
+        return t('shell.context.settings');
+      case 'library':
+        return t('shell.context.library', { section: selected.section });
+      case 'project':
+        return data.sources.projects.find((p) => p.id === selected.id)?.name ?? selected.id;
+      case 'task':
+        return data.sources.tasks.find((task) => task.id === selected.id)?.title ?? selected.id;
+      case 'conversation':
+        return (
+          data.sources.conversations.find((c) => c.id === selected.id)?.title ?? selected.id
+        );
+      case 'team':
+        return selected.name;
+    }
+  }, [selected, data.sources, t]);
+
+  return (
+    <div className={styles.shell}>
+      <Sidebar
+        tree={data.tree}
+        loading={data.loading}
+        loadError={data.loadError}
+        selected={selected}
+        onSelect={select}
+        kernel={data.kernel}
+        api={props.api}
+        refreshKernel={data.refreshKernel}
+      />
+      <div className={styles.stage}>
+        <header className={styles.contextbar}>
+          <h1 className={styles.contextTitle}>
+            {contextTitle}
+            <span className={styles.contextSubtitle}>{t('shell.topbar.subtitle')}</span>
+          </h1>
+          <button
+            type="button"
+            className={styles.iconButton}
+            aria-pressed={inspectorOpen}
+            onClick={() => setInspectorOpen((open) => !open)}
+          >
+            {inspectorOpen ? t('shell.inspector.collapse') : t('shell.inspector.expand')}
+          </button>
+        </header>
+        <ConnectionBanner hub={props.hub} />
+        <div
+          className={
+            inspectorOpen ? styles.stageBody : `${styles.stageBody} ${styles.stageBodyNoInspector}`
+          }
+        >
+          <main className={styles.main} aria-label={t('shell.main.label')}>
+            <MainView selected={selected} api={props.api} hub={props.hub} onSelect={select} />
+          </main>
+          {inspectorOpen ? (
+            <aside className={styles.inspector} aria-label={t('shell.inspector.label')}>
+              <p className={styles.placeholderBody}>{t('shell.inspector.placeholder')}</p>
+            </aside>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
