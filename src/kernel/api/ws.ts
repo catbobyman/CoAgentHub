@@ -150,6 +150,12 @@ export class WsHub {
         method: req.method ?? 'GET',
         path: req.url ?? '',
         authorization: req.headers.authorization,
+        // GUI 会话 cookie（16 号票）：浏览器的 new WebSocket() 加不了 Authorization，
+        // cookie 是它唯一的载体。三个字段必须与 REST 中间件喂的完全一致，
+        // 否则同一份 cookie 在 XHR 通、在 WS 不通（或反过来）。
+        cookie: req.headers.cookie,
+        host: req.headers.host,
+        origin: req.headers.origin,
       },
       this.options.auth,
     );

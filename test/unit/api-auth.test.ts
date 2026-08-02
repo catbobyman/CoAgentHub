@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AUTH_EXEMPTIONS,
+  GUI_SESSION_COOKIE,
+  deriveGuiSessionToken,
   findAuthExemption,
   judgeKernelAuth,
   normalizeRequestPath,
@@ -26,7 +28,14 @@ const CREDENTIAL: KernelCredential = {
 /** 一个 Agent 的 mcp token：它在 /mcp 那条路上是身份，在 REST 上一文不值。 */
 const AGENT_MCP_TOKEN = 'mcp-token-of-some-worker-BBBBBBBBBBBBBBBBBB';
 
-type Presentation = 'none' | 'correct' | 'wrong' | 'malformed' | 'agent-mcp-token';
+type Presentation =
+  | 'none'
+  | 'correct'
+  | 'wrong'
+  | 'malformed'
+  | 'agent-mcp-token'
+  | 'gui-cookie-valid'
+  | 'gui-cookie-wrong';
 
 const HEADERS: Record<Presentation, string | undefined> = {
   none: undefined,
@@ -34,6 +43,20 @@ const HEADERS: Record<Presentation, string | undefined> = {
   wrong: 'Bearer this-is-not-the-kernel-token-zzzzzzzzzzz',
   malformed: `Basic ${Buffer.from('user:pass').toString('base64')}`,
   'agent-mcp-token': `Bearer ${AGENT_MCP_TOKEN}`,
+  // cookie 载体不走 Authorization 头（16 号票：浏览器发不出自定义头）
+  'gui-cookie-valid': undefined,
+  'gui-cookie-wrong': undefined,
+};
+
+/** GUI 会话 cookie（16 号票）：浏览器三条通道（HTML/XHR/WS）都靠它过鉴权。 */
+const COOKIES: Record<Presentation, string | undefined> = {
+  none: undefined,
+  correct: undefined,
+  wrong: undefined,
+  malformed: undefined,
+  'agent-mcp-token': undefined,
+  'gui-cookie-valid': `${GUI_SESSION_COOKIE}=${deriveGuiSessionToken(CREDENTIAL.token)}`,
+  'gui-cookie-wrong': `${GUI_SESSION_COOKIE}=not-the-derived-session-token-yyyyyyyyyy`,
 };
 
 /** 判决压成一个短字符串，方便整表比对时一眼看出哪一格错了。 */
@@ -48,6 +71,10 @@ const PROTECTED_BY_PRESENTATION: Record<Presentation, string> = {
   wrong: 'denied:token_mismatch',
   malformed: 'denied:token_malformed',
   'agent-mcp-token': 'denied:token_mismatch',
+  // 16 号票：合法 GUI 会话 cookie 与 Bearer 同权；值不对必须拒，且给一个
+  // 区别于 Bearer 三档的 reason——浏览器侧的自诊断指路是 coagent gui，不是令牌文件
+  'gui-cookie-valid': 'allowed',
+  'gui-cookie-wrong': 'denied:gui_session_mismatch',
 };
 
 const ALWAYS_EXEMPT_MCP: Record<Presentation, string> = {
@@ -56,6 +83,8 @@ const ALWAYS_EXEMPT_MCP: Record<Presentation, string> = {
   wrong: 'exempt:mcp-per-agent-token',
   malformed: 'exempt:mcp-per-agent-token',
   'agent-mcp-token': 'exempt:mcp-per-agent-token',
+  'gui-cookie-valid': 'exempt:mcp-per-agent-token',
+  'gui-cookie-wrong': 'exempt:mcp-per-agent-token',
 };
 
 const ALWAYS_EXEMPT_HEALTH: Record<Presentation, string> = {
@@ -64,6 +93,8 @@ const ALWAYS_EXEMPT_HEALTH: Record<Presentation, string> = {
   wrong: 'exempt:health-liveness',
   malformed: 'exempt:health-liveness',
   'agent-mcp-token': 'exempt:health-liveness',
+  'gui-cookie-valid': 'exempt:health-liveness',
+  'gui-cookie-wrong': 'exempt:health-liveness',
 };
 
 /**
@@ -136,7 +167,15 @@ describe('judgeKernelAuth：判决表（笛卡尔积）', () => {
     for (const presentation of Object.keys(HEADERS) as Presentation[]) {
       it(`${row.method} ${row.path}（${row.label}）+ ${presentation} → ${row.expected[presentation]}`, () => {
         const verdict = judgeKernelAuth(
-          { method: row.method, path: row.path, authorization: HEADERS[presentation] },
+          {
+            method: row.method,
+            path: row.path,
+            authorization: HEADERS[presentation],
+            cookie: COOKIES[presentation],
+            // cookie 载体要求 Host 是 localhost 族；Bearer 载体不看它（curl 也带 Host，
+            // 但那一路的信任来自令牌本身）。表里统一给本机 Host，专项另测。
+            host: '127.0.0.1:7317',
+          },
           CREDENTIAL,
         );
         assert.equal(verdictLabel(verdict), row.expected[presentation]);
@@ -308,5 +347,127 @@ describe('拒绝文案：必须能自诊断', () => {
     ]) {
       assert.notEqual(verdictLabel(deny(header)), 'allowed', header);
     }
+  });
+});
+
+describe('GUI 会话 cookie 载体（16 号票）', () => {
+  const validCookie = `${GUI_SESSION_COOKIE}=${deriveGuiSessionToken(CREDENTIAL.token)}`;
+
+  /** cookie 载体的一次判定；未给的字段取浏览器场景的默认值。 */
+  const judge = (
+    overrides: Partial<{
+      authorization: string | undefined;
+      cookie: string | undefined;
+      host: string | undefined;
+      origin: string | undefined;
+    }> = {},
+  ): AuthVerdict =>
+    judgeKernelAuth(
+      {
+        method: 'GET',
+        path: '/api/tasks',
+        authorization: undefined,
+        cookie: validCookie,
+        host: '127.0.0.1:7317',
+        ...overrides,
+      },
+      CREDENTIAL,
+    );
+
+  describe('派生本身', () => {
+    it('确定性：同一 kernel token 每次派生同一个会话值（守护重启不掉登录）', () => {
+      assert.equal(deriveGuiSessionToken(CREDENTIAL.token), deriveGuiSessionToken(CREDENTIAL.token));
+    });
+
+    it('换 kernel token 派生值跟着换（轮换令牌 = 一并轮换 GUI 会话）', () => {
+      assert.notEqual(
+        deriveGuiSessionToken(CREDENTIAL.token),
+        deriveGuiSessionToken('rotated-kernel-token-CCCCCCCCCCCCCCCCCCCCCC'),
+      );
+    });
+
+    it('派生值不等于也不包含 kernel token：cookie 泄露不直接等于令牌泄露', () => {
+      const derived = deriveGuiSessionToken(CREDENTIAL.token);
+      assert.notEqual(derived, CREDENTIAL.token);
+      assert.ok(!derived.includes(CREDENTIAL.token));
+      assert.ok(!CREDENTIAL.token.includes(derived));
+    });
+
+    it('拿派生值当 Bearer 打不进来：两种载体不许互换（cookie 只在 Cookie 头里作数）', () => {
+      const verdict = judge({
+        authorization: `Bearer ${deriveGuiSessionToken(CREDENTIAL.token)}`,
+        cookie: undefined,
+      });
+      assert.equal(verdictLabel(verdict), 'denied:token_mismatch');
+    });
+  });
+
+  describe('判定', () => {
+    it('合法 cookie + 本机 Host → 放行，via=cookie（与 Bearer 的 via=credential 区分）', () => {
+      const verdict = judge();
+      assert.equal(verdict.allowed, true);
+      assert.equal(verdict.via, 'cookie');
+    });
+
+    it('cookie 混在一串别的 cookie 里照样认（浏览器不会只发我们这一条）', () => {
+      const verdict = judge({ cookie: `foo=bar; ${validCookie}; baz=qux` });
+      assert.equal(verdict.allowed, true);
+    });
+
+    it('Authorization 头在场时 Bearer 优先，cookie 不参与——坏 Bearer 不许靠好 cookie 兜底', () => {
+      // 否则"带着错令牌的脚本恰好在有 cookie 的环境里跑通了"，症状离根因极远
+      const verdict = judge({ authorization: 'Bearer wrong-token-zzzzzzzzzzzzzzzzzzzzzzzz' });
+      assert.equal(verdictLabel(verdict), 'denied:token_mismatch');
+    });
+
+    it('cookie 值不对 → gui_session_mismatch，文案指路 coagent gui（不是令牌文件）', () => {
+      const verdict = judge({ cookie: `${GUI_SESSION_COOKIE}=stale-or-forged-value` });
+      assert.equal(verdictLabel(verdict), 'denied:gui_session_mismatch');
+      assert.match(verdict.error!.message, /coagent gui/);
+      assert.match(verdict.error!.message, /轮换|重装|过期/);
+    });
+
+    it('两个头都没有 → 仍是 token_missing（cookie 载体不改变既有档位）', () => {
+      const verdict = judge({ cookie: undefined });
+      assert.equal(verdictLabel(verdict), 'denied:token_missing');
+    });
+  });
+
+  describe('Host/Origin 执法（防 DNS rebinding / 跨站，只作用于 cookie 载体）', () => {
+    it('Host 不是 localhost 族 → 拒（evil.com 解析到 127.0.0.1 的那条路）', () => {
+      for (const host of ['evil.com', 'evil.com:7317', 'coagenthub.evil.com:80']) {
+        const verdict = judge({ host });
+        assert.equal(verdictLabel(verdict), 'denied:gui_origin_forbidden', `Host=${host}`);
+      }
+    });
+
+    it('本机 Host 的各种写法都认', () => {
+      for (const host of ['127.0.0.1:7317', 'localhost:7317', 'localhost', '[::1]:7317']) {
+        assert.equal(judge({ host }).allowed, true, `Host=${host}`);
+      }
+    });
+
+    it('Origin 在场且不是本机 → 拒（跨站页面对 localhost 的请求）', () => {
+      for (const origin of ['https://evil.com', 'http://evil.com:7317', 'null']) {
+        const verdict = judge({ origin });
+        assert.equal(verdictLabel(verdict), 'denied:gui_origin_forbidden', `Origin=${origin}`);
+      }
+    });
+
+    it('Origin 是本机（任意端口）或缺席 → 不拦（同源 GET 常不带 Origin）', () => {
+      for (const origin of [undefined, 'http://127.0.0.1:7317', 'http://localhost:5173']) {
+        assert.equal(judge({ origin }).allowed, true, `Origin=${String(origin)}`);
+      }
+    });
+
+    it('Bearer 载体不受 Host/Origin 限制（curl 的信任来自令牌本身）', () => {
+      const verdict = judge({
+        authorization: `Bearer ${CREDENTIAL.token}`,
+        cookie: undefined,
+        host: 'evil.com',
+        origin: 'https://evil.com',
+      });
+      assert.equal(verdict.allowed, true);
+    });
   });
 });
