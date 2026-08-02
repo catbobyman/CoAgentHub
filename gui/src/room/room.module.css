@@ -1,0 +1,563 @@
+/*
+ * 任务房间（A 时间流）的样式：布局照原型的 元信息条 / 时间流 / composer 三行，
+ * 颜色/圆角/阴影一律引用语义令牌（--cah-*），无裸值（gui-conventions 执法）。
+ */
+
+.room {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--cah-surface);
+  color: var(--cah-text);
+  font-family: var(--cah-font-sans);
+}
+
+/* ---- TaskMetaBar：常驻，不随时间流滚动 ---- */
+
+.metaBar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--cah-line);
+  background: var(--cah-surface-raised);
+  font-size: 13px;
+}
+
+.metaBarId {
+  color: var(--cah-text-faint);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+}
+
+.metaBarAssignee {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--cah-text-muted);
+}
+
+.metaBarAssignee strong {
+  color: var(--cah-text);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.metaBarActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  position: relative;
+}
+
+.metaBarNotice {
+  width: 100%;
+  padding: 6px 24px;
+  border-bottom: 1px solid var(--cah-line);
+  background: var(--cah-accent-soft);
+  color: var(--cah-text-muted);
+  font-size: 12px;
+}
+
+.metaBarError {
+  width: 100%;
+  padding: 6px 24px;
+  border-bottom: 1px solid var(--cah-line);
+  background: var(--cah-danger-soft);
+  color: var(--cah-danger);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+/* ---- 徽章与状态 ---- */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-pill);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.badgeOk {
+  border-color: var(--cah-ok);
+  background: var(--cah-ok-soft);
+  color: var(--cah-ok);
+}
+
+.badgeWarn {
+  border-color: var(--cah-warn);
+  background: var(--cah-warn-soft);
+  color: var(--cah-warn);
+}
+
+.badgeDanger {
+  border-color: var(--cah-danger);
+  background: var(--cah-danger-soft);
+  color: var(--cah-danger);
+}
+
+.badgeAccent {
+  border-color: var(--cah-accent);
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+}
+
+/* ---- 按钮 ---- */
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: 1px solid var(--cah-line-input);
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-raised);
+  color: var(--cah-text);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.button:hover:enabled {
+  background: var(--cah-surface-hover);
+}
+
+.button:disabled {
+  color: var(--cah-text-faint);
+  cursor: not-allowed;
+}
+
+.buttonPrimary {
+  border-color: var(--cah-emphasis);
+  background: var(--cah-emphasis);
+  color: var(--cah-on-emphasis);
+}
+
+.buttonPrimary:hover:enabled {
+  background: var(--cah-emphasis);
+  opacity: 0.9;
+}
+
+.buttonDanger {
+  border-color: var(--cah-danger);
+  color: var(--cah-danger);
+}
+
+.buttonDanger:hover:enabled {
+  background: var(--cah-danger-soft);
+}
+
+/* ---- 下拉菜单（TaskMetaBar 的 […]） ---- */
+
+.menuWrap {
+  position: relative;
+}
+
+.menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  min-width: 200px;
+  display: grid;
+  padding: 5px;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-raised);
+  box-shadow: var(--cah-shadow-float);
+}
+
+.menuItem {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: var(--cah-radius-xs);
+  background: transparent;
+  color: var(--cah-danger);
+  font-size: 12.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.menuItem:hover {
+  background: var(--cah-surface-hover);
+}
+
+.menuItem small {
+  color: var(--cah-text-faint);
+  font-size: 11px;
+}
+
+/* ---- 行内对话框（改派 / 撤单 / 急停确认） ---- */
+
+.dialog {
+  width: 100%;
+  display: grid;
+  gap: 8px;
+  padding: 10px 24px 12px;
+  border-bottom: 1px solid var(--cah-line);
+  background: var(--cah-surface-soft);
+  font-size: 13px;
+}
+
+.dialogTitle {
+  font-weight: 600;
+}
+
+.dialogHint {
+  color: var(--cah-warn);
+  font-size: 12px;
+}
+
+.dialogRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.select,
+.textInput {
+  padding: 4px 8px;
+  border: 1px solid var(--cah-line-input);
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-input);
+  color: var(--cah-text);
+  font-size: 13px;
+  font-family: inherit;
+}
+
+/* ---- result.md 预览 ---- */
+
+.resultBox {
+  margin: 10px 24px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-raised);
+  font-size: 13px;
+}
+
+.resultTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+/* ---- 时间流 ---- */
+
+.scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px 12px;
+}
+
+.timeline {
+  position: relative;
+  display: grid;
+}
+
+.empty {
+  color: var(--cah-text-faint);
+  font-size: 13px;
+  padding: 18px 0;
+}
+
+.backfillPill {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  justify-self: center;
+  padding: 2px 10px;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-pill);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text-muted);
+  font-size: 12px;
+}
+
+.jumpLatest {
+  position: sticky;
+  bottom: 6px;
+  z-index: 5;
+  justify-self: center;
+  padding: 3px 12px;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-pill);
+  background: var(--cah-surface-raised);
+  color: var(--cah-accent);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  box-shadow: var(--cah-shadow-float);
+}
+
+/* ---- 事件卡 ---- */
+
+.event {
+  position: relative;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 10px;
+  padding: 10px 0;
+}
+
+.eventDot {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-xs);
+  background: var(--cah-surface-raised);
+  color: var(--cah-text-muted);
+  font-size: 11px;
+  z-index: 1;
+}
+
+.event:not(:last-child) .eventDot::after {
+  content: '';
+  position: absolute;
+  width: 1px;
+  height: calc(100% - 24px);
+  margin-top: 24px;
+  background: var(--cah-line);
+}
+
+.toneOk {
+  border-color: var(--cah-ok);
+  background: var(--cah-ok-soft);
+  color: var(--cah-ok);
+}
+
+.toneWarn {
+  border-color: var(--cah-warn);
+  background: var(--cah-warn-soft);
+  color: var(--cah-warn);
+}
+
+.toneDanger {
+  border-color: var(--cah-danger);
+  background: var(--cah-danger-soft);
+  color: var(--cah-danger);
+}
+
+.toneAccent {
+  border-color: var(--cah-accent);
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+}
+
+.toneHuman {
+  background: var(--cah-surface-soft);
+  color: var(--cah-text);
+}
+
+.eventBody {
+  min-width: 0;
+  padding-top: 2px;
+  font-size: 13.5px;
+}
+
+.eventTitle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-weight: 600;
+}
+
+.eventMeta {
+  margin-top: 3px;
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.bubble {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-raised);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bubbleDanger {
+  border-color: var(--cah-danger);
+  background: var(--cah-danger-soft);
+}
+
+.bubbleMuted {
+  color: var(--cah-text-muted);
+  font-style: italic;
+}
+
+.pre {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.detailLine {
+  margin-top: 5px;
+  color: var(--cah-text-muted);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cardActions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-top: 9px;
+}
+
+.inlineForm {
+  display: grid;
+  gap: 7px;
+  margin-top: 9px;
+}
+
+.checkboxRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--cah-text-muted);
+  font-size: 12.5px;
+}
+
+.errorLine {
+  margin-top: 6px;
+  color: var(--cah-danger);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+}
+
+.noticeLine {
+  margin-top: 6px;
+  color: var(--cah-text-muted);
+  font-size: 12.5px;
+}
+
+/* ---- composer ---- */
+
+.composerShell {
+  padding: 10px 24px 14px;
+  border-top: 1px solid var(--cah-line);
+  background: var(--cah-surface);
+}
+
+.composer {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--cah-line-input);
+  border-radius: var(--cah-radius-xl);
+  background: var(--cah-surface-input);
+}
+
+.composerTextarea {
+  width: 100%;
+  min-height: 56px;
+  resize: vertical;
+  border: 0;
+  background: transparent;
+  color: var(--cah-text);
+  font-size: 13.5px;
+  font-family: inherit;
+  outline: none;
+}
+
+.composerTextarea:disabled {
+  color: var(--cah-text-faint);
+}
+
+.composerRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.composerHint {
+  color: var(--cah-text-faint);
+  font-size: 12px;
+}
+
+.composerSpacer {
+  flex: 1;
+}
+
+.modeGroup {
+  display: inline-flex;
+  gap: 0;
+  border: 1px solid var(--cah-line-input);
+  border-radius: var(--cah-radius-pill);
+  overflow: hidden;
+}
+
+.modeButton {
+  padding: 3px 10px;
+  border: 0;
+  background: var(--cah-surface-raised);
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.modeButton[aria-checked='true'] {
+  background: var(--cah-emphasis);
+  color: var(--cah-on-emphasis);
+}
+
+.modeButton:disabled {
+  color: var(--cah-text-faint);
+  cursor: not-allowed;
+}
+
+.receipt {
+  display: grid;
+  gap: 3px;
+  margin-top: 8px;
+  padding: 8px 11px;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text-muted);
+  font-size: 12.5px;
+}
+
+.receiptBad {
+  color: var(--cah-danger);
+}
