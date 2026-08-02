@@ -347,23 +347,167 @@ describe('团队目录校验：必须报错的（"写错了要知道"）', () =>
   });
 });
 
-describe('内置编码模板 v0 随包分发（票上第 6 条）', () => {
-  it('写出 coding 团队，读得进来，含 Leader + 开发 + review 三个成员', () => {
-    assert.deepEqual(ensureBuiltinTeams(root), [BUILTIN_CODING_TEAM]);
-    const team = loadTeamAsset(root, BUILTIN_CODING_TEAM);
+describe('内置三套模板随包分发（20 号票精修；SPEC §9.3）', () => {
+  it('写出 coding / research / writing 三套，读得进来，成员与身份提示词齐', () => {
+    assert.deepEqual(ensureBuiltinTeams(root), ['coding', 'research', 'writing']);
+
+    const coding = loadTeamAsset(root, BUILTIN_CODING_TEAM);
     assert.deepEqual(
-      team.members.map((m) => [m.name, m.role]),
+      coding.members.map((m) => [m.name, m.role, m.vendor]),
       [
-        ['leader', 'leader'],
-        ['dev', 'worker'],
-        ['review', 'worker'],
+        ['lead', 'leader', 'claude-code'],
+        ['dev', 'worker', 'claude-code'],
+        ['reviewer', 'worker', 'codex'], // 刻意跨厂商，见 builtin.ts 注释
       ],
     );
+
+    const research = loadTeamAsset(root, 'research');
+    assert.deepEqual(
+      research.members.map((m) => [m.name, m.role]),
+      [
+        ['lead', 'leader'],
+        ['searcher', 'worker'],
+        ['synthesizer', 'worker'],
+      ],
+    );
+
+    const writing = loadTeamAsset(root, 'writing');
+    assert.deepEqual(
+      writing.members.map((m) => [m.name, m.role]),
+      [
+        ['lead', 'leader'],
+        ['drafter', 'worker'],
+        ['editor', 'worker'],
+      ],
+    );
+
     // 身份层不能是空壳：三层裁剪的第二层就是这些文件
-    for (const member of team.members) {
-      assert.ok(member.identityPrompt.length > 80, `${member.name} 的身份提示词太短`);
-      assert.match(member.identityPrompt, /专长/);
+    for (const team of [coding, research, writing]) {
+      for (const member of team.members) {
+        assert.ok(member.identityPrompt.length > 80, `${team.name}/${member.name} 的身份提示词太短`);
+      }
     }
+  });
+
+  it('身份层零协议重复（20 号票改写硬规则 §二.1）：prompts/ 全盘扫描，孤儿文件也算', () => {
+    ensureBuiltinTeams(root);
+    const { teams, broken } = loadAllTeamAssets(root);
+    assert.deepEqual(broken, []);
+
+    // 协议机制由内核无条件注入（prompts/protocol.ts），身份层再写一遍只会两处真相
+    // 漂移。扫的是**盘上 prompts/ 目录的全部 .md 文件**，不只成员名单指到的——
+    // 编码模板的 ui.md 是注释掉的可选成员，照样不许藏协议词。
+    const forbidden =
+      /ack_task|submit_task|send_message|request_revision|result\.md|accept_result|delegate_task|plan\.md|progress\/|deliverables|workspace\/|worktree\.md/;
+
+    // 白名单：刻意保留的"指路句"——告诉成员工作区/坐标在哪，不复述协议机制本身。
+    // 每条钉到具体文件的具体行（按行片段匹配），且每条都必须真的命中一行：
+    // 提示词改写后白名单烂在原地，就等于给日后的协议复述开了隐形豁免口。
+    const whitelist: Array<{ file: string; line: string; why: string }> = [
+      {
+        file: 'coding/prompts/reviewer.md',
+        line: '任务目录的 worktree.md 里写着',
+        why: '指路评审坐标去哪读（平台协议划定的投影），不是重复协议机制',
+      },
+      {
+        file: 'research/prompts/searcher.md',
+        line: '工作区是任务目录的 workspace/（平台协议划定的非编码工作区）',
+        why: '指路非编码工作区在哪，明确归责"平台协议划定"',
+      },
+      {
+        file: 'research/prompts/searcher.md',
+        line: '最终检索报告进 deliverables/',
+        why: '上一句指路句的延续行：产出落点',
+      },
+      {
+        file: 'research/prompts/synthesizer.md',
+        line: '工作区是任务目录的 workspace/；综合报告进 deliverables/',
+        why: '与 searcher 同款指路句',
+      },
+      {
+        file: 'writing/prompts/drafter.md',
+        line: '工作区是任务目录的 workspace/：提纲与素材笔记放那里，成稿进 deliverables/',
+        why: '与 searcher 同款指路句',
+      },
+    ];
+    const whitelistUsed = new Set<number>();
+
+    const violations: string[] = [];
+    for (const team of teams) {
+      const promptsDir = path.join(root, team.name, 'prompts');
+      if (!fs.existsSync(promptsDir)) continue;
+      const stack = [promptsDir];
+      while (stack.length > 0) {
+        const dir = stack.pop()!;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            stack.push(full);
+            continue;
+          }
+          if (!entry.name.endsWith('.md')) continue;
+          const rel = `${team.name}/prompts/${path.relative(promptsDir, full).replace(/\\/g, '/')}`;
+          fs.readFileSync(full, 'utf8')
+            .split('\n')
+            .forEach((line, index) => {
+              if (!forbidden.test(line)) return;
+              const hit = whitelist.findIndex(
+                (w, i) => !whitelistUsed.has(i) && w.file === rel && line.includes(w.line),
+              );
+              if (hit >= 0) {
+                whitelistUsed.add(hit);
+                return;
+              }
+              violations.push(`${rel}:${index + 1}: ${line.trim()}`);
+            });
+        }
+      }
+    }
+    assert.deepEqual(
+      violations,
+      [],
+      '身份提示词重复了平台协议——协议层由内核无条件注入；刻意保留的指路句须逐条登记进白名单',
+    );
+    const stale = whitelist
+      .filter((_, i) => !whitelistUsed.has(i))
+      .map((w) => `${w.file} ⊏ ${w.line}（${w.why}）`);
+    assert.deepEqual(stale, [], '白名单条目没命中任何行——提示词改了就连白名单一起改，不许留隐形豁免');
+  });
+
+  it('编码模板的可选成员 ui：在 team.yaml 里是注释块，取消注释即启用', () => {
+    ensureBuiltinTeams(root);
+    const teamYaml = path.join(root, BUILTIN_CODING_TEAM, 'team.yaml');
+    const text = fs.readFileSync(teamYaml, 'utf8');
+    assert.match(text, /#   - name: ui/);
+    // 未启用时 ui 不在成员名单里，但身份提示词已随包备好
+    assert.equal(loadTeamAsset(root, BUILTIN_CODING_TEAM).members.length, 3);
+    assert.ok(fs.existsSync(path.join(root, BUILTIN_CODING_TEAM, 'prompts', 'ui.md')));
+
+    // 照注释的用法：把行首 "# " 去掉，ui 就是一个合法成员
+    const enabled = text
+      .split('\n')
+      .map((line) => (line.startsWith('#   - name: ui') || line.startsWith('#     ') ? line.slice(2) : line))
+      .join('\n');
+    fs.writeFileSync(teamYaml, enabled, 'utf8');
+    const team = loadTeamAsset(root, BUILTIN_CODING_TEAM);
+    assert.equal(team.members.length, 4);
+    const ui = team.members.find((m) => m.name === 'ui')!;
+    assert.equal(ui.role, 'worker');
+    assert.equal(ui.promptFile, 'prompts/ui.md');
+    assert.match(ui.identityPrompt, /界面工程师/);
+  });
+
+  it('编码模板带 repos.yaml 注释示例（不含真实路径）；研究/写作不带', () => {
+    ensureBuiltinTeams(root);
+    const coding = loadTeamAsset(root, BUILTIN_CODING_TEAM);
+    assert.ok(coding.files.reposYaml !== null, '编码模板该有 repos.yaml 示例');
+    assert.deepEqual(coding.repos, [], '出厂示例不该登记任何真实仓库');
+    const example = fs.readFileSync(coding.files.reposYaml!, 'utf8');
+    assert.match(example, /# /);
+    assert.doesNotMatch(example, /[A-Za-z]:[\\/]/, '示例里不该写死机器路径');
+
+    assert.equal(loadTeamAsset(root, 'research').files.reposYaml, null);
+    assert.equal(loadTeamAsset(root, 'writing').files.reposYaml, null);
   });
 
   it('幂等：第二次调用什么都不写', () => {
@@ -394,6 +538,6 @@ describe('内置编码模板 v0 随包分发（票上第 6 条）', () => {
     ensureBuiltinTeams(root);
     const { teams, broken } = loadAllTeamAssets(root);
     assert.deepEqual(broken, []);
-    assert.equal(teams.length, 1);
+    assert.equal(teams.length, 3);
   });
 });
