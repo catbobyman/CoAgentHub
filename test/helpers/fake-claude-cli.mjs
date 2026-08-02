@@ -53,6 +53,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 
 const behavior = JSON.parse(process.env.COAGENT_FAKE_BEHAVIOR ?? '{}');
 const argv = process.argv.slice(2);
@@ -132,6 +133,10 @@ function bumpTurn() {
  *   resultStatus 写进 result.md 的状态，默认 SUCCESS
  *   summary      写进 result.md 的摘要
  *   skipAck      跳过 ack_task（用于验"没接单就提交"被内核挡住）
+ *   coding       { file, content }（20 号票）：派单消息里带编码现场时，真的在
+ *                worktree 里写这个文件、git 提交到任务分支，并在 result.md 里
+ *                填「代码落点」段（坐标全部从派单消息解析，与台账一致）——
+ *                编码任务的 submit 缺这段会被内核拒收。
  *   peerAsk      { to, requestType, question }（21 号票）：ack + get_task 之后，
  *                先用 kind: request 向 `to` 提一个问题，本回合到此为止——不写
  *                result.md、不 submit_task，等对方的回信把自己重新唤醒。
@@ -268,9 +273,19 @@ async function runManagerFlow(text) {
  * 演的正是 Leader 的**双重身份**——对上 ack/submit，对下 delegate/accept。
  *
  * 行为配置 `leader`：
- *   subtasks   [{ title, spec, assignee }]，收到派单后拆成这些子任务
+ *   subtasks   [{ title, spec, assignee, repos? }]，收到派单后拆成这些子任务；
+ *              repos 原样透传给 delegate_task（20 号票：编码子任务要带目标仓库，
+ *              内核才会为 Worker 建 worktree）
  *   review     'accept'（默认）| 'revise'（第一个子任务先打回一次）
  *   summary    交回 Manager 时写进自己 result.md 的摘要
+ *   followUpAfterAccept  （20 号票：评审/综合波次）第一次 accept_result 成功后
+ *              追派一个后续子任务，只派一次：
+ *              { title, assignee, specTemplate, repoName?, reposBaseOnDevBranch?,
+ *                reposDefault? }。specTemplate 里的 {devBranch} 换成刚验收任务的
+ *              分支名（coagent/task/<taskId>），{devBase} 换成从该任务 worktree.md
+ *              现读的 base commit——派单方验收时本该真的打开投影看。两个 repos 旗标
+ *              对应设计素材 20 §六.2 的两个候选：评审现场以开发分支为 base（true），
+ *              或按默认 base 建现场、靠 spec 点名分支名去 diff（reposDefault）。
  *
  * ## 它怎么知道"该收尾了"
  *
@@ -278,7 +293,7 @@ async function runManagerFlow(text) {
  * 没收尾。数到 0 才写自己的 result.md 并 submit_task。**刻意不靠计数器**——
  * 计数器在进程被重启之后就归零了，而 Leader 是常驻进程但会休眠。
  */
-const leaderState = { taskId: null, dir: null, resultPath: null, revised: false };
+const leaderState = { taskId: null, dir: null, resultPath: null, revised: false, followUpSent: false };
 
 function readLeaderState() {
   if (leaderState.taskId !== null) return leaderState;
@@ -361,6 +376,7 @@ async function runLeaderSegment(text) {
           title: sub.title,
           spec: sub.spec,
           assignee: sub.assignee,
+          ...(sub.repos !== undefined ? { repos: sub.repos } : {}),
         });
         emit(
           assistantText(
@@ -391,6 +407,50 @@ async function runLeaderSegment(text) {
 
       const accepted = await call('accept_result', { taskId, note: '对照 spec.md 核对无误。' });
       emit(assistantText(`[leader] accept_result → ${accepted.isError ? accepted.text : '成功'}`));
+
+      // 20 号票的评审/综合波次：第一个子任务验收通过后，把"评审这次改动 /
+      // 综合这批材料"作为**独立子任务**追派下去（开发与评审分离）。只派一次；
+      // 派完再数未收尾数，新子任务自己会占一个名额，不会提前交总产出。
+      const followUp = config.followUpAfterAccept;
+      if (!accepted.isError && followUp && !leaderState.followUpSent) {
+        leaderState.followUpSent = true;
+        writeLeaderState();
+        const devBranch = `coagent/task/${taskId}`;
+        // {devBase} 从刚验收任务的 worktree.md（内核投影）现读 base commit——
+        // 验收方该真的打开它看；非编码任务读不到就是空串，由 specTemplate 作者负责不用它。
+        let devBase = '';
+        const acceptedResultPath = /Worker 的结果：(.+)/.exec(text)?.[1]?.trim() ?? null;
+        if (acceptedResultPath !== null) {
+          try {
+            const projection = fs.readFileSync(
+              path.join(path.dirname(acceptedResultPath), 'worktree.md'),
+              'utf8',
+            );
+            devBase = /- base：.+?（([0-9a-f]{40})）/.exec(projection)?.[1] ?? '';
+          } catch {
+            /* 没有投影可读就留空 */
+          }
+        }
+        const followUpSpec = String(followUp.specTemplate ?? '')
+          .replaceAll('{devBranch}', devBranch)
+          .replaceAll('{devBase}', devBase);
+        const followUpRepos = followUp.reposBaseOnDevBranch === true
+          ? [{ name: followUp.repoName, base: devBranch }]
+          : followUp.reposDefault === true
+            ? [{ name: followUp.repoName }]
+            : undefined;
+        const followUpDelegated = await call('delegate_task', {
+          title: followUp.title,
+          spec: followUpSpec,
+          assignee: followUp.assignee,
+          ...(followUpRepos !== undefined ? { repos: followUpRepos } : {}),
+        });
+        emit(
+          assistantText(
+            `[leader] delegate_task(追派 ${followUp.assignee}) → ${followUpDelegated.isError ? followUpDelegated.text : '成功'}`,
+          ),
+        );
+      }
 
       // 还剩几个子任务没收尾？数到 0 才轮到"把团队总产出交上去"这一步。
       //
@@ -436,14 +496,55 @@ async function runLeaderSegment(text) {
 /** peerAsk 用：跨回合记住"我已经问出去了"，第二次被唤醒时别重新 ack（会报错）。 */
 const peerAskState = { asked: false, taskId: null, resultPath: null, deliverables: null };
 
-async function finishWorkerTask(call, worker, taskId, resultPath, deliverables) {
+/**
+ * 派单消息里的编码现场行（prompts/dispatch.ts 的 worktreeBriefing）：
+ * `- 仓库 core（/path）：在 <wt> 里干活，改动提交到分支 coagent/task/tsk_x（base main @ <40hex>）。`
+ * 解析失败返回 null——调用方据此判断"这不是编码任务"。
+ */
+function parseDispatchWorktree(text) {
+  const match =
+    /- 仓库 (\S+)（(.+?)）：在 (.+?) 里干活，改动提交到分支 (\S+)（base (.+?) @ ([0-9a-f]{40})）。/.exec(
+      text,
+    );
+  if (match === null) return null;
+  return {
+    repoName: match[1],
+    repoPath: match[2],
+    worktreePath: match[3],
+    branch: match[4],
+    base: match[5],
+    baseCommit: match[6],
+  };
+}
+
+/** 在 worktree 里真的写文件并提交一笔（20 号票：dev 在 worktree 干活的最小真实版）。 */
+function commitInWorktree(worktreePath, file, content) {
+  const target = path.join(worktreePath, file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content, 'utf8');
+  const git = (args) =>
+    execFileSync('git', args, { cwd: worktreePath, encoding: 'utf8' }).trim();
+  git(['add', '.']);
+  git(['-c', 'user.email=fake-worker@example.com', '-c', 'user.name=fake-worker', 'commit', '-m', `feat: ${file}`]);
+  return git(['rev-parse', 'HEAD']);
+}
+
+async function finishWorkerTask(call, worker, taskId, resultPath, deliverables, codeLocations = null) {
   if (resultPath) {
     const status = worker.mode === 'blocked' ? 'BLOCKED' : (worker.resultStatus ?? 'SUCCESS');
     const summary = worker.summary ?? '假 Worker 已按需求完成，产出在 deliverables/。';
     if (deliverables && worker.mode !== 'blocked') {
       fs.writeFileSync(path.join(deliverables, 'report.md'), '# 报告\n\n假 Worker 的产出。\n', 'utf8');
     }
-    fs.writeFileSync(resultPath, `# 结果\n\n状态：${status}\n\n## 摘要\n\n${summary}\n`, 'utf8');
+    const lines = [`# 结果`, '', `状态：${status}`, '', '## 摘要', '', summary, ''];
+    if (codeLocations !== null) {
+      lines.push('## 代码落点', '');
+      for (const loc of codeLocations) {
+        lines.push(`- 仓库：${loc.repoName}；分支：${loc.branch}；base：${loc.baseCommit}；head：${loc.head}`);
+      }
+      lines.push('');
+    }
+    fs.writeFileSync(resultPath, lines.join('\n'), 'utf8');
   }
   const submitted = await call('submit_task', { taskId });
   emit(assistantText(`[worker] submit_task → ${submitted.isError ? `失败：${submitted.text}` : '成功'}`));
@@ -541,7 +642,23 @@ async function runWorkerFlow(text) {
       return; // 本回合到此为止，等对方的回信把自己重新唤醒
     }
 
-    await finishWorkerTask(call, worker, taskId, resultPath, deliverables);
+    // 20 号票：编码任务的"干活"最小真实版——在派单消息点名的 worktree 里写文件、
+    // 提交到任务分支，result.md 带上与台账一致的「代码落点」段。
+    let codeLocations = null;
+    if (worker.coding && worker.mode !== 'blocked') {
+      const wt = parseDispatchWorktree(text);
+      if (wt !== null) {
+        const head = commitInWorktree(
+          wt.worktreePath,
+          worker.coding.file ?? 'feature.ts',
+          worker.coding.content ?? 'export const feature = true;\n',
+        );
+        codeLocations = [{ repoName: wt.repoName, branch: wt.branch, baseCommit: wt.baseCommit, head }];
+        emit(assistantText(`[worker] 已在 ${wt.branch} 提交 ${worker.coding.file ?? 'feature.ts'}（${head.slice(0, 7)}）`));
+      }
+    }
+
+    await finishWorkerTask(call, worker, taskId, resultPath, deliverables, codeLocations);
   } finally {
     await client.close().catch(() => undefined);
   }

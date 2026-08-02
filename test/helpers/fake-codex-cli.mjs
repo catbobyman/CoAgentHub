@@ -68,6 +68,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 
 const behavior = JSON.parse(process.env.COAGENT_FAKE_CODEX_BEHAVIOR ?? '{}');
 const argv = process.argv.slice(2);
@@ -164,7 +165,82 @@ async function connectKernelTools(clientName) {
  *   mode         'complete'（默认）| 'blocked' | 'ignore'
  *   resultStatus 写进 result.md 的状态，默认 SUCCESS
  *   summary      写进 result.md 的摘要
+ *   coding       true（20 号票）：派单消息里带编码现场时，result.md 填「代码落点」段
+ *                （坐标从派单消息解析；不提交新 commit 时 head 取 worktree 的
+ *                当前 HEAD）——编码任务的 submit 缺这段会被内核拒收。
+ *   reviewFromSpec  true（20 号票 §六.2 实测：评审成员怎么看开发的改动）：
+ *                读 spec.md，按里面点名的坐标 git diff 出本次改动，把证据写进
+ *                deliverables/review.md——spec 给了 40 位 base commit 就
+ *                `diff <base>...HEAD`（评审现场以开发分支为 base）；
+ *                只给了分支名就 `diff HEAD...<branch>`（自己现场在默认 base 上，
+ *                点名开发任务分支去 diff）。
  */
+/**
+ * 派单消息里的编码现场行（prompts/dispatch.ts 的 worktreeBriefing），与假 Claude 同款解析。
+ */
+function parseDispatchWorktree(text) {
+  const match =
+    /- 仓库 (\S+)（(.+?)）：在 (.+?) 里干活，改动提交到分支 (\S+)（base (.+?) @ ([0-9a-f]{40})）。/.exec(
+      text,
+    );
+  if (match === null) return null;
+  return {
+    repoName: match[1],
+    repoPath: match[2],
+    worktreePath: match[3],
+    branch: match[4],
+    base: match[5],
+    baseCommit: match[6],
+  };
+}
+
+/**
+ * 20 号票 §六.2 实测：评审成员在自己的编码现场里把"开发的本次改动"diff 出来。
+ * 坐标从 spec.md 现读（spec 是派单方写的验收依据，评审的判据本来就在那里面）：
+ * spec 给了 40 位 commit 就当开发的 base，diff <base>...HEAD；只给了分支名就
+ * diff HEAD...<branch>。返回写进 review.md 的正文。
+ */
+function reviewDiffFromSpec(specPath, ownWorktreePath) {
+  const spec = fs.readFileSync(specPath, 'utf8');
+  const git = (args) =>
+    execFileSync('git', args, { cwd: ownWorktreePath, encoding: 'utf8' }).trim();
+  const devBase = /([0-9a-f]{40})/.exec(spec)?.[1] ?? null;
+  const devBranch = /(coagent\/task\/tsk_[A-Za-z0-9]+)/.exec(spec)?.[1] ?? null;
+  let range;
+  let how;
+  if (devBase !== null) {
+    range = `${devBase}...HEAD`;
+    how = `spec 点名了开发基线 commit ${devBase}，本次改动 = git diff ${range}`;
+  } else if (devBranch !== null) {
+    range = `HEAD...${devBranch}`;
+    how = `spec 点名了开发任务分支 ${devBranch}，本次改动 = git diff ${range}`;
+  } else {
+    throw new Error('spec.md 里既没有 40 位 base commit 也没有开发任务分支名，评审无从定位本次改动');
+  }
+  const stat = git(['diff', range, '--stat']);
+  const nameOnly = git(['diff', range, '--name-only']);
+  return [
+    '# 评审报告',
+    '',
+    `看改动的方式：${how}。`,
+    '',
+    '## diff --stat',
+    '',
+    '```',
+    stat,
+    '```',
+    '',
+    '## 涉及的文件',
+    '',
+    '```',
+    nameOnly,
+    '```',
+    '',
+    '结论：未发现高置信度问题（假评审员只看 diff 形状，不做语义判断）。',
+    '',
+  ].join('\n');
+}
+
 async function runWorkerFlow(text, nextItemId) {
   const worker = behavior.worker ?? {};
   if (worker.mode === 'ignore') return;
@@ -180,8 +256,30 @@ async function runWorkerFlow(text, nextItemId) {
     const detail = await call('get_task', { taskId });
     const resultPath = /你的结果：(.+)/.exec(detail.text)?.[1]?.trim();
     const deliverables = /交付物：(.+)/.exec(detail.text)?.[1]?.trim();
+    const specPath = /需求（只读）：(.+)/.exec(detail.text)?.[1]?.trim();
 
     await call('send_message', { taskId, text: '[codex-worker] 已读需求，开始干活。' });
+
+    // 20 号票：编码任务（派单消息带编码现场）的「代码落点」与评审证据
+    const wt = worker.coding || worker.reviewFromSpec ? parseDispatchWorktree(text) : null;
+    let codeLocations = null;
+    if (wt !== null) {
+      if (worker.reviewFromSpec && deliverables && specPath) {
+        fs.writeFileSync(
+          path.join(deliverables, 'review.md'),
+          reviewDiffFromSpec(specPath, wt.worktreePath),
+          'utf8',
+        );
+        emit(agentMessage('[codex-worker] 已把 diff 证据写进 deliverables/review.md', nextItemId()));
+      }
+      if (worker.coding) {
+        const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+          cwd: wt.worktreePath,
+          encoding: 'utf8',
+        }).trim();
+        codeLocations = [{ repoName: wt.repoName, branch: wt.branch, baseCommit: wt.baseCommit, head }];
+      }
+    }
 
     if (resultPath) {
       const status = worker.mode === 'blocked' ? 'BLOCKED' : (worker.resultStatus ?? 'SUCCESS');
@@ -189,7 +287,15 @@ async function runWorkerFlow(text, nextItemId) {
       if (deliverables && worker.mode !== 'blocked') {
         fs.writeFileSync(path.join(deliverables, 'report.md'), '# 报告\n\n假 Codex Worker 的产出。\n', 'utf8');
       }
-      fs.writeFileSync(resultPath, `# 结果\n\n状态：${status}\n\n## 摘要\n\n${summary}\n`, 'utf8');
+      const lines = ['# 结果', '', `状态：${status}`, '', '## 摘要', '', summary, ''];
+      if (codeLocations !== null) {
+        lines.push('## 代码落点', '');
+        for (const loc of codeLocations) {
+          lines.push(`- 仓库：${loc.repoName}；分支：${loc.branch}；base：${loc.baseCommit}；head：${loc.head}`);
+        }
+        lines.push('');
+      }
+      fs.writeFileSync(resultPath, lines.join('\n'), 'utf8');
     }
 
     const submitted = await call('submit_task', { taskId });
