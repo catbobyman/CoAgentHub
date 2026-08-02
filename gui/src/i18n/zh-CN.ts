@@ -26,4 +26,9 @@ export const zhCN = {
 
   // 带参数文案示例（占位符插值的地基用法，供后续票沿用）
   'ws.backfilling': '正在补收 {count} 条事件',
+
+  // store 层可冒泡的诊断文案：GUI 自产文本一律进目录（零豁免——
+  // 与"内核文本按原样展示"边界不冲突，这不是内核产生的）
+  'store.timeline.duplicateSubscription':
+    '订阅 id "{id}" 已存在：先 closeSubscription 再重开，不许静默替换',
 } as const;

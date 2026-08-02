@@ -7,12 +7,21 @@
  * - v1 只有 zh-CN，<html lang="zh-CN"> 静态写在 index.html；将来加语言 =
  *   加目录文件 + 在 CATALOGS 登记 + 提供切换（届时 <html lang> 跟随切换）。
  */
-import { zhCN } from './zh-CN';
+// 显式 .js 扩展名：本文件同时活在两张 tsconfig 图里——gui 的 bundler 解析不挑，
+// 根 tsconfig 的 NodeNext（经 store→i18n 的 import 链被 test/ 拉进检查图）必须要
+import { zhCN } from './zh-CN.js';
+import { zhShell } from './zh-CN-shell.js';
+import { zhRoom } from './zh-CN-room.js';
 
-export type MessageKey = keyof typeof zhCN;
+// 目录分三片（base / shell / room）只为并行开发的文件所有权，键空间是一个整体。
+// 键重名会在这里被静默后者覆盖——所以三片各带前缀（shell. / room.），
+// gui-conventions 若将来要执法前缀，落点也在这三个文件。
+const zhAll = { ...zhCN, ...zhShell, ...zhRoom } as const;
+
+export type MessageKey = keyof typeof zhAll;
 export type MessageParams = Record<string, string | number>;
 
-const CATALOGS = { 'zh-CN': zhCN } as const;
+const CATALOGS = { 'zh-CN': zhAll } as const;
 export type Locale = keyof typeof CATALOGS;
 
 const currentLocale: Locale = 'zh-CN';
