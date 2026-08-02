@@ -79,7 +79,7 @@ export interface CreateProjectRequest {
   /** human / agent:<id> */
   createdBy?: string;
   leaderAgentId?: string | null;
-  /** 09 号票的 strict 标记（SPEC §8.5）；本票只存不执法 */
+  /** strict 标记（SPEC §8.5）：执法在 observers/plan-observer.ts 的派单闸门 */
   strict?: boolean;
   /** 09 号票的 DAG 挂载点：Leader 那份 plan.md 的路径 */
   planPath?: string | null;

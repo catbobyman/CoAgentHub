@@ -231,7 +231,12 @@ ${created.stdout}`);
     await runCli(['daemon', 'start']);
     const result = await runCli(['say', 'project:prj_1', 'hi']);
     assert.equal(result.code, 2, '参数不合法应为退出码 2');
-    assert.match(result.stdout + result.stderr, /只接受 agent 目标/);
+    // 断言"报了用法错误并指出实得的是什么"，不钉合法目标的**枚举写法**：
+    // 26 号票把文案从"agent 目标、task 目标或 conversation 目标"改成
+    // "agent、task、conversation 或 team 目标"，钉写法的断言当场就红了，
+    // 而这条用例真正要守的是"不静默当成名称"，与枚举怎么排版无关。
+    assert.match(result.stdout + result.stderr, /只接受.*目标/);
+    assert.match(result.stdout + result.stderr, /project:prj_1/, '要说清是哪个目标写错了');
   });
 
   /**

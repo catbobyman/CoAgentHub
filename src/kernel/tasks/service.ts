@@ -25,6 +25,7 @@ import {
   type ConversationRecord,
 } from '../conversations/store.js';
 import { InboxProjection, type InboxItem } from '../inbox/projection.js';
+import { OBSERVER_NOTIFICATION_PREFIX } from '../observers/events.js';
 import {
   renderCancelMessage,
   renderClarifyMessage,
@@ -52,6 +53,7 @@ import {
   writeWorktreeProjection,
 } from './directory.js';
 import { ProjectStore } from '../projects/store.js';
+import type { ProjectRecord } from '../projects/types.js';
 import { PROJECT_EVENT_TYPES } from '../projects/events.js';
 import { isProjectOpenForWork } from '../projects/state-machine.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
@@ -127,6 +129,26 @@ import {
  * 而 seq 是 GUI 时间流与断线补收的排序依据，一乱就没法信了。
  */
 
+/**
+ * 派单前的 DAG 闸门（09 号票）。由 {@link ProjectDagObserver} 结构性满足。
+ *
+ * 刻意做成窄接口而不是直接引用观察者：任务域能对 DAG 做的事就只有"问一句能不能派"，
+ * 它没有任何办法去解析计划、发警告或改对账关系。
+ */
+export interface ProjectDagGate {
+  assertDelegationAllowed(input: {
+    project: ProjectRecord;
+    nodeId: string | null;
+    actor: string;
+    title: string;
+  }): Promise<void>;
+  /**
+   * 这个项目 plan.md 里现有的节点。只用来把清单写进给 Manager 的硬要求——
+   * strict 项目下它必须带 nodeId，而 Agent 侧没有任何查 DAG 的工具。
+   */
+  planNodesOf(project: ProjectRecord): Promise<Array<{ id: string }>>;
+}
+
 export interface TaskServiceOptions {
   db: Queryable;
   eventLog: EventLog;
@@ -172,6 +194,15 @@ export interface TaskServiceOptions {
    */
   quota: VendorPoolGate;
   /**
+   * 项目 DAG 闸门与观察者（09 号票；SPEC §8.5）。**必填**，与 quota 同款理由：
+   * 做成可选的话，忘了注入的后果是 strict 项目照样放行任何派单——一道用户
+   * 显式打开的闸门静默失效，而项目看起来一切正常。
+   *
+   * 任务域只调 {@link ProjectDagGate.assertDelegationAllowed}：解析、警告、
+   * 对账都归观察者，这里只认"此刻这一单能不能派"。
+   */
+  dag: ProjectDagGate;
+  /**
    * 防循环三段式的两个上限（21 号票）。不给则用 {@link DEFAULT_LOOP_GUARD_SETTINGS}
    * ——测试与暂不关心这两个值的调用方可以不传。真实内核由 shared/config.ts 接入
    * （`agents.maxChainDepth` / `agents.maxNoProgressMessages`），见 daemon.ts。
@@ -192,6 +223,15 @@ export interface DelegateTaskInput {
   conversationId?: string | null;
   teamId?: string | null;
   projectId?: string | null;
+  /**
+   * 这一单对应 plan.md 里的哪个节点（09 号票；SPEC §8.5 第 3 件感知事）。
+   *
+   * 非 strict 项目可省——SPEC §8.5 明说"派单工具不查 DAG"，不该因为 Leader
+   * 懒得填就派不了单，顶多是对账对不上、图上少一条连线。
+   * **strict 项目必填**：不填就无从判断依赖是否就绪，而"判不了就放行"
+   * 等于这道闸门根本不存在，且失灵无症状。
+   */
+  planNodeId?: string | null;
   /**
    * 关单前是否必须人放行（SPEC §5）。
    *
@@ -220,6 +260,13 @@ export interface CreateTaskRequest {
   delegatedBy: string;
   teamId?: string | null;
   projectId?: string | null;
+  /**
+   * 对应 plan.md 的节点（09 号票）。与 {@link DelegateTaskInput.planNodeId} 同义。
+   *
+   * 先建后派的路径同样要有它：没有的话，strict 项目下 `assign` 那一步必然被拒，
+   * 而任务已经建出来了——人得到一个永远派不出去的空壳。
+   */
+  planNodeId?: string | null;
   requiresHumanAcceptance?: boolean;
   conversationId?: string | null;
 }
@@ -1604,6 +1651,7 @@ export class TaskService {
         assigneeAgentId: null,
         teamId: effectiveTeamId,
         projectId: effectiveProjectId,
+        planNodeId: input.planNodeId ?? null,
         requiresHumanAcceptance:
           input.requiresHumanAcceptance ?? defaultRequiresHumanAcceptance(input.delegatedBy),
       });
@@ -1699,7 +1747,20 @@ export class TaskService {
           // create 与 assign 可以相隔很久：创建时还在跑的项目，到真正指派时
           // 可能已被人暂停。开工闸门必须在这个最后可决定点重新校验，并且
           // 放在状态迁移、成员同步与通知之前，失败时一个副作用都不留。
-          if (task.projectId !== null) await this.requireProjectOpenForWork(task.projectId);
+          const assignProject =
+            task.projectId === null ? null : await this.requireProjectOpenForWork(task.projectId);
+          // DAG 闸门（09 号票）。**这一处不能省。** `create` + `assign` 是与
+          // `delegate` 并列的第二条派活路径；只在 delegate 上装闸的话，strict 项目
+          // 只要分两步走就能把依赖没就绪的活派出去，而且零事件零警告——
+          // 人打开 strict 得到的是"我以为拦住了"。
+          if (assignProject !== null) {
+            await this.options.dag.assertDelegationAllowed({
+              project: assignProject,
+              nodeId: task.planNodeId,
+              actor: request.actor,
+              title: task.title,
+            });
+          }
           const assignee = await this.options.agents.get(request.assignee);
           this.assertExecutableAssignee(assignee);
           // 厂商池冻结闸（11 号票评审 P1 补齐）：与 doDelegate 同一道闸、同一个
@@ -1874,7 +1935,7 @@ export class TaskService {
    * 返回记录而不是 void，是为了让调用方落库时用解析后的 id：存一个名字进
    * `tasks.project_id` 的话，项目改名当天所有投影都会静默失灵。
    */
-  private async requireProjectOpenForWork(ref: string): Promise<{ id: string; name: string }> {
+  private async requireProjectOpenForWork(ref: string): Promise<ProjectRecord> {
     const project = await this.projects.resolve(ref);
     if (!isProjectOpenForWork(project.status)) {
       throw new CoagentError(
@@ -1884,7 +1945,7 @@ export class TaskService {
         { details: { projectId: project.id, status: project.status } },
       );
     }
-    return { id: project.id, name: project.name };
+    return project;
   }
 
   private async doDelegate(input: DelegateTaskInput): Promise<TaskRecord> {
@@ -1904,8 +1965,29 @@ export class TaskService {
     // 校验的是**生效的**那个项目引用（显式参数优先，其次是执行者自己的归属），
     // 而不是只校验显式参数：落库的是哪个就该校验哪个。
     const projectRef = input.projectId ?? assignee.projectId ?? null;
-    const effectiveProjectId =
-      projectRef === null ? null : (await this.requireProjectOpenForWork(projectRef)).id;
+    const effectiveProject = projectRef === null ? null : await this.requireProjectOpenForWork(projectRef);
+    const effectiveProjectId = effectiveProject?.id ?? null;
+    // DAG 闸门（09 号票；SPEC §8.5）。与厂商池闸同属**前置校验**：strict 项目下
+    // 依赖没就绪时这一单本来就不该存在，那就让它在任务记录/目录/空间/消息一个都
+    // 没建的时候炸——零物化、无回滚。非 strict 时它只留一条顾问式警告后放行。
+    //
+    // 挂了项目才查。散单（projectId 为空）连 DAG 都没有，SPEC §8.5 也明说
+    // "派单工具不查 DAG"——闸门只在人显式把项目调成 strict 时才升级成拦截。
+    if (effectiveProject !== null) {
+      await this.options.dag.assertDelegationAllowed({
+        project: effectiveProject,
+        nodeId: input.planNodeId ?? null,
+        actor: input.delegatedBy,
+        title: input.title,
+      });
+    } else if (input.planNodeId != null) {
+      throw new CoagentError(
+        'invalid_request',
+        `派单带了 nodeId "${input.planNodeId}"，但这一单不属于任何项目——节点是项目 plan.md 里的东西。` +
+          '要么带上 projectId，要么去掉 nodeId；静默忽略它的话，你会以为这单已经挂进项目图了。',
+        { details: { planNodeId: input.planNodeId } },
+      );
+    }
     // 团队与项目在这里刻意**不同款**：Conversation 硬约束或本次显式给出的
     // 团队引用会被校验；只有最后回退到执行者自身归属时不重新校验团队资产。
     //
@@ -1948,6 +2030,7 @@ export class TaskService {
         assigneeAgentId: assignee.id,
         teamId: effectiveTeamId,
         projectId: effectiveProjectId,
+        planNodeId: input.planNodeId ?? null,
         requiresHumanAcceptance:
           input.requiresHumanAcceptance ?? defaultRequiresHumanAcceptance(input.delegatedBy),
       });
@@ -2146,6 +2229,11 @@ export class TaskService {
     assignee?: string | null;
     teamId?: string | null;
     projectId?: string | null;
+    /**
+     * 对应 plan.md 的节点（09 号票）。**strict 项目下的直派必须给**，
+     * 否则闸门会在会话已经建好之后才拒——留下一条永远派不出去的空人机频道。
+     */
+    planNodeId?: string | null;
     requiresHumanAcceptance?: boolean;
     actor?: string;
     /** 绕过 Manager 直接派单（SPEC §12：人的直接控制面） */
@@ -2218,6 +2306,11 @@ export class TaskService {
             }
           : {}),
         ...(project !== null ? { project } : {}),
+        // strict 项目：把现有节点清单一并交给 Manager（09 号票）。查 DAG 的入口
+        // 只有 REST，Agent 侧没有对应工具，不给它就只能猜。
+        ...(project !== null && project.strict
+          ? { strictPlanNodes: (await this.options.dag.planNodesOf(project)).map((n) => n.id) }
+          : {}),
         ...(repositoryReason !== null ? { routingReason: repositoryReason } : {}),
         ...(input.requiresHumanAcceptance !== undefined
           ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
@@ -2256,6 +2349,7 @@ export class TaskService {
       conversationId: conversation.id,
       teamId: effectiveTeam,
       projectId: project !== null ? project.id : null,
+      planNodeId: input.planNodeId ?? null,
       ...(input.requiresHumanAcceptance !== undefined
         ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
         : {}),
@@ -2393,6 +2487,13 @@ export class TaskService {
       routingReason?: string;
       /** 人指定的归属项目：同样转成硬要求，由 Manager 在 delegate_task 时带上 */
       project?: { id: string; name: string };
+      /**
+       * 项目是 strict 时，plan.md 里现有的节点 id（09 号票）。
+       *
+       * undefined = 不是 strict 项目。给了就会写进给 Manager 的硬要求里——
+       * 内核不告诉它节点名的话，它没有任何途径查得到（DAG 只有 REST 面）。
+       */
+      strictPlanNodes?: string[];
       /** 人指定的验收方式：转成给 Manager 的硬要求，由它在 delegate_task 时带上 */
       requiresHumanAcceptance?: boolean;
     },
@@ -2485,6 +2586,17 @@ export class TaskService {
               : null,
             input.project
               ? `人指定了这件事归属项目「${input.project.name}」：delegate_task 时请带 projectId: "${input.project.id}"。`
+              : null,
+            // strict 项目必须把"还要带 nodeId、现有节点有哪些"一并说清（09 号票）。
+            // 不说的话，Manager 必然先撞一次闸门，而它**没有任何工具能查 DAG**
+            // ——只能去猜节点名。那正是票面第 1 条点名的形态："平台的文案教模型
+            // 走一条闸门不放行的路"，而这一处会是本票自己新造的。
+            input.strictPlanNodes !== undefined
+              ? `这是 **strict 项目**：delegate_task 除了 projectId 还必须带 nodeId，` +
+                `指明这一单对应 plan.md 里的哪个节点，且它的依赖必须都已完成。` +
+                (input.strictPlanNodes.length > 0
+                  ? `现有节点：${input.strictPlanNodes.join('、')}。`
+                  : '这份计划里现在一个节点都没有——先请人把节点写进 plan.md。')
               : null,
             input.requiresHumanAcceptance === undefined
               ? null
@@ -4126,6 +4238,12 @@ export class TaskService {
   ): Promise<void> {
     const pending = await this.inbox.pendingForTask(task.id);
     for (const item of pending) {
+      // **观察者的提醒不跟着任务一起被扫掉**（09 号票）。它们带着 taskId，所以
+      // 原先会被 accept / cancel / reject / reassign 顺手 resolve 成 approved——
+      // 人验收一单，那条"Worker 越权改了 spec.md"就永远消失了，而人从没看见过它。
+      // 这恰好否掉了让它进收件箱的全部理由（不会自愈、人必须知道）。
+      // 它们只有一条出路：显式 `coagent inbox dismiss`。
+      if (item.type.startsWith(OBSERVER_NOTIFICATION_PREFIX)) continue;
       await this.inbox.resolve({ item, action, actor, note });
     }
   }
@@ -4150,7 +4268,13 @@ export class TaskService {
         : null;
     if (taskId === null) return this.inbox.get(trimmed);
 
-    const pending = await this.inbox.pendingForTask(taskId);
+    // 过滤掉观察者提醒：它们在回合结束时产生，比 submit 通知晚，于是
+    // `coagent inbox approve task:xxx` 会取到"越权写"那条当 item 打印出来
+    // （"已放行：越权写任务目录……"），而实际放行的是任务。approve/reject 找的
+    // 永远是那条推动状态机的待办；观察者提醒只能按条目 id 单独 dismiss。
+    const pending = (await this.inbox.pendingForTask(taskId)).filter(
+      (item) => !item.type.startsWith(OBSERVER_NOTIFICATION_PREFIX),
+    );
     if (pending.length === 0) {
       // 先确认任务本身在不在：找不到任务与"任务在但没有待办"是两回事，
       // 混成一句话会让人以为自己把任务 id 抄错了。
@@ -4187,6 +4311,41 @@ export class TaskService {
       ...(input.force !== undefined ? { force: input.force } : {}),
     });
     return { item, task };
+  }
+
+  /**
+   * 收件箱划掉（09 号票）。
+   *
+   * **只对 `notification.observer.*` 开放。** 放开成通用动作的话，一条"任务待人工
+   * 验收"就能被划掉——任务还卡在 submitted 等人放行，而它已经从收件箱消失了，
+   * 谁也不会再想起它。观察者那一族不一样：它们只是"内核看见了一件事"，
+   * 没有任何待办状态挂在后面，人看过就该能划掉。
+   *
+   * 不补这个动作的话，越权写警告就成了 projects/events.ts 顶部点破的那种坑——
+   * 发了没人能 resolve，只会在收件箱里永久堆积，"那比不发更糟"。
+   */
+  async dismissInboxItem(input: {
+    itemRef: string;
+    actor?: string;
+    note?: string | null;
+  }): Promise<{ item: InboxItem }> {
+    const item = await this.resolveInboxItem(input.itemRef);
+    if (!item.type.startsWith(OBSERVER_NOTIFICATION_PREFIX)) {
+      throw new CoagentError(
+        'invalid_request',
+        `收件箱条目 ${item.id}（${item.type}）不能划掉——它背后挂着一个还没了结的待办。` +
+          'dismiss 只对内核观察者的提醒（notification.observer.*）开放；' +
+          '这一条要么 `coagent inbox approve`，要么 `coagent inbox reject`。',
+        { details: { itemId: item.id, type: item.type } },
+      );
+    }
+    await this.inbox.resolve({
+      item,
+      action: 'dismissed',
+      actor: input.actor ?? ACTOR_HUMAN,
+      note: input.note ?? null,
+    });
+    return { item };
   }
 
   /**

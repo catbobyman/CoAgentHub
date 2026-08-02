@@ -324,6 +324,11 @@ export const startWorkSchema = z.strictObject({
   /** 指定 Worker（id 或名称）；不给则由内核路由并给出理由 */
   agent: z.string().min(1).max(200).nullish(),
   /**
+   * 对应项目 plan.md 的节点 id（09 号票）。strict 项目的直派必填——
+   * 内核靠它判断依赖有没有就绪。
+   */
+  nodeId: z.string().min(1).max(128).nullish(),
+  /**
    * 要求这次工作必须交给 Manager。它是交互工作台首行的原子前置条件：
    * Manager 在状态探测后消失时，内核必须报错，不能静默退化成直派。
    */
@@ -446,6 +451,11 @@ export const inboxApproveSchema = z.strictObject({
    * 默认 false —— 不设这道闸门的话，"仅前两者算成功"就只是一句写在文档里的话。
    */
   force: z.boolean().optional(),
+});
+
+/** 划掉一条观察者提醒（09 号票）。note 可省——多数时候人只是看过了。 */
+export const inboxDismissSchema = z.strictObject({
+  note: z.string().max(2000).nullish(),
 });
 
 export const inboxRejectSchema = z.strictObject({

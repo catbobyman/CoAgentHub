@@ -28,11 +28,11 @@ coagent do "<诉求>" [--agent <Agent>] [--project <项目>] [--team <团队>] [
 coagent say <agent:…|task:…|conversation:…|team:…> "<消息>" [--interrupt]
                          [--mention <Agent> | --coordinator]
 coagent watch <agent:…|task:…|conversation:…|project:…|team:…>
-coagent inbox list|show|approve|reject
+coagent inbox list|show|approve|reject|dismiss
 
 # 确定性对象控制面
 coagent task list|show|create|assign|reassign|pause|resume|cancel|retry
-coagent project list|show|create|resume|pause|complete|archive
+coagent project list|show|create|resume|pause|complete|archive|dag
 coagent space list|show|create|add|remove|freeze|unfreeze|reach
 coagent team list|show|create|add|remove|spawn
 coagent manager status|init

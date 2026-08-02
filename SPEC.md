@@ -239,7 +239,9 @@ plan.md 是 Leader 全权所有的**活文档**——每轮可整体重写（加
 2. 顾问式警告（环依赖、节点标记与任务状态不符、依赖未就绪即派单）——警告不拦截；
 3. 节点 ↔ task-id 对账。
 
-项目可标 **strict**：警告升级为 `delegate_task` 派单拦截。plan.md 最小可解析语法：节点 id、状态标记（`[ ] [~] [x] [!]`）、`depends_on`、`assigned_to`；语法外自由发挥。循环/迭代项目无需独立协议——重写 plan.md 即重规划（Leader 技能模式，见 §9）。
+项目可标 **strict**：警告升级为 `delegate_task` 派单拦截；strict 项目派单必须带 `nodeId`（判不了依赖就绪与否时放行，等于闸门不存在）。plan.md 最小可解析语法：节点 id、状态标记（`[ ] [~] [x] [!]`）、`depends_on`、`assigned_to`；语法外自由发挥。循环/迭代项目无需独立协议——重写 plan.md 即重规划（Leader 技能模式，见 §9）。
+
+观察机制**不是文件监视器**：观察发生在 Agent 回合边界、任务状态迁移与显式查询三个时刻，用内容哈希判断变没变。理由是 `fs.watch` 说不出改文件的人是谁，而所有权警告的全部信息量就在 actor 上（09 号票设计文档 §一）。警告分两级：DAG 那几类（含第四类「坏依赖」——指向不存在的节点或自依赖，后果与环依赖相同）走 `observer.*` 进时间流，越权写任务目录走 `notification.observer.*` 进收件箱；后者可 `coagent inbox dismiss` 划掉，**dismiss 只对 `notification.observer.*` 开放**（放开成通用动作会让还等着人放行的任务从收件箱消失）。
 
 ---
 
@@ -350,14 +352,14 @@ coagent                    # 工作台摘要 → Manager 对话；守护未运�
 coagent do "..."           # 先建 Conversation，执行时才物化 Task
                            #   --project --team --detach --wait
 coagent status
-coagent inbox [list|show|approve|reject]
+coagent inbox [list|show|approve|reject|dismiss]
 coagent watch <type:id>
 coagent say <type:id> "..." [--interrupt]
 coagent say team:<name> "..." [--mention <agent> | --coordinator]
 
 # 确定性控制平面
 coagent task list|show|create|assign|reassign|pause|resume|cancel|retry
-coagent project list|show|create|pause|resume|archive
+coagent project list|show|create|pause|resume|archive|dag
 coagent space list|show|create|add|remove|freeze|unfreeze|reach
 coagent team list|show|create|add|remove
 coagent agent list|show|create|sleep|wake|logs

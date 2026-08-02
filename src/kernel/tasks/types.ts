@@ -20,6 +20,14 @@ export interface TaskRecord {
   assigneeAgentId: string | null;
   teamId: string | null;
   projectId: string | null;
+  /**
+   * plan.md 里对应的节点 id（09 号票；SPEC §8.5 第 3 件感知事）。
+   *
+   * null 有三种含义且都合法：项目没挂 DAG、这单不属于任何项目、Leader 派单时
+   * 没填。**strict 项目下派单必须填**——不填就无从判断依赖是否就绪，
+   * 而"判不了就放行"等于闸门失灵且无症状（见 observers/plan.ts 的说明）。
+   */
+  planNodeId: string | null;
   /** SPEC §5：关单前必须人放行 */
   requiresHumanAcceptance: boolean;
   /** result.md 的结构化状态投影；未提交时为 null */

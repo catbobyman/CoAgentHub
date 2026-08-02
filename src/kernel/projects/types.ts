@@ -18,7 +18,7 @@ export interface ProjectRecord {
   createdBy: string;
   /** 可空：无 Leader 的项目合法，换/删 Leader 项目仍在（SPEC §4） */
   leaderAgentId: string | null;
-  /** 09 号票的 strict 标记（SPEC §8.5）。本票只存与读，不据此拦截 */
+  /** strict 标记（SPEC §8.5）：09 号票起，依赖未就绪的派单会被真的拦下 */
   strict: boolean;
   /** 09 号票的 DAG 挂载点：Leader 那份 plan.md 在哪。null = 无 DAG，合法 */
   planPath: string | null;

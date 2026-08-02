@@ -26,6 +26,7 @@ interface TaskRow {
   assignee_agent_id: string | null;
   team_id: string | null;
   project_id: string | null;
+  plan_node_id: string | null;
   requires_human_acceptance: boolean;
   result_status: string | null;
   result_summary: string | null;
@@ -42,7 +43,7 @@ interface TaskSnapshotRow extends TaskRow {
 }
 
 const COLUMNS = `id, title, status, dir, delegated_by, assignee_agent_id, team_id, project_id,
-       requires_human_acceptance, result_status, result_summary, revision_count, last_note,
+       plan_node_id, requires_human_acceptance, result_status, result_summary, revision_count, last_note,
        chain_depth, no_progress_count, created_at, updated_at`;
 
 const toIso = (value: Date | string): string =>
@@ -58,6 +59,7 @@ function toRecord(row: TaskRow): TaskRecord {
     assigneeAgentId: row.assignee_agent_id,
     teamId: row.team_id,
     projectId: row.project_id,
+    planNodeId: row.plan_node_id,
     requiresHumanAcceptance: row.requires_human_acceptance === true,
     resultStatus: row.result_status as ResultStatus | null,
     resultSummary: row.result_summary,
@@ -79,6 +81,8 @@ export interface CreateTaskInput {
   assigneeAgentId: string | null;
   teamId?: string | null;
   projectId?: string | null;
+  /** plan.md 里的节点 id（09 号票对账）。无 DAG 的项目与散单都为 null */
+  planNodeId?: string | null;
   requiresHumanAcceptance: boolean;
 }
 
@@ -110,8 +114,8 @@ export class TaskStore {
     const { rows } = await this.db.query<TaskRow>(
       `INSERT INTO tasks
          (id, title, status, dir, delegated_by, assignee_agent_id, team_id, project_id,
-          requires_human_acceptance)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+          plan_node_id, requires_human_acceptance)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        RETURNING ${COLUMNS}`,
       [
         input.id,
@@ -122,6 +126,7 @@ export class TaskStore {
         input.assigneeAgentId,
         input.teamId ?? null,
         input.projectId ?? null,
+        input.planNodeId ?? null,
         input.requiresHumanAcceptance,
       ],
     );
