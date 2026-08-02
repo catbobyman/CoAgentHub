@@ -30,8 +30,26 @@ export type RoomTarget =
   | { kind: 'conversation'; id: string }
   | { kind: 'team'; name: string };
 
-/** 房间组件的装配 props。store 类型从 gui/src/store/timeline.ts 取（createTimelineStore 的返回）。 */
+import type { TimelineFilter, TimelineState } from '../store/timeline.js';
+
+/**
+ * 时间流中枢：一条 WS 连接多路复用全部订阅（api/ws.ts 的既有设计——
+ * "GUI 三栏各订各的不必开多条连接"）。外壳实现（ws-manager），房间与左树消费。
+ */
+export interface TimelineHub {
+  /** React useSyncExternalStore 兼容。 */
+  subscribe(listener: () => void): () => void;
+  getState(): TimelineState;
+  /** 开一条订阅并（在连接可用时）发出 subscribe 消息；id 撞车抛错。 */
+  open(input: { id: string; filter?: TimelineFilter; since?: number | null }): void;
+  close(id: string): void;
+  /** "正在补收 N 条" 的 N；订阅不存在或已追平为 0。 */
+  backfillRemaining(id: string): number;
+}
+
+/** 房间组件的装配 props。 */
 export interface RoomMountProps {
   target: RoomTarget;
   api: ApiClient;
+  hub: TimelineHub;
 }
