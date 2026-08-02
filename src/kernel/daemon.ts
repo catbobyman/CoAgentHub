@@ -1,4 +1,6 @@
 import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import {
   describeConfigOverrides,
@@ -619,7 +621,18 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     let stopping = false;
     let running: RunningKernel;
 
+    // 静态 GUI（16 号票）：构建产物在 <包根>/dist/gui（src 与 dist 两种运行形态
+    // 距包根同深，同一个相对路径都成立）。产物不存在不是错误——开发期没跑
+    // `npm run build` 就是这个形态——但必须留一行日志，"内核起来了、页面 404、
+    // 谁也不知道为什么"是本项目明令禁止的静默失败。
+    const guiDistDir = path.resolve(fileURLToPath(import.meta.url), '../../..', 'dist', 'gui');
+    const guiAvailable = fs.existsSync(path.join(guiDistDir, 'index.html'));
+    if (!guiAvailable) {
+      logger.info(`GUI 静态产物不存在（${guiDistDir}），本次只提供 API 面；构建后重启即可`);
+    }
+
     const api = createApiServer({
+      ...(guiAvailable ? { gui: { distDir: guiDistDir } } : {}),
       eventLog,
       version,
       // 人这一侧的凭据。**只到这里**：它不进 buildMcpConfig、不进 Agent 的环境变量、
