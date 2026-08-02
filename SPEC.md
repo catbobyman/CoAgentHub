@@ -181,6 +181,7 @@ Workspace（数据顶级，单例）
 - **单点真相：内核中心持久事件日志**（PG）。所有消息经 MCP 工具写入，内核投递，GUI/CLI 订阅同一条流。
 - **事件带关联字段**：`team_id` + 可选 `project_id` / `task_id` / `conversation_id` ——消息只存一份，各视图按字段过滤投影（项目活动页 = 按 project_id 投影；团队页 = 完整频道）。
 - **会话组织**：人机频道（你↔Manager）、每团队频道、任务线程；展示层按 §4 对象模型投影。
+- **团队频道人侧发言**：`发布`（默认）只落 `team.channel.message`，零投递、零唤醒；`@成员` 只唤醒一个可唤醒的团队成员；`请协调者` 唤醒该团队 Leader，无 Leader 时回落 Manager。
 - **唤醒**：消息定向到 Sleeping Agent → 内核 resume 其会话并注入消息与线程上下文；Active 则排队投递。
 - **周期监控内核化，无 Agent Heartbeat**：任务超时、进程健康、定时到期由内核定时器发现，构造带上下文的事件定向唤醒相关 Agent。Agent 只在有事时烧额度。
 - **断线补收**：per-Agent 消费游标，重启后补投。
@@ -352,6 +353,7 @@ coagent status
 coagent inbox [list|show|approve|reject]
 coagent watch <type:id>
 coagent say <type:id> "..." [--interrupt]
+coagent say team:<name> "..." [--mention <agent> | --coordinator]
 
 # 确定性控制平面
 coagent task list|show|create|assign|reassign|pause|resume|cancel|retry
@@ -367,6 +369,7 @@ coagent emergency-stop --all --yes
 ```
 
 - 目标格式 `task:tsk_042` / `project:prj_007` / `team:frontend`；名称仅作便利别名。
+- `say team:` 默认是只发布、不唤醒；`--mention` 定向唤醒一个团队成员，`--coordinator` 唤醒团队 Leader（无 Leader 回落 Manager），两 flag 互斥且频道目标不接受 `--interrupt`。
 - repo 目录内 `coagent do` 按仓库注册表自动路由到管辖团队，**必须显示路由到哪与原因**，不静默猜测。
 - **统一脚本协议**：`--json --jsonl --quiet --yes --wait/--no-wait --timeout --workspace --project --team --no-daemon-start`；stdout 只出结果/结构化数据，stderr 出进度/警告/日志；成功、未找到、冲突、审批拒绝、超时有稳定退出码。
 
