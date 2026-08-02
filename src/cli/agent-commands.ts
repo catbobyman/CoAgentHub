@@ -68,16 +68,21 @@ export function resolveAgentRef(raw: string): string {
   return target.id;
 }
 
-type SayTarget = { type: 'agent' | 'task' | 'conversation'; id: string };
+type SayTarget = { type: 'agent' | 'task' | 'conversation' | 'team'; id: string };
 
 /** `say` 的目标类型是纯语法，可在任何守护进程探测之前确定。 */
 export function resolveSayTarget(raw: string): SayTarget {
   if (!raw.includes(':')) return { type: 'agent', id: raw };
   const target = parseTargetRef(raw);
-  if (target.type !== 'agent' && target.type !== 'task' && target.type !== 'conversation') {
+  if (
+    target.type !== 'agent' &&
+    target.type !== 'task' &&
+    target.type !== 'conversation' &&
+    target.type !== 'team'
+  ) {
     throw new CoagentError(
       'invalid_request',
-      `say 只接受 agent 目标、task 目标或 conversation 目标，实得 "${raw}"。`,
+      `say 只接受 agent、task、conversation 或 team 目标，实得 "${raw}"。`,
       { details: { ref: raw, type: target.type } },
     );
   }
@@ -453,16 +458,40 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
 
   addScriptOptions(program.command('say'))
     .description(
-      '给目标发一条消息（agent:<id 或名称> / task:<任务 id> / conversation:<会话 id>）',
+      '给目标发一条消息（agent:<id 或名称> / task:<任务 id> / conversation:<会话 id> / team:<团队名>）',
     )
-    .argument('<目标>', '形如 agent:worker-1 / task:tsk_042 / conversation:cnv_007')
+    .argument('<目标>', '形如 agent:worker-1 / task:tsk_042 / conversation:cnv_007 / team:core')
     .argument('<消息>', '消息正文')
     .option('--interrupt', '立即打断当前回合（默认排队，回合结束后注入）；agent 与 task 目标有效')
+    .option('--mention <Agent>', '团队频道中定向点名一位成员并唤醒（可用 id 或名称）')
+    .option('--coordinator', '团队频道中请该团队的协调者处理')
     .action(async (target: string, text: string, _options, command: Command) => {
       const out = scriptOptions(command);
       await runCommand(out, async () => {
-        const interrupt = Boolean(command.opts().interrupt);
+        const opts = command.opts();
+        const interrupt = Boolean(opts.interrupt);
+        const mentionRaw = opts.mention === undefined ? undefined : String(opts.mention);
+        const coordinator = Boolean(opts.coordinator);
         const resolvedTarget = resolveSayTarget(target);
+        if (mentionRaw !== undefined && coordinator) {
+          throw new CoagentError(
+            'invalid_request',
+            '--mention 与 --coordinator 是团队频道的两种定向档位，不能同时使用。',
+          );
+        }
+        if (resolvedTarget.type !== 'team' && (mentionRaw !== undefined || coordinator)) {
+          throw new CoagentError(
+            'invalid_request',
+            '--mention 与 --coordinator 只对 team:<团队名> 目标有效，不会对其他目标静默忽略。',
+          );
+        }
+        if (resolvedTarget.type === 'team' && interrupt) {
+          throw new CoagentError(
+            'invalid_request',
+            '--interrupt 对团队频道无效：频道没有“当前回合”。' +
+              '请用默认发布档、--mention <Agent> 或 --coordinator。',
+          );
+        }
         if (resolvedTarget.type === 'conversation' && interrupt) {
           throw new CoagentError(
             'invalid_request',
@@ -472,7 +501,52 @@ export function registerAgentCommands(program: Command, ctx: AgentCommandContext
               '要打断一件事上的所有人，用 `coagent say task:<任务 id> "…" --interrupt`。',
           );
         }
+        // mention 也是纯本地目标语法；前缀写错不值得启动或探测守护进程。
+        const mention = mentionRaw === undefined ? undefined : resolveAgentRef(mentionRaw);
         const { client } = await connect(out, resolveAutoStart(command));
+
+        if (resolvedTarget.type === 'team') {
+          const result = await client.post<{
+            team: string;
+            eventId: string;
+            mode: 'publish' | 'mention' | 'coordinator';
+            deliveredTo: string[];
+            undelivered: Array<{ agentId: string; reason: string }>;
+            recipient?: string;
+            resolution?: 'team_leader' | 'team_has_no_leader_fallback_manager';
+          }>(`/api/teams/${encodeRef(resolvedTarget.id)}/messages`, {
+            text,
+            ...(mention !== undefined ? { mention } : {}),
+            ...(coordinator ? { coordinator: true } : {}),
+          });
+          printResult(
+            result,
+            () => {
+              const lines = [`消息已发布到团队 ${result.team} 频道。`];
+              if (result.mode === 'publish') {
+                lines.push('发布档不会投递或唤醒任何 Agent。');
+              } else if (result.deliveredTo.length > 0) {
+                if (result.mode === 'coordinator') {
+                  lines.push(
+                    `已请协调者 ${result.recipient ?? result.deliveredTo[0]} 处理。` +
+                      (result.resolution ? `解析依据：${result.resolution}。` : ''),
+                  );
+                } else {
+                  lines.push(`已定向投递并唤醒：${result.deliveredTo.join('、')}。`);
+                }
+              } else {
+                lines.push('本条未能唤醒目标 Agent。');
+              }
+              for (const failed of result.undelivered) {
+                lines.push(`⚠ ${failed.agentId} 没收到：${failed.reason}`);
+              }
+              lines.push(`继续查看频道：coagent watch team:${result.team}`);
+              return lines.join('\n');
+            },
+            out,
+          );
+          return EXIT_OK;
+        }
 
         /**
          * 人往**任务线程**插话（15 号票；SPEC §7 人类介入原语之首）。

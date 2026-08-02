@@ -25,7 +25,8 @@ coagent
 coagent status
 coagent do "<诉求>" [--agent <Agent>] [--project <项目>] [--team <团队>] [--direct]
                          [--review human|auto] [--wait|--no-wait|--detach]
-coagent say <agent:…|task:…|conversation:…> "<消息>" [--interrupt]
+coagent say <agent:…|task:…|conversation:…|team:…> "<消息>" [--interrupt]
+                         [--mention <Agent> | --coordinator]
 coagent watch <agent:…|task:…|conversation:…|project:…|team:…>
 coagent inbox list|show|approve|reject
 
@@ -66,6 +67,8 @@ coagent task assign task:tsk_042 --agent api-worker --note "现在可以开工"
 前缀不是注释：把 `project:` 引用传给只接受 `task:` 的命令会直接失败，不会剥掉前缀后猜测。Task、Conversation 和 Space 不按标题做模糊匹配。
 
 `say --interrupt` 只对 Agent 和 Task 目标有效。Task 目标会把消息写入任务线程并投给线程成员；Conversation 目标保留在人机频道中，不能使用 `--interrupt`。
+
+团队频道有三档人侧发言：`coagent say team:<名字> "<消息>"` 默认只发布到频道，不投递、不唤醒任何 Agent；`--mention <Agent>` 定向唤醒一位团队成员；`--coordinator` 请团队 Leader 处理，团队没有 Leader 时由内核回落到 Manager。`--mention` 与 `--coordinator` 互斥，团队频道没有“当前回合”，因此明确拒绝 `--interrupt`。
 
 在仓库目录（或其子目录）运行 `coagent do` 时，CLI 会把调用时的绝对当前目录交给内核，内核按各团队的 `repos.yaml` 自动推断管辖团队。嵌套仓库取最深登记；同一最深根被多个团队登记时返回冲突，要求显式 `--team`，不会按文件顺序猜。`--team` 或 `--agent` 始终优先于目录推断；没有命中时沿用 Manager/唯一 Worker 的现有路由。无论命中、覆盖还是回退，路由目标与原因都会出现在 stderr 的进度说明及 JSON 结果的 `routing.reason` 中。`--workspace` 只切换 CoAgenthub 数据根，不改变这次调用的仓库目录。
 
