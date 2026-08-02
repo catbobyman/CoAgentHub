@@ -462,6 +462,7 @@ async function runCodingChainBody(
     (await env.taskService.get(devTask.id)).status === 'completed' ? true : null,
   );
   const devBranch = `coagent/task/${devTask.id}`;
+  // base 断言一律用断言前现读的实时头：捕获早了会随"分支后来又动了"漂移
   const devHead = git(['rev-parse', `refs/heads/${devBranch}`], repo);
   assert.notEqual(devHead, mainCommit, '任务分支上应有开发的新提交');
   assert.match(git(['log', '--format=%s', `${mainCommit}..${devBranch}`], repo), /feat: src\/rate-limiter\.ts/);
@@ -505,8 +506,11 @@ async function runCodingChainBody(
     async () => (await ledger(env, reviewTask.id))[0] ?? null,
   );
   if (expectations.reviewerBaseIsDevBranch) {
-    // 候选 (b)：评审 worktree 直接以开发分支为 base——台账里 base 就是开发的头
-    assert.equal(reviewRow.base_commit, devHead, '评审现场的 base 应是开发分支的头');
+    // 候选 (b)：评审 worktree 直接以开发分支为 base——台账里 base 就是开发的头。
+    // 断言前现读分支实时头，不拿上面捕获的旧值（依赖"dev 验收后分支不再动"，
+    // 但真动了要失败在"和现在不一样"，而不是失败在和旧捕获不一样）
+    const devHeadNow = git(['rev-parse', `refs/heads/${devBranch}`], repo);
+    assert.equal(reviewRow.base_commit, devHeadNow, '评审现场的 base 应是开发分支的头');
   } else {
     // 候选 (a)：评审 worktree 在默认 base（main）上，改动靠 spec 点名分支名去 diff
     assert.equal(reviewRow.base_commit, mainCommit, '评审现场的 base 应是 main');

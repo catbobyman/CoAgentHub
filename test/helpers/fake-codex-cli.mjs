@@ -197,14 +197,15 @@ function parseDispatchWorktree(text) {
 /**
  * 20 号票 §六.2 实测：评审成员在自己的编码现场里把"开发的本次改动"diff 出来。
  * 坐标从 spec.md 现读（spec 是派单方写的验收依据，评审的判据本来就在那里面）：
- * spec 给了 40 位 commit 就当开发的 base，diff <base>...HEAD；只给了分支名就
- * diff HEAD...<branch>。返回写进 review.md 的正文。
+ * spec 以"基线"上下文点名 40 位 commit 就当开发的 base，diff <base>...HEAD；
+ * 只给了分支名就 diff HEAD...<branch>。返回写进 review.md 的正文。
  */
 function reviewDiffFromSpec(specPath, ownWorktreePath) {
   const spec = fs.readFileSync(specPath, 'utf8');
   const git = (args) =>
     execFileSync('git', args, { cwd: ownWorktreePath, encoding: 'utf8' }).trim();
-  const devBase = /([0-9a-f]{40})/.exec(spec)?.[1] ?? null;
+  // 40-hex 必须锚在"基线"上下文里：spec 里别的 hex（示例输出、引用提交）不是 base
+  const devBase = /基线[\s\S]{0,40}?([0-9a-f]{40})/.exec(spec)?.[1] ?? null;
   const devBranch = /(coagent\/task\/tsk_[A-Za-z0-9]+)/.exec(spec)?.[1] ?? null;
   let range;
   let how;
@@ -215,7 +216,7 @@ function reviewDiffFromSpec(specPath, ownWorktreePath) {
     range = `HEAD...${devBranch}`;
     how = `spec 点名了开发任务分支 ${devBranch}，本次改动 = git diff ${range}`;
   } else {
-    throw new Error('spec.md 里既没有 40 位 base commit 也没有开发任务分支名，评审无从定位本次改动');
+    throw new Error('spec.md 里既没有"基线"锚定的 40 位 base commit，也没有开发任务分支名，评审无从定位本次改动');
   }
   const stat = git(['diff', range, '--stat']);
   const nameOnly = git(['diff', range, '--name-only']);

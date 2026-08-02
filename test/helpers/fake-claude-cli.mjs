@@ -283,9 +283,14 @@ async function runManagerFlow(text) {
  *              { title, assignee, specTemplate, repoName?, reposBaseOnDevBranch?,
  *                reposDefault? }。specTemplate 里的 {devBranch} 换成刚验收任务的
  *              分支名（coagent/task/<taskId>），{devBase} 换成从该任务 worktree.md
- *              现读的 base commit——派单方验收时本该真的打开投影看。两个 repos 旗标
- *              对应设计素材 20 §六.2 的两个候选：评审现场以开发分支为 base（true），
- *              或按默认 base 建现场、靠 spec 点名分支名去 diff（reposDefault）。
+ *              现读的 base commit——派单方验收时本该真的打开投影看；用了 {devBase}
+ *              却读不到时当场 throw（不静默换空串），替换后有残留 {xxx} 占位符也
+ *              throw（防笔误）。两个 repos 旗标对应设计素材 20 §六.2 的两个候选：
+ *              评审现场以开发分支为 base（true），或按默认 base 建现场、靠 spec
+ *              点名分支名去 diff（reposDefault）。
+ *              已知边界："只派一次"靠 followUpSent 标记，它只随 leaderStateFile
+ *              跨进程存续——未配 leaderStateFile 时进程重启后标记丢失，可能重复
+ *              追派；需跨进程去重的场景必须配 leaderStateFile。
  *
  * ## 它怎么知道"该收尾了"
  *
@@ -417,23 +422,36 @@ async function runLeaderSegment(text) {
         writeLeaderState();
         const devBranch = `coagent/task/${taskId}`;
         // {devBase} 从刚验收任务的 worktree.md（内核投影）现读 base commit——
-        // 验收方该真的打开它看；非编码任务读不到就是空串，由 specTemplate 作者负责不用它。
+        // 验收方该真的打开它看。读不到而 specTemplate 又用了 {devBase} 时**当场
+        // throw 带原因**——静默换成空串会让"git diff ...HEAD"这种残句进 spec，
+        // 评审拿到的判据是坏的却没有任何报错。
         let devBase = '';
+        let devBaseWhy = '该任务的验收消息里没有"Worker 的结果"路径，无从定位 worktree.md';
         const acceptedResultPath = /Worker 的结果：(.+)/.exec(text)?.[1]?.trim() ?? null;
         if (acceptedResultPath !== null) {
+          const projectionPath = path.join(path.dirname(acceptedResultPath), 'worktree.md');
           try {
-            const projection = fs.readFileSync(
-              path.join(path.dirname(acceptedResultPath), 'worktree.md'),
-              'utf8',
-            );
+            const projection = fs.readFileSync(projectionPath, 'utf8');
             devBase = /- base：.+?（([0-9a-f]{40})）/.exec(projection)?.[1] ?? '';
+            if (devBase === '') devBaseWhy = `${projectionPath} 里没有 base commit 行`;
           } catch {
-            /* 没有投影可读就留空 */
+            devBaseWhy = `读不到 ${projectionPath}（非编码任务没有编码投影）`;
           }
         }
-        const followUpSpec = String(followUp.specTemplate ?? '')
+        const specTemplate = String(followUp.specTemplate ?? '');
+        if (specTemplate.includes('{devBase}') && devBase === '') {
+          throw new Error(`specTemplate 用了 {devBase} 但解析不到 base commit：${devBaseWhy}`);
+        }
+        const followUpSpec = specTemplate
           .replaceAll('{devBranch}', devBranch)
           .replaceAll('{devBase}', devBase);
+        // 替换后扫残留 {xxx}：占位符名笔误（如 {devBrach}）不该静默进 spec
+        const leftovers = followUpSpec.match(/\{[A-Za-z][A-Za-z0-9]*\}/g);
+        if (leftovers !== null) {
+          throw new Error(
+            `specTemplate 替换后仍残留占位符 ${[...new Set(leftovers)].join('、')}——疑似笔误，不许静默进 spec`,
+          );
+        }
         const followUpRepos = followUp.reposBaseOnDevBranch === true
           ? [{ name: followUp.repoName, base: devBranch }]
           : followUp.reposDefault === true
