@@ -4,11 +4,13 @@
  * - selectedObject 是唯一路由状态，hash 是它的持久化投影（刷新回位）；
  * - 首启动默认选中 Workspace 根（主视图 = 工作台占位，17 号票）；
  * - 连接横幅挂在上下文栏下方（reconnecting / 补收计数）；
- * - 检查器内容本波是占位，折叠开关归外壳（介入原语不放这儿——它可被隐藏）。
+ * - 检查器内容由 ../inspector 提供（task → 四区只读），折叠开关归外壳
+ *   （介入原语不放这儿——它可被隐藏）。
  */
 import { useEffect, useMemo, useState } from 'react';
 import type { ApiClient, TimelineHub } from '../api/contract.js';
 import { useT } from '../i18n/index.js';
+import { Inspector } from '../inspector/Inspector.js';
 import { ConnectionBanner } from './ConnectionBanner.js';
 import { MainView } from './MainView.js';
 import { Sidebar } from './Sidebar.js';
@@ -111,7 +113,7 @@ export function Shell(props: ShellProps) {
           </main>
           {inspectorOpen ? (
             <aside className={styles.inspector} aria-label={t('shell.inspector.label')}>
-              <p className={styles.placeholderBody}>{t('shell.inspector.placeholder')}</p>
+              <Inspector selected={selected} api={props.api} hub={props.hub} />
             </aside>
           ) : null}
         </div>

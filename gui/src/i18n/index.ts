@@ -12,11 +12,12 @@
 import { zhCN } from './zh-CN.js';
 import { zhShell } from './zh-CN-shell.js';
 import { zhRoom } from './zh-CN-room.js';
+import { zhInspector } from './zh-CN-inspector.js';
 
-// 目录分三片（base / shell / room）只为并行开发的文件所有权，键空间是一个整体。
-// 键重名会在这里被静默后者覆盖——所以三片各带前缀（shell. / room.），
-// gui-conventions 若将来要执法前缀，落点也在这三个文件。
-const zhAll = { ...zhCN, ...zhShell, ...zhRoom } as const;
+// 目录分片（base / shell / room / inspector）只为并行开发的文件所有权，键空间是一个整体。
+// 键重名会在这里被静默后者覆盖——所以各片各带前缀（shell. / room. / inspector.），
+// gui-conventions 若将来要执法前缀，落点也在这几个文件。
+const zhAll = { ...zhCN, ...zhShell, ...zhRoom, ...zhInspector } as const;
 
 export type MessageKey = keyof typeof zhAll;
 export type MessageParams = Record<string, string | number>;
