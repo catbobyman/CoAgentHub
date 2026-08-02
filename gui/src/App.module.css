@@ -1,0 +1,66 @@
+/* 三栏骨架占位样式：只许引用 tokens.css 的语义令牌，禁裸色值/裸阴影/裸圆角。 */
+
+.shell {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  grid-template-columns: 260px 1fr 300px;
+  grid-template-areas:
+    'topbar topbar topbar'
+    'tree main inspector';
+  height: 100dvh;
+  background: var(--cah-surface);
+  color: var(--cah-text);
+  font-family: var(--cah-font-sans);
+  font-size: 14px;
+}
+
+.topbar {
+  grid-area: topbar;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 16px;
+  background: var(--cah-surface-raised);
+  border-bottom: 1px solid var(--cah-line);
+}
+
+.title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.subtitle {
+  color: var(--cah-text-muted);
+  font-size: 12px;
+}
+
+.tree {
+  grid-area: tree;
+  background: var(--cah-surface-raised);
+  border-right: 1px solid var(--cah-line);
+  padding: 12px;
+  overflow-y: auto;
+}
+
+.main {
+  grid-area: main;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+.inspector {
+  grid-area: inspector;
+  background: var(--cah-surface-raised);
+  border-left: 1px solid var(--cah-line);
+  padding: 12px;
+  overflow-y: auto;
+}
+
+.placeholder {
+  border: 1px dashed var(--cah-line);
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text-muted);
+  padding: 12px;
+}
