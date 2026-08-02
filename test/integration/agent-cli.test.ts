@@ -231,7 +231,9 @@ ${created.stdout}`);
     await runCli(['daemon', 'start']);
     const result = await runCli(['say', 'project:prj_1', 'hi']);
     assert.equal(result.code, 2, '参数不合法应为退出码 2');
-    assert.match(result.stdout + result.stderr, /只接受 agent 目标/);
+    // 文案随 say 的目标面演进（19 号票加 task/conversation、26 号票加 team）；
+    // 断言钉的是"报用法错误并列出合法目标集"这条路，不钉历史措辞
+    assert.match(result.stdout + result.stderr, /只接受 agent、task、conversation 或 team 目标/);
   });
 
   /**
