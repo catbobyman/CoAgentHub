@@ -23,6 +23,11 @@
  *   alwaysCrash     每个回合都崩（用于验"重试耗尽")
  *   emitToolUse     回合中带一次工具调用与结果
  *   emitRateLimit   'retry' | 'exhausted'
+ *   emitRateLimitEvent  true 或 { status, resetsAt, rateLimitType, overageStatus,
+ *                     overageDisabledReason, isUsingOverage }：每回合发一条
+ *                     rate_limit_event 播报行（形状照 2.1.220 已登录状态的真实输出，
+ *                     见 adapters/claude-code/normalize.ts 的 normalizeRateLimitEvent）。
+ *                     status 'rejected' 即"额度耗尽"，11 号票据此验冻结/解冻链路。
  *   emitUnknownLine 发一行未来版本的未知事件
  *   emitApiError    以 is_api_error_message 形态发平台错误
  *   turnDelayMs     回合里的文本与 result 之间停这么久（用于验"回合中到达的消息排队"）
@@ -584,6 +589,26 @@ async function handleUserMessage(text) {
 
   if (behavior.emitRateLimit === 'retry') {
     emit({ type: 'system', subtype: 'api_retry', error: 'rate_limit', attempt: 1, delayMs: 2000 });
+  }
+
+  // 额度播报行（11 号票）：形状照抄 2.1.220 已登录状态每回合一次的真实输出——
+  // 外层 rate_limit_event、内层 rate_limit_info。status 'rejected' 即耗尽，
+  // 冻结/解冻链路测试靠它；默认 'allowed'（正常播报，只更新快照不该冻结）。
+  if (behavior.emitRateLimitEvent) {
+    const rl = behavior.emitRateLimitEvent === true ? {} : behavior.emitRateLimitEvent;
+    emit({
+      type: 'rate_limit_event',
+      rate_limit_info: {
+        status: rl.status ?? 'allowed',
+        resetsAt: rl.resetsAt ?? Math.floor(Date.now() / 1000) + 3600,
+        rateLimitType: rl.rateLimitType ?? 'five_hour',
+        overageStatus: rl.overageStatus ?? 'rejected',
+        overageDisabledReason: rl.overageDisabledReason ?? 'out_of_credits',
+        isUsingOverage: rl.isUsingOverage ?? false,
+      },
+      uuid: randomUUID(),
+      session_id: sessionId,
+    });
   }
 
   if (behavior.emitApiError) {

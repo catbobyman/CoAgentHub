@@ -22,6 +22,7 @@ import { ApprovalService } from './approvals/service.js';
 import { createApprovalGate } from './approvals/gate.js';
 import { MCP_SERVER_NAME } from './mcp/config.js';
 import { AgentMonitor } from './agents/monitor.js';
+import { VendorPools } from './quota/pool.js';
 import { NOTIFICATION_EVENT_TYPES } from './agents/events.js';
 import { AgentStore } from './agents/store.js';
 import { createManagerService, DEFAULT_MANAGER_NAME, type ManagerService } from './agents/manager.js';
@@ -100,6 +101,14 @@ export interface RunningKernel {
   emergencyService: EmergencyService;
   /** Manager 单例（SPEC §5）：人机频道的对面，也是派单与总验收的那一层 */
   managerService: ManagerService;
+  /**
+   * 厂商分池与额度冻结（11 号票；SPEC §6）。
+   *
+   * 实现 {@link import('./quota/pool.js').VendorPoolGate}——那是阶段二 supervisor 与
+   * taskService 两路派单门控的既定签名接缝。冻结状态订阅事件日志自动维护，
+   * 到期解冻由 monitor.sweep 驱动。
+   */
+  quotaPools: VendorPools;
   host: string;
   port: number;
   /** 供 /api/status 汇报的附加信息；后续模块自行注册 */
@@ -336,10 +345,31 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       );
     }
 
+    // 厂商分池与额度冻结（11 号票阶段一；SPEC §6）。构造在监督者之前、监控器之前：
+    // 监控器的 sweep 每轮要调它的 releaseExpired，阶段二监督者与任务服务还要拿它的
+    // VendorPoolGate 做派单门控。能力矩阵取自适配器自己的声明，不在这里另抄一份
+    // "哪家有额度信号"（与 approvalGate 的 capabilitiesOf 同款理由）。
+    const quotaPools = new VendorPools({
+      eventLog,
+      maxConcurrent: {
+        'claude-code': config.agents.vendors.claudeCode.maxConcurrentTurns,
+        codex: config.agents.vendors.codex.maxConcurrentTurns,
+        kimi: config.agents.vendors.kimi.maxConcurrentTurns,
+      },
+      capabilitiesOf: (vendor) => registry.get(vendor).capabilities,
+      onLog: (message) => logger.info(message),
+      onError: (error) => logger.error('厂商额度池出错', error),
+    });
+    // 冻结消费者上线：agent.quota.limited（exhausted）→ 冻结该厂商池并通知人
+    const detachQuotaPools = quotaPools.attach();
+
     const supervisor = new AgentSupervisor({
       db,
       eventLog,
       registry,
+      // 厂商池闸门（11 号票阶段二）：回合并发上限与冻结停派的唯一执法点。
+      // 必填——缺了它"上限与冻结不生效且不报错"。
+      pools: quotaPools,
       settings: {
         maxResumeRetries: config.agents.maxResumeRetries,
         resumeBackoffMs: config.agents.resumeBackoffMs,
@@ -458,6 +488,9 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       // 缺了的话 delegate 带 repos 会在内核里炸，而不是静默不建现场。
       worktrees: new WorktreeService({ worktreesRoot: config.paths.worktrees, db }),
       repos: repoService,
+      // 同一个池实例喂两路（11 号票）：supervisor 管"回合能不能起"，taskService
+      // 管"单能不能派"——判据同源，才不会出现"派单被拦、回合照跑"的分叉。
+      quota: quotaPools,
       // 防循环三段式的两个上限（21 号票），来自 shared/config.ts（可配置，
       // 且启动时已校验 maxNoProgressMessages > maxChainDepth）。
       loopGuard: {
@@ -513,6 +546,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       supervisor,
       taskService,
       eventLog,
+      // 池不持有自己的定时器（唯一周期定时器纪律），到期解冻跟着 sweep 走
+      quotaPools,
       settings: {
         intervalMs: config.agents.monitorIntervalMs,
         taskAckTimeoutMs: config.agents.taskAckTimeoutMs,
@@ -570,6 +605,9 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         pending: approvalService.pendingCount(),
         timeoutMs: config.agents.approvalTimeoutMs,
       }),
+      // 厂商池快照（11 号票）：哪几家冻着、各自的并发占用与排队数。
+      // 冻结是要人知道的一等故障态，`coagent status` 上看得见才不算藏着。
+      pools: () => quotaPools.poolSnapshot(),
       postgres: async () => ({
         container: pgContainer,
         url: externalPostgresUrl ? '(外部 PostgreSQL)' : postgres.displayUrl,
@@ -594,6 +632,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       teamService,
       repoService,
       emergencyService,
+      // 池的第三路出口（11 号票）：/api/quota/pools 快照 + 人工解冻入口
+      quotaPools,
       agentStore,
       managerService,
       approvalGate,
@@ -609,6 +649,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     cleanup.push(() => api.close());
     cleanup.push(async () => {
       unsubscribeAgentFailed();
+      detachQuotaPools();
       await monitor.stop();
     });
     cleanup.push(() => supervisor.stopAll());
@@ -649,6 +690,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       teamService,
       emergencyService,
       managerService,
+      quotaPools,
       host: address.host,
       port: address.port,
       statusProviders,
@@ -663,6 +705,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
         // 退订要在停监控之前：留着的话，停机过程中产生的一条 agentFailed
         // 会在连接池关掉之后发查询，症状是停机流程整个挂住。
         unsubscribeAgentFailed();
+        // 额度池订阅同理：停机过程中的 quota.limited 不该再触发冻结通知的追加
+        detachQuotaPools();
         // 监控器先停：它持有周期定时器且会在扫描中发查询，晚于连接池关闭就会挂住
         await monitor.stop().catch((e) => logger.error('停止内核监控失败', e));
         // Agent 子进程必须在关连接池之前停干净：留下的 CLI 进程会变成孤儿，

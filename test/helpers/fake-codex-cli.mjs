@@ -39,6 +39,10 @@
  *   commandFails      上面那次命令以 status=failed / exit_code=1 收尾
  *   emitErrorItem     发一条 item.type === "error"（平台错误伪装成条目）
  *   emitTopLevelError 发一条顶层 {"type":"error"}
+ *   emitUsageLimit    额度耗尽形状（11 号票）：error 条目 + 顶层 error + turn.failed
+ *                     三层同一句话，文案照 normalize 的限流正则（"hit your usage limit"），
+ *                     发完即 exit(1)。值可给 { resetsAt: <epoch 秒> }，会写进
+ *                     "resets_at: N" 供 normalize 提出解冻时刻
  *   emitUnknownLine   发一行未来版本的未知事件
  *   emitReasoning     发一条 reasoning 条目
  *   turnFailed        以 turn.failed 收尾，message 取该字段的值
@@ -244,6 +248,23 @@ async function runTurn(prompt) {
 
   let itemSeq = 0;
   const nextItemId = () => `item_${itemSeq++}`;
+
+  if (behavior.emitUsageLimit) {
+    // 额度耗尽的实测形状（codex/normalize.ts 文件头）：平台错误先以一条普通条目
+    // 出现，顶层 error 再重复一次，最后 turn.failed 收尾——三层同一句话。
+    // 额度耗尽的回合没有任何助手文本，所以它在所有正常输出之前。
+    const opts = behavior.emitUsageLimit === true ? {} : behavior.emitUsageLimit;
+    const resets =
+      typeof opts.resetsAt === 'number'
+        ? ` Your usage resets at resets_at: ${opts.resetsAt}.`
+        : '';
+    const message =
+      `You've hit your usage limit.${resets} Upgrade to Pro (https://chatgpt.com/pricing) or try again later.`;
+    emit({ type: 'item.completed', item: { id: nextItemId(), type: 'error', message } });
+    emit({ type: 'error', message });
+    emit({ type: 'turn.failed', error: { message } });
+    process.exit(1);
+  }
 
   if (behavior.emitReasoning) {
     emit({ type: 'item.completed', item: { id: nextItemId(), type: 'reasoning', text: '先看一眼需求。' } });

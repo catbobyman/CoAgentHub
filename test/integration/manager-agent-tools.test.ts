@@ -210,3 +210,74 @@ describe('Manager 专属组：行为', () => {
     assert.equal(notifications[0]!.agentId, manager.id);
   });
 });
+
+
+describe('spawn_worker 模板路径的幂等预查（11 号票评审：名字算法与 instantiate 同一份）', () => {
+  function writeResearchTeam(): void {
+    env.writeTeam('research', {
+      'team.yaml': [
+        'name: research',
+        'title: 调研团队',
+        'members:',
+        '  - name: digger',
+        '    role: worker',
+        '    vendor: claude-code',
+        '',
+      ].join('\n'),
+      'prompts/digger.md': '# 挖掘者\n',
+    });
+  }
+
+  it('默认名（<团队>-<成员>）同键重放命中预查，不重复实例化', async () => {
+    const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
+    writeResearchTeam();
+    const client = await connect(manager.token);
+
+    const first = textOf(
+      await client.callTool({
+        name: 'spawn_worker',
+        arguments: { team: 'research', member: 'digger', idempotencyKey: 'spawn-t1' },
+      }),
+    );
+    assert.match(first, /research-digger/);
+
+    const replay = textOf(
+      await client.callTool({
+        name: 'spawn_worker',
+        arguments: { team: 'research', member: 'digger', idempotencyKey: 'spawn-t1' },
+      }),
+    );
+    assert.match(replay, /幂等命中/, '同键重放该在预查命中，而不是再跑一遍 instantiate');
+    const named = (await env.agentStore.list()).filter((a) => a.name === 'research-digger');
+    assert.equal(named.length, 1, '重放不许实例化出第二个同名 Agent');
+  });
+
+  it('显式名带首尾空白：预查与 instantiate 算同一个名字（钉住算法分叉）', async () => {
+    // 曾经的预查名是 `name ?? `${team}-${member}``，instantiate 用的是
+    // `(name ?? defaultAgentName(team, member)).trim()`——显式名带空白时两边
+    // 错开，重放预查 miss，于是再跑一遍 instantiate 撞名称冲突。对齐成同一份
+    // 算法之后，重放照常命中。
+    const manager = await env.createAgent({ name: 'mgr', role: 'manager' });
+    writeResearchTeam();
+    const client = await connect(manager.token);
+
+    const first = textOf(
+      await client.callTool({
+        name: 'spawn_worker',
+        arguments: { team: 'research', member: 'digger', name: 'custom ', idempotencyKey: 'spawn-t2' },
+      }),
+    );
+    assert.match(first, /custom/);
+    const created = await env.agentStore.resolve('custom');
+
+    const replay = textOf(
+      await client.callTool({
+        name: 'spawn_worker',
+        arguments: { team: 'research', member: 'digger', name: 'custom ', idempotencyKey: 'spawn-t2' },
+      }),
+    );
+    assert.match(replay, /幂等命中/, '带空白的显式名重放也该命中（判据一份）');
+    assert.match(replay, new RegExp(created.id));
+    assert.equal((await env.agentStore.list()).filter((a) => a.name === 'custom').length, 1);
+  });
+});

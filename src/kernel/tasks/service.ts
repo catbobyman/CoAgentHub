@@ -56,6 +56,7 @@ import { PROJECT_EVENT_TYPES } from '../projects/events.js';
 import { isProjectOpenForWork } from '../projects/state-machine.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import { SPACE_EVENT_TYPES } from '../spaces/events.js';
+import type { VendorPoolGate } from '../quota/pool.js';
 import type { TeamAssetLookup, TeamRepositoryResolution } from '../teams/types.js';
 import type { WorktreeService } from '../worktrees/service.js';
 import { TaskWorktreeStore } from '../worktrees/store.js';
@@ -161,6 +162,15 @@ export interface TaskServiceOptions {
    * （错误里带已注册名单），不许静默跳过。
    */
   repos: WorkspaceRepoResolver;
+  /**
+   * 厂商池冻结闸门（11 号票阶段二；SPEC §2 约束 2、§6）。**必填**，与 spaces 同款
+   * 理由：做成可选的话，忘了注入的后果是"厂商额度耗尽、池已冻结，派单却照出不误"
+   * ——烧一串必然失败的回合，而任何地方都不报错。
+   *
+   * 任务域只调 {@link VendorPoolGate.assertDispatchAllowed}：冻结判定与通知归
+   * quota 域，这里只认"此刻这家厂商还能不能派"。
+   */
+  quota: VendorPoolGate;
   /**
    * 防循环三段式的两个上限（21 号票）。不给则用 {@link DEFAULT_LOOP_GUARD_SETTINGS}
    * ——测试与暂不关心这两个值的调用方可以不传。真实内核由 shared/config.ts 接入
@@ -440,6 +450,16 @@ export class TaskService {
   private readonly worktreeLedger: TaskWorktreeStore;
 
   constructor(private readonly options: TaskServiceOptions) {
+    // 运行时再拦一道（红线"必填或缺了 throw"）：JS 调用方绕过类型时，缺了闸门等于
+    // "厂商额度池已冻结、派单却照出不误，且不报错"，必须与 AgentSupervisor 同款地
+    // 在构造时就炸，而不是等第一单 delegate 跑出 undefined 调用。
+    if (options.quota === undefined || options.quota === null) {
+      throw new CoagentError(
+        'internal',
+        'TaskService 缺必填依赖 quota（VendorPoolGate）：没有它，厂商额度池冻结时' +
+          '派单照出不误且不报错——这正是 11 号票"设了没生效且不报错"要堵的失败形态。',
+      );
+    }
     this.tasks = new TaskStore(options.db);
     this.conversations = new ConversationStore(options.db);
     this.projects = new ProjectStore(options.db);
@@ -1481,6 +1501,9 @@ export class TaskService {
   ): Promise<{ agent: TaskAgentRef; reason: string }> {
     if (explicit) {
       const agent = await this.options.agents.get(explicit);
+      // 冻结闸（11 号票）：人显式点名的直派也受厂商池约束——指定得再明确，
+      // 冻结的那家厂商此刻也派不出去。在这里炸，下游 startWork 就连会话都不建。
+      this.options.quota.assertDispatchAllowed(agent.vendor);
       return { agent, reason: `你用 --agent 显式指定了 ${agent.name}` };
     }
 
@@ -1536,6 +1559,9 @@ export class TaskService {
     }
 
     const only = usable[0]!;
+    // 冻结闸（11 号票）：自动路由选中的唯一 Worker 所属厂商已冻结时，在这里炸，
+    // 不静默改派给别人——这家冻了不代表别家能接，那是 Manager 的拆解职责。
+    this.options.quota.assertDispatchAllowed(only.vendor);
     return {
       agent: only,
       reason: `${teamId ? `团队 ${teamId} 内` : '当前'}只有 ${only.name} 一个可用 Worker，自动路由给它`,
@@ -1676,6 +1702,10 @@ export class TaskService {
           if (task.projectId !== null) await this.requireProjectOpenForWork(task.projectId);
           const assignee = await this.options.agents.get(request.assignee);
           this.assertExecutableAssignee(assignee);
+          // 厂商池冻结闸（11 号票评审 P1 补齐）：与 doDelegate 同一道闸、同一个
+          // 位置纪律——放在零副作用区（快照/状态迁移/成员同步/投递之前），
+          // 冻结时这一单必然送不到执行者手上，那就一个副作用都不留地拒。
+          this.options.quota.assertDispatchAllowed(assignee.vendor);
           const note = request.note ?? `指派给 ${assignee.name}`;
           const rollbackSnapshot = await this.tasks.snapshotForCompensation(task.id);
           const assigned = await this.applyTransition(task, 'assign_task', {
@@ -1809,6 +1839,11 @@ export class TaskService {
     // 同一条会话里拆两个子任务、又复用了同一个键（模型极爱用 "1" / "retry"），
     // 第二个任务就会被静默回放成第一个——工具报成功、Worker 没活干、没人报错。
     // 加上内容指纹之后，"同一次调用的重试"仍然命中，"换了活的复用键"则不会。
+    //
+    // 注意冻结闸（doDelegate 里的 assertDispatchAllowed）在幂等包装**内侧**：
+    // 重放命中缓存结果时根本不会走到闸门。这是刻意且正确的——冻结拒的是
+    // "新建一次派单"，而重放只是把他**已经派出去**的那一单的结果再给他一遍；
+    // 对一次零副作用的重放抛 quota_frozen，会让调用方以为单没派出去。
     const scope: IdempotencyScope = {
       callerId: input.delegatedBy,
       subjectId: `${input.conversationId ?? '-'}:${fingerprint(
@@ -1857,6 +1892,11 @@ export class TaskService {
     // 让它在"什么都还没建"的时候失败，回滚就完全不必发生。
     const assignee = await this.options.agents.get(input.assignee);
     this.assertExecutableAssignee(assignee);
+    // 厂商池冻结闸（11 号票票面第 4 条）：与"目标不存在"同属前置校验——冻结时
+    // 这一单必然派不出去，那就让它在任务记录/目录/空间/消息一个都没建的时候炸，
+    // 零物化、无回滚、无 delegate_failed 噪音事件。
+    // Manager 经 MCP 的 delegate_task 与人的直派殊途同归到本函数，一道闸管两层。
+    this.options.quota.assertDispatchAllowed(assignee.vendor);
     const constrainedOrRequestedTeamId = await this.resolveEffectiveDelegationTeam({
       conversationId: input.conversationId,
       requestedTeamId: input.teamId,
@@ -3630,6 +3670,11 @@ export class TaskService {
         const task = await this.tasks.require(request.taskId);
         const nextAssignee = await this.options.agents.get(request.assignee);
         this.assertExecutableAssignee(nextAssignee);
+        // 厂商池冻结闸（11 号票评审 P1 补齐）：改派 = 把同一个任务派给一个**新**
+        // 执行者，与 doDelegate 同一道闸。放在零副作用区（状态迁移/空间成员替换/
+        // 通知之前）：新执行者的池冻结时这单必然送不到，那就原样留下旧执行者，
+        // 一个副作用都不留地拒。
+        this.options.quota.assertDispatchAllowed(nextAssignee.vendor);
         if (task.assigneeAgentId === null) {
           throw new CoagentError('precondition_failed', `任务 ${task.id} 当前没有执行者，不能按改派处理`, {
             details: { taskId: task.id },

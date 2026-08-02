@@ -11,6 +11,7 @@ import {
   EmergencyService,
   EMERGENCY_EVENT_TYPES,
 } from '../../src/kernel/emergency/service.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 let env: TaskTestEnv;
 let supervisor: AgentSupervisor;
@@ -21,6 +22,7 @@ beforeEach(async () => {
   env = await createTaskTestEnv();
   scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-emergency-safety-'));
   supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: env.testDb.db,
     eventLog: env.eventLog,
     registry: createAdapterRegistry({ scratchDir }),

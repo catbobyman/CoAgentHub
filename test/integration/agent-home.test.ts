@@ -12,6 +12,7 @@ import { AGENT_EVENT_TYPES } from '../../src/kernel/agents/events.js';
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import { resolveDataPaths, type DataPaths } from '../../src/shared/paths.js';
 import { AGENT_HOME_NOTE_FILES } from '../../src/kernel/prompts/agent-home.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * per-Agent 平台家目录（07 号票路线 C，设计 §三 / §十五 C1 平台层）。
@@ -42,6 +43,7 @@ function makeSupervisor(options: { withPaths?: boolean } = {}): AgentSupervisor 
     },
   });
   return new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,
@@ -163,6 +165,7 @@ describe('per-Agent 平台家目录（07 号票路线 C）', () => {
       claudeCode: { command: path.join(scratchDir, 'no-such-dir', 'no-such-cli') },
     });
     const supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,

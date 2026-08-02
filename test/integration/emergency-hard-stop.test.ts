@@ -9,6 +9,7 @@ import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
 import { createTestDb, type TestDb } from '../helpers/db.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 const FAKE_CLI = path.join(ROOT, 'test', 'helpers', 'fake-claude-cli.mjs');
@@ -23,6 +24,7 @@ beforeEach(async () => {
   workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-emergency-cwd-'));
   scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-emergency-scratch-'));
   supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog: new EventLog(testDb.db),
     registry: createAdapterRegistry({

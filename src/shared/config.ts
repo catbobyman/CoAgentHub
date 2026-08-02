@@ -120,6 +120,15 @@ export interface VendorCliConfig {
    *     之外的定制一起关掉，波及面远大于此。
    */
   settingSources: string;
+  /**
+   * 这家厂商允许同时在跑的回合数上限（11 号票厂商分池；SPEC §6："并发与额度：
+   * 按厂商分池（如 Claude 3 / Codex 2 / Kimi 2，可配）。内核门控'同时在跑回合数'"）。
+   *
+   * 门控的是**账号级**资源：同一家 CLI 的所有 Agent 共享同一个订阅账号的
+   * 5h 窗口与周上限（SPEC §2 约束 2），所以上限挂在厂商配置上而不是 per-Agent。
+   * 默认 3（Claude Code）。必须是正整数——0 等于永久停派，启动即报错。
+   */
+  maxConcurrentTurns: number;
 }
 
 export interface AgentsConfig {
@@ -272,6 +281,8 @@ export interface CodexVendorConfig {
    * Codex 只有这两档，没有 Claude Code 的 `--strict-mcp-config` 那种只收紧 MCP 的做法。
    */
   ignoreUserConfig: boolean;
+  /** 同 {@link VendorCliConfig.maxConcurrentTurns}，默认 2（Codex）。 */
+  maxConcurrentTurns: number;
 }
 
 /**
@@ -306,6 +317,8 @@ export interface KimiVendorConfig {
    * 判据与理由见 adapters/kimi/adapter.ts 的 `kimiNoSandboxRefusal`。
    */
   noSandbox: 'refuse-create' | 'accept-risk';
+  /** 同 {@link VendorCliConfig.maxConcurrentTurns}，默认 2（Kimi）。 */
+  maxConcurrentTurns: number;
 }
 
 export interface KernelConfig {  host: string;
@@ -363,6 +376,23 @@ function parseCount(value: string | number | undefined, fallback: number, label:
   const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isInteger(n) || n < 0) {
     throw new CoagentError('invalid_request', `${label} 必须是非负整数，实得 "${value}"`, {
+      details: { value },
+    });
+  }
+  return n;
+}
+
+/**
+ * 解析正整数配置项（11 号票的厂商并发上限）。
+ *
+ * 与 parseCount 的差别就在 `<= 0`：并发上限为 0 等于这家厂商永久停派——
+ * 那不是一种"档位"，是一个写错了的配置。悄悄接受它，症状会是"这家的 Agent
+ * 永远排不上回合"，与冻结、与崩溃长得都不像，极难定位。
+ */
+function parsePositiveCount(value: string | number | undefined, fallback: number, label: string): number {
+  const n = parseCount(value, fallback, label);
+  if (n <= 0) {
+    throw new CoagentError('invalid_request', `${label} 必须是正整数，实得 "${value}"`, {
       details: { value },
     });
   }
@@ -580,6 +610,11 @@ function loadAgentsConfig(
         model: env.COAGENTHUB_CLAUDE_MODEL ?? claude.model ?? null,
         settingSources:
           env.COAGENTHUB_CLAUDE_SETTING_SOURCES ?? claude.settingSources ?? 'user,project,local',
+        maxConcurrentTurns: parsePositiveCount(
+          env.COAGENTHUB_CLAUDE_MAX_CONCURRENT_TURNS ?? claude.maxConcurrentTurns,
+          3,
+          'agents.vendors.claudeCode.maxConcurrentTurns',
+        ),
       },
       codex: {
         command: env.COAGENTHUB_CODEX_COMMAND ?? codex.command ?? 'codex',
@@ -595,6 +630,11 @@ function loadAgentsConfig(
           false,
           'agents.vendors.codex.ignoreUserConfig',
         ),
+        maxConcurrentTurns: parsePositiveCount(
+          env.COAGENTHUB_CODEX_MAX_CONCURRENT_TURNS ?? codex.maxConcurrentTurns,
+          2,
+          'agents.vendors.codex.maxConcurrentTurns',
+        ),
       },
       kimi: {
         command: env.COAGENTHUB_KIMI_COMMAND ?? kimi.command ?? 'kimi',
@@ -605,6 +645,11 @@ function loadAgentsConfig(
         ),
         model: env.COAGENTHUB_KIMI_MODEL ?? kimi.model ?? null,
         noSandbox: kimiNoSandbox,
+        maxConcurrentTurns: parsePositiveCount(
+          env.COAGENTHUB_KIMI_MAX_CONCURRENT_TURNS ?? kimi.maxConcurrentTurns,
+          2,
+          'agents.vendors.kimi.maxConcurrentTurns',
+        ),
       },
     },
   };

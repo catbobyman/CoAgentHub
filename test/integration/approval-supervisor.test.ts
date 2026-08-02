@@ -15,6 +15,7 @@ import { approvalToolRef } from '../../src/kernel/adapters/approval.js';
 import type { ApprovalPort } from '../../src/kernel/approvals/service.js';
 import type { ApprovalPolicy } from '../../src/shared/config.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * 逐操作审批在**拉进程这一侧**的执法（15 号票；SPEC §2 约束 5）。
@@ -70,6 +71,7 @@ function makeSupervisor(options: {
     },
   });
   return new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,

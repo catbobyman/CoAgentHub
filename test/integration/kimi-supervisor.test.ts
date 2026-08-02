@@ -15,6 +15,7 @@ import type { KernelEvent } from '../../src/kernel/events/types.js';
 import { execFileSync } from 'node:child_process';
 import { WorktreeService } from '../../src/kernel/worktrees/service.js';
 import { resolveDataPaths, type DataPaths } from '../../src/shared/paths.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * **Kimi 跑在真的监督者上**：退化路径（按需 spawn + resume）对上层是不是真的透明。
@@ -69,6 +70,7 @@ function buildSupervisor(
     },
   });
   return new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,
@@ -426,6 +428,7 @@ describe('Kimi 落进内核：事件与 Claude 同构，退化路径对上层透
       kimi: { command: 'kimi-not-installed-xyz', noSandbox: 'accept-risk', kimiHome },
     });
     supervisor = new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
       db: testDb.db,
       eventLog,
       registry,

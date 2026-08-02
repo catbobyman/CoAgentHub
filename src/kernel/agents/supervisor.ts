@@ -14,9 +14,12 @@ import type {
   NormalizedEvent,
   PermissionPolicy,
   SessionExit,
+  VendorId,
 } from '../adapters/types.js';
 import { approvalRefusalError } from '../adapters/approval.js';
 import type { ApprovalGate } from '../approvals/gate.js';
+import { fingerprint, IdempotencyGuard, SerialChains } from '../events/idempotency.js';
+import type { VendorPoolGate } from '../quota/pool.js';
 import { composeSystemPrompt } from '../prompts/protocol.js';
 import { renderDynamicLayer, type DynamicContext } from '../prompts/dynamic.js';
 import { renderMessagePacket, type InjectionReason, type PendingMessage } from '../prompts/injection.js';
@@ -32,6 +35,10 @@ import { wakesOnMessage, type AgentRecord, type AgentState, type CreateAgentInpu
  *   1. 把 Agent 的当前态（活/睡/停用/异常、会话 id、工作目录）维护在 DB 里；
  *   2. 把适配器吐出来的归一化事件挂上关联字段写进事件日志；
  *   3. 进程意外退出时**有限次 resume 重试**，耗尽则标异常并通知人。
+ *
+ * 外加一道厂商池闸门（11 号票）：每个新回合起之前先问 {@link VendorPoolGate}
+ * 拿并发位，池满或冻结就排队等位——额度按厂商账号共享（SPEC §2 约束 2），
+ * "同时在跑几个回合"必须有单一执法点。
  *
  * 它对三家 CLI 一视同仁——所有厂商差异都在 adapters 层被吸收掉了，
  * 这里只认 {@link AgentSession} 与 {@link NormalizedEvent}。因此 12/14 号票
@@ -102,6 +109,18 @@ export interface AgentSupervisorOptions {
   registry: AdapterRegistry;
   settings: SupervisorSettings;
   /**
+   * 厂商分池闸门（11 号票阶段二；SPEC §2 约束 2、§6）。
+   *
+   * 回合级门控的唯一判据：{@link flushPending} 在"将要为某 Agent 起新回合"的点
+   * 先 `tryAcquireTurn(vendor)`，拿不到（池满或冻结）就回合不启、消息保持排队；
+   * 回合结束/看门狗/进程退出时 `releaseTurn` 并冲该 vendor 的等位者。
+   *
+   * **必填**（红线"必填优于可选"）：做成可选的话，忘了装配的症状是"并发上限与
+   * 冻结全部不生效且不报错"——恰好是 11 号票要堵的失败形态。测试里传
+   * test/helpers/quota-gate.ts 的 FakeVendorPoolGate（默认全放行）即可。
+   */
+  pools: VendorPoolGate;
+  /**
    * 构造注入给该 Agent 的 MCP 配置（SPEC §10：内核工具面）。
    *
    * 做成回调而不是构造参数，是因为端点地址要等 API 真的 listen 之后才知道
@@ -152,6 +171,8 @@ export interface AgentSupervisorOptions {
 /** 一个在跑的 Agent 进程。 */
 interface RunningAgent {
   session: AgentSession;
+  /** 这家 Agent 的厂商——回合位的占与释都按它记到对应厂商池上（11 号票）。 */
+  vendor: VendorId;
   /** true 表示这次退出是我们自己要求的，不该触发 resume 重试 */
   stopping: boolean;
   /**
@@ -254,9 +275,45 @@ export class AgentSupervisor {
    */
   private readonly eventChains = new Map<string, Promise<unknown>>();
   private shuttingDown = false;
+  /** 客户端幂等（SPEC §10：全员幂等）。实现见 kernel/events/idempotency.ts。 */
+  private readonly idempotency: IdempotencyGuard;
+  /**
+   * create 的 per-名字串行链（11 号票评审）：Agent 还没建出来，per-Agent 锁
+   * 无处可挂，而并发同键 create 不能靠名称唯一约束兜底（见 create 的说明）。
+   */
+  private readonly createChains = new SerialChains();
+  /**
+   * 被厂商池闸门拦下、正在等位的 Agent（agentId → vendor）。
+   *
+   * 等位期间它同时被记进池的 pending 计数（`adjustPending(+1)`，见
+   * {@link markPoolWaiting}）——台账管"位空出来时冲谁"，计数管"快照与冻结通知
+   * 里压着几单"，两者必须同生同灭，不然快照会撒谎。
+   */
+  private readonly poolWaiters = new Map<string, VendorId>();
+  /** quota.unfrozen 事件订阅的退订函数（解冻后要冲该 vendor 的等位者）。 */
+  private detachQuotaUnfrozen: (() => void) | null = null;
 
   constructor(private readonly options: AgentSupervisorOptions) {
+    // 运行时再拦一道（红线"必填或缺了 throw"）：JS 调用方绕过类型时，
+    // 缺了闸门等于"并发上限与冻结全部不生效且不报错"，必须在这里就炸。
+    if (options.pools === undefined || options.pools === null) {
+      throw new CoagentError(
+        'internal',
+        'AgentSupervisor 缺必填依赖 pools（VendorPoolGate）：没有它，厂商并发上限与' +
+          '额度冻结对回合调度全部不生效且不报错——这正是 11 号票要堵的失败形态。',
+      );
+    }
     this.store = new AgentStore(options.db);
+    this.idempotency = new IdempotencyGuard(options.eventLog);
+    // 解冻（到期 releaseExpired 或人工 forceUnfreeze）的唯一信号是这条通知事件——
+    // 池不认识监督者，监督者也不该轮询池。订上它，"解冻后压着单的 Agent 永远不被冲"
+    // 这个坑就不存在。到期解冻走 monitor.sweep → 池 → 这条事件 → 这里，同一条路。
+    this.detachQuotaUnfrozen = options.eventLog.subscribe((event) => {
+      if (event.type !== NOTIFICATION_EVENT_TYPES.quotaUnfrozen) return;
+      const vendor = event.payload.vendor;
+      if (typeof vendor !== 'string') return;
+      this.drainPoolWaiters(vendor as VendorId);
+    });
   }
 
   private get settings(): SupervisorSettings {
@@ -396,7 +453,35 @@ export class AgentSupervisor {
   // 创建 / 休眠 / 唤醒
   // -------------------------------------------------------------------------
 
-  async create(input: CreateAgentInput): Promise<AgentRecord> {
+  /**
+   * 创建 Agent。`options.idempotencyKey` 给了就是一次幂等调用（SPEC §10）：
+   * 同键重放直接返回第一次建出来的那条记录，**不会**再建一个同名 Agent——
+   * Manager 的 `spawn_worker` 重放不重复起人就靠它。主体取 Agent 名（名字唯一），
+   * 于是"同键同名"命中、"同键但换了名字"不会被静默回放成上一个。
+   *
+   * 幂等判定排在 per-名字的串行链里（11 号票评审）：IdempotencyGuard 是
+   * "先查再做再记"，两个并发的同键 create 会双双查不到记录、各跑一遍 doCreate，
+   * 第二个撞名称唯一约束报 conflict 而不是回放第一个的结果——与 sleep/wake 的
+   * 锁内幂等 guard 不一致。名字唯一，按名字串行化之后重放走的就是正常命中路径。
+   */
+  async create(
+    input: CreateAgentInput,
+    options: { actor?: string; idempotencyKey?: string | null } = {},
+  ): Promise<AgentRecord> {
+    return this.createChains.run(`agent_create:${input.name}`, () =>
+      this.idempotency.run(
+        'agent_create',
+        {
+          callerId: options.actor ?? ACTOR_HUMAN,
+          subjectId: input.name,
+          key: options.idempotencyKey ?? null,
+        },
+        () => this.doCreate(input),
+      ),
+    );
+  }
+
+  private async doCreate(input: CreateAgentInput): Promise<AgentRecord> {
     // 07 号票路线 C：省略 cwd 时分配 per-Agent 平台家目录（<agents>/<agentId>/），
     // 恒定不变、永不在任务收尾时删除。家目录按 agentId 命名，所以 id 要在这里先定死，
     // 并一路传进 store.create（K1：cwd 落库后没有任何更新通道，不能先建记录再补）。
@@ -540,7 +625,11 @@ export class AgentSupervisor {
    * `reason` 会进状态迁移事件。它不是装饰：Manager 的 `sleep_agent` 工具描述里
    * 写着"会进事件日志"，不接的话那句话就是在对模型撒谎（"设了没生效"）。
    */
-  async sleep(idOrName: string, reason?: string | null): Promise<AgentRecord> {
+  async sleep(
+    idOrName: string,
+    reason?: string | null,
+    options: { actor?: string; idempotencyKey?: string | null } = {},
+  ): Promise<AgentRecord> {
     const agent = await this.store.resolve(idOrName);
     if (agent.state === 'disabled') {
       throw new CoagentError(
@@ -550,17 +639,23 @@ export class AgentSupervisor {
         { details: { agentId: agent.id, state: agent.state } },
       );
     }
-    return this.withLock(agent.id, async () => {
-      await this.stopProcess(agent.id, 'sleep');
-      // 从 error 也允许睡：一个异常态的 Agent 被人手动"关掉"是合理动作，
-      // 且 sleeping 与 error 都没有进程，这一步只是把它挪出"需人工处理"的队列。
-      return this.transition(
-        agent.id,
-        ['active', 'sleeping', 'error'],
-        'sleeping',
-        reason ? `已休眠：${reason}` : '已休眠',
-      );
-    });
+    return this.withLock(agent.id, async () =>
+      this.idempotency.run(
+        'sleep_agent',
+        { callerId: options.actor ?? ACTOR_HUMAN, subjectId: agent.id, key: options.idempotencyKey ?? null },
+        async () => {
+          await this.stopProcess(agent.id, 'sleep');
+          // 从 error 也允许睡：一个异常态的 Agent 被人手动"关掉"是合理动作，
+          // 且 sleeping 与 error 都没有进程，这一步只是把它挪出"需人工处理"的队列。
+          return this.transition(
+            agent.id,
+            ['active', 'sleeping', 'error'],
+            'sleeping',
+            reason ? `已休眠：${reason}` : '已休眠',
+          );
+        },
+      ),
+    );
   }
 
   /**
@@ -613,7 +708,10 @@ export class AgentSupervisor {
   }
 
   /** 显式唤醒；异常态的 Agent 也从这里恢复（重试计数清零）。 */
-  async wake(idOrName: string): Promise<AgentRecord> {
+  async wake(
+    idOrName: string,
+    options: { actor?: string; idempotencyKey?: string | null } = {},
+  ): Promise<AgentRecord> {
     const agent = await this.store.resolve(idOrName);
     const emergencyEpoch = this.assertEmergencyNotActive(agent.id);
     if (agent.state === 'disabled') {
@@ -624,20 +722,26 @@ export class AgentSupervisor {
         { details: { agentId: agent.id, state: agent.state } },
       );
     }
-    return this.withLock(agent.id, async () => {
-      await this.assertEmergencyEpoch(agent.id, emergencyEpoch);
-      // 重试计数与最近错误一起清零：wake 的语义就是"我处理过了，重新来过"。
-      // 不清的话，一个从 error 恢复的 Agent 第一次崩溃就会立刻又被判耗尽。
-      await this.store.update(agent.id, { resumeAttempts: 0, lastError: null, touchActive: true });
-      const fresh = await this.store.require(agent.id);
-      const live = await this.ensureRunning(fresh);
-      await this.assertEmergencyEpoch(agent.id, emergencyEpoch);
-      // 唤醒之后把欠着的消息补投出去（SPEC §7 断线补收）。没有这一步的话，
-      // `coagent agent wake` 只是"把进程拉起来"，而它崩溃前没收到的那些派单
-      // 会一直躺在事件日志里，任务永远停在 assigned。
-      await this.flushPending(live.id, null, 'redelivered');
-      return this.store.require(live.id);
-    });
+    return this.withLock(agent.id, async () =>
+      this.idempotency.run(
+        'wake_agent',
+        { callerId: options.actor ?? ACTOR_HUMAN, subjectId: agent.id, key: options.idempotencyKey ?? null },
+        async () => {
+          await this.assertEmergencyEpoch(agent.id, emergencyEpoch);
+          // 重试计数与最近错误一起清零：wake 的语义就是"我处理过了，重新来过"。
+          // 不清的话，一个从 error 恢复的 Agent 第一次崩溃就会立刻又被判耗尽。
+          await this.store.update(agent.id, { resumeAttempts: 0, lastError: null, touchActive: true });
+          const fresh = await this.store.require(agent.id);
+          const live = await this.ensureRunning(fresh);
+          await this.assertEmergencyEpoch(agent.id, emergencyEpoch);
+          // 唤醒之后把欠着的消息补投出去（SPEC §7 断线补收）。没有这一步的话，
+          // `coagent agent wake` 只是"把进程拉起来"，而它崩溃前没收到的那些派单
+          // 会一直躺在事件日志里，任务永远停在 assigned。
+          await this.flushPending(live.id, null, 'redelivered');
+          return this.store.require(live.id);
+        },
+      ),
+    );
   }
 
   /**
@@ -703,25 +807,49 @@ export class AgentSupervisor {
     urgency?: 'info' | 'warn' | 'blocker';
     taskId?: string | null;
     conversationId?: string | null;
+    idempotencyKey?: string | null;
   }): Promise<void> {
     const agent = await this.store.require(input.agentId);
-    await this.options.eventLog.append({
-      type: NOTIFICATION_EVENT_TYPES.humanRequested,
-      actor: ACTOR_KERNEL,
-      agentId: agent.id,
-      teamId: agent.teamId,
-      projectId: agent.projectId,
-      ...(input.taskId ? { taskId: input.taskId } : {}),
-      ...(input.conversationId ? { conversationId: input.conversationId } : {}),
-      payload: {
-        needsHuman: true,
-        severity: input.urgency ?? 'info',
-        agentName: agent.name,
-        title: `${agent.name} 需要你决定：${input.question.slice(0, 80)}`,
-        detail: input.context ? `${input.question}\n\n${input.context}` : input.question,
-        hint: `回它一句：coagent say agent:${agent.name} "…"`,
-      },
-    });
+    // 幂等（SPEC §10）：同键重放不再往人的收件箱里塞第二条一模一样的待办。
+    // 主体取关联任务/会话 + **内容指纹**（照 tasks delegate 先例）：同一个问题上
+    // 同键重试命中；同键同主体但换了个问题不会被静默回放吞掉（那会是一条人
+    // 永远看不到的请求）。
+    // 幂等判定排在 per-Agent 锁里（11 号票评审）：IdempotencyGuard 是"先查再做
+    // 再记"，两个并发的同键调用会双双查不到记录，各往收件箱塞一条——双待办。
+    await this.withLock(agent.id, () =>
+      this.idempotency.run(
+        'request_human',
+        {
+          callerId: input.agentId,
+          subjectId: `${input.taskId ?? input.conversationId ?? '-'}:${fingerprint(
+            input.question,
+            input.context ?? '',
+            input.urgency ?? '',
+          )}`,
+          key: input.idempotencyKey ?? null,
+        },
+        async () => {
+          await this.options.eventLog.append({
+            type: NOTIFICATION_EVENT_TYPES.humanRequested,
+            actor: ACTOR_KERNEL,
+            agentId: agent.id,
+            teamId: agent.teamId,
+            projectId: agent.projectId,
+            ...(input.taskId ? { taskId: input.taskId } : {}),
+            ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+            payload: {
+              needsHuman: true,
+              severity: input.urgency ?? 'info',
+              agentName: agent.name,
+              title: `${agent.name} 需要你决定：${input.question.slice(0, 80)}`,
+              detail: input.context ? `${input.question}\n\n${input.context}` : input.question,
+              hint: `回它一句：coagent say agent:${agent.name} "…"`,
+            },
+          });
+          return { notified: true };
+        },
+      ),
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -912,6 +1040,9 @@ export class AgentSupervisor {
     const pendingRead = await this.readPending(agent);
     const pending = pendingRead.messages;
     if (pending.length === 0) {
+      // 队列被别的路径清空了（急停作废等）：若它还在池的等位台账上，摘掉——
+      // 不然 pending 计数会为一个永远不需要位的 Agent 继续撒谎。
+      this.unmarkPoolWaiting(agent);
       if (pendingRead.observedSeq > agent.deliveredSeq) {
         await this.store.advanceDeliveredSeq(agentId, pendingRead.observedSeq);
       }
@@ -923,6 +1054,45 @@ export class AgentSupervisor {
     const last = pending[pending.length - 1]!;
     const history = pending.slice(0, -1);
     const text = renderMessagePacket(history, { text: last.text }, reason);
+
+    const interruptsRunningTurn = current?.interrupt === true && entry.turnInFlight;
+
+    // 厂商池闸门（11 号票阶段二；SPEC §2 约束 2、§6）：**将要起新回合**的点只有
+    // 这里（所有路径——send / wake / 回合结束冲队列 / 崩溃补投 / 看门狗——都汇聚到
+    // 这个函数）。拿不到位（池满或冻结）就回合不启、游标不动、消息保持排队，
+    // 并把这个 Agent 记进等位台账；位空出来（releaseTurn）或解冻（quota.unfrozen
+    // 事件）时 drainPoolWaiters 会重新走到这里。
+    //
+    // 打断一个**在跑**的回合不占新位：旧回合的位直接过继给后继（见
+    // pendingInterruptCorrelations），onTurnEnded 的擢升分支也不放位——
+    // 一放一收之间空出的窗口会让别家 Agent 抢进来，两家同时烧同一份额度。
+    let acquiredPoolTurn = false;
+    if (!interruptsRunningTurn) {
+      if (!this.options.pools.tryAcquireTurn(agent.vendor)) {
+        if (this.markPoolWaiting(agent)) {
+          const snap = this.options.pools.poolSnapshot().find((s) => s.vendor === agent.vendor);
+          await this.options.eventLog.append({
+            type: AGENT_EVENT_TYPES.messageQueued,
+            actor: ACTOR_KERNEL,
+            agentId: agent.id,
+            teamId: agent.teamId,
+            projectId: agent.projectId,
+            payload: {
+              from: last.actor,
+              reason: snap?.frozen === true ? 'vendor_pool_frozen' : 'vendor_pool_full',
+              vendor: agent.vendor,
+              note:
+                snap?.frozen === true
+                  ? `厂商 ${agent.vendor} 的额度池处于冻结态；消息保持排队，解冻后自动起回合`
+                  : `厂商 ${agent.vendor} 的并发池已满；消息保持排队，有回合结束空出位后自动起回合`,
+            },
+          });
+        }
+        return;
+      }
+      acquiredPoolTurn = true;
+      this.unmarkPoolWaiting(agent);
+    }
 
     // **回合标记必须在 send 之前立起来。** 放在 send 之后曾是一个真实的死锁：
     // 一个跑得飞快的 CLI 会在 send 兑现之前就把 turn_end 发出来，于是清标记的
@@ -939,7 +1109,6 @@ export class AgentSupervisor {
       turnCorrelation: entry.turnCorrelation,
       pendingInterruptCorrelations: [...entry.pendingInterruptCorrelations],
     };
-    const interruptsRunningTurn = current?.interrupt === true && entry.turnInFlight;
     if (interruptsRunningTurn) {
       // B 已写向 CLI，但 A 还没发 turn_end：A 的迟到工具调用仍须关联 A。
       // 等 A 的终结事件到达时，onTurnEnded 再把关联原子交给 B。
@@ -960,6 +1129,9 @@ export class AgentSupervisor {
       entry.turnStartedAt = previous.turnStartedAt;
       entry.turnCorrelation = previous.turnCorrelation;
       entry.pendingInterruptCorrelations = previous.pendingInterruptCorrelations;
+      // 刚占的池位也要还：不还的话这次失败的投递会白占一个并发位，
+      // 几次之后整池"看着满了其实没人跑"。
+      if (acquiredPoolTurn) this.releasePoolTurn(agent.vendor);
       throw error;
     }
 
@@ -1016,7 +1188,92 @@ export class AgentSupervisor {
   }
 
   /**
-   * 这个 Agent 还有没有"记了账但没送到"的消息（内核监控在判"任务卡住"之前先问这一句）。
+   * 把这个 Agent 记进厂商池的等位台账，并把池的 pending 计数 +1。
+   * 返回 true 表示**首次**记上（调用方只在这时落排队事件，重试撞闸不再重复落）。
+   */
+  private markPoolWaiting(agent: AgentRecord): boolean {
+    if (this.poolWaiters.has(agent.id)) return false;
+    this.poolWaiters.set(agent.id, agent.vendor);
+    this.options.pools.adjustPending(agent.vendor, +1);
+    return true;
+  }
+
+  /** 从等位台账摘掉（若在上面），池的 pending 计数同步 -1——两者同生同灭。 */
+  private unmarkPoolWaiting(agent: AgentRecord): void {
+    this.unmarkPoolWaitingById(agent.id);
+  }
+
+  /**
+   * 按 id 摘：台账自己存着 vendor，Agent 记录已经没了（删除/异常/disabled
+   * 早退分支）时也摘得了——台账与 pending 计数同生同灭的纪律不因此破例。
+   */
+  private unmarkPoolWaitingById(agentId: string): void {
+    const vendor = this.poolWaiters.get(agentId);
+    if (vendor === undefined) return;
+    this.poolWaiters.delete(agentId);
+    this.options.pools.adjustPending(vendor, -1);
+  }
+
+  /**
+   * 释放一个回合位，并冲这家厂商的等位者。
+   *
+   * 冲的动作一律走后台任务（track + per-Agent 锁），与 onTurnEnded 冲队列同款
+   * 理由：调用方可能正持着某个 Agent 的锁，同步重入会死锁。闸门在
+   * {@link flushPending} 里会重新判一次，所以这里不需要知道"放出来的位够不够
+   * 所有人"——够谁的就谁先起，剩下的继续等。
+   */
+  private releasePoolTurn(vendor: VendorId): void {
+    this.options.pools.releaseTurn(vendor);
+    this.drainPoolWaiters(vendor);
+  }
+
+  /** 冲一家厂商的全部等位者（位空出来时、解冻时）。 */
+  private drainPoolWaiters(vendor: VendorId): void {
+    for (const [agentId, waitingVendor] of [...this.poolWaiters.entries()]) {
+      if (waitingVendor !== vendor) continue;
+      this.track(this.retryPoolWaiter(agentId));
+    }
+  }
+
+  /**
+   * 重新尝试一个等位的 Agent。所有"局面可能变了"的分支都只是**返回**而不是
+   * 报错：等位台账是易失的内存事实，任何一条保守路径（唤醒、下一条消息、
+   * 下一次解冻）都会再次走到闸门。
+   */
+  private async retryPoolWaiter(agentId: string): Promise<void> {
+    // stopAll 期间 stopProcess 还位 → drainPoolWaiters 会走到这里：ids 快照之后
+    // 再拉起的是一个没人收尸的孤儿进程（与 retryAfterCrash 同款的停机早退）。
+    if (this.shuttingDown) return;
+    await this.withLock(agentId, async () => {
+      if (this.shuttingDown) return; // 等锁期间停机了
+      // 急停 fence 期间绝不替它拉进程——那是人对"别动"的显式表达
+      if ((this.emergencyFences.get(agentId) ?? 0) > 0) return;
+      const agent = await this.store.findById(agentId);
+      // 记录没了/停用/异常：它不再需要位——台账与 pending 计数同生同灭，摘掉再走
+      if (agent === null || agent.state === 'disabled' || agent.state === 'error') {
+        this.unmarkPoolWaitingById(agentId);
+        return;
+      }
+      const live = this.running.get(agentId);
+      // 已经又起了回合：这个回合结束时会照常冲它自己的队列
+      if (live !== undefined && live.turnInFlight) return;
+      // 队列被别的路径清空了：只摘台账，不为空队列拉进程
+      if ((await this.readPending(agent)).messages.length === 0) {
+        this.unmarkPoolWaiting(agent);
+        return;
+      }
+      // 先过闸再拉进程（11 号票评审）：池若重冻，ensureRunning 会白拉一个进程——
+      // 拉起后 flushPending 撞闸照样起不了回合，进程空占内存。冻结不是"慢"是"停"：
+      // 台账保留（解冻事件还会再冲它），只是现在别拉。这里只看不占
+      // （tryAcquireTurn 是占不是看），占位的单点执法仍在 flushPending。
+      const snap = this.options.pools.poolSnapshot().find((s) => s.vendor === agent.vendor);
+      if (snap?.frozen === true) return;
+      await this.ensureRunning(agent);
+      await this.flushPending(agentId, null, 'queued');
+    });
+  }
+
+  /**
    *
    * 判据与 {@link flushPending} 完全一致（seq > deliveredSeq），所以不会出现
    * "监控以为送到了、实际还压在队列里"这种两处判据分叉的情况。
@@ -1097,6 +1354,9 @@ export class AgentSupervisor {
       limit: 1,
     });
     if (latest !== undefined) await this.store.advanceDeliveredSeq(agentId, latest.seq);
+    // 等位台账同步摘掉（pending 计数随之回落）：消息已全部作废，它不再需要位——
+    // 台账与计数同生同灭（11 号票评审）。
+    this.unmarkPoolWaitingById(agentId);
   }
 
   // -------------------------------------------------------------------------
@@ -1265,6 +1525,7 @@ export class AgentSupervisor {
 
     this.running.set(agent.id, {
       session,
+      vendor: agent.vendor,
       stopping: false,
       // 拉起进程本身不是一个回合：一次性形态此刻根本没有进程，常驻形态也只是
       // 在等 stdin。把它当成回合在飞的话，紧接着的第一条消息会被误判成"要排队"。
@@ -1331,6 +1592,9 @@ export class AgentSupervisor {
       await entry.session.stop().catch((error) => this.options.onError?.(error));
     }
     this.running.delete(agentId);
+    // 回合半途被停（显式休眠 / 急停 / 停机）：回合位必须还回池里，不然这个位
+    // 会泄漏到永远——池"看着满了"但没有人在跑。崩溃路径的释放在 handleExit。
+    if (entry.turnInFlight) this.releasePoolTurn(entry.vendor);
   }
 
   /**
@@ -1444,7 +1708,7 @@ export class AgentSupervisor {
       // 回合结束：把排队的消息按"历史区 + 当前消息"冲出去（SPEC §6）。
       // 放在事件落库**之后**，时间流上才是"回合结束 → 下一批消息注入"的正确顺序。
       if (event.kind === 'turn_end') {
-        this.onTurnEnded(agentId);
+        this.onTurnEnded(agentId, agent.vendor);
       }
     } catch (error) {
       this.options.onError?.(error);
@@ -1458,11 +1722,18 @@ export class AgentSupervisor {
    * 一次 `send`（它在等 ensureRunning）持有，那次 send 又在等事件链把 turn_end 处理完
    * ——死锁。所以这里只登记一个后台任务，由 track/drain 保证停机时等得到它。
    */
-  private onTurnEnded(agentId: string): void {
+  private onTurnEnded(agentId: string, vendor: VendorId): void {
     const entry = this.running.get(agentId);
     if (entry === undefined) return;
+    // 持有性检查（11 号票评审）：其余四个释放点（stopProcess / handleExit /
+    // releaseStuckTurns / send 失败回滚）都先确认"位是我占着"，这里原先无条件
+    // 还位——看门狗按"回合已结束"还过位之后，旧回合迟到的 turn_end 会在这里
+    // 再还一次（池快照永久欠 1，实际并发超上限）；空闲 Agent 收到一条伪
+    // turn_end 同样会偷走别家正在占的位。仅确实持位才还位、才冲队列。
+    if (!entry.turnInFlight) return;
     const interruptedSuccessor = entry.pendingInterruptCorrelations.shift();
     if (interruptedSuccessor !== undefined) {
+      // 打断的后继直接过继旧回合的池位：不放位也不占新位（见 flushPending 的说明）
       entry.turnInFlight = true;
       entry.turnStartedAt = Date.now();
       entry.turnCorrelation = interruptedSuccessor;
@@ -1471,6 +1742,9 @@ export class AgentSupervisor {
     entry.turnInFlight = false;
     entry.turnStartedAt = 0;
     entry.turnCorrelation = null;
+    // 先把位还回池里并冲等位者，再冲自己的队列——闸门会裁决谁先拿到这个位，
+    // 两边都是异步后台任务，不存在重入。
+    this.releasePoolTurn(vendor);
     this.track(
       this.withLock(agentId, async () => {
         // 取到锁时局面可能已经变了（进程被休眠了、又起了新回合），重新判一次
@@ -1495,6 +1769,11 @@ export class AgentSupervisor {
     // 会把刚刚重试拉起来的新进程从台账上抹掉，之后既停不掉也监督不到。
     if (entry !== undefined && (session === null || entry.session === session)) {
       this.running.delete(agentId);
+      // 回合半途崩溃：把池位还回去并冲等位者。主动停止（sleep/急停/停机）的位
+      // 由 stopProcess 还——那里 entry.stopping 已立，这里不重复还。
+      if (entry.turnInFlight && !entry.stopping) {
+        this.releasePoolTurn(entry.vendor);
+      }
     }
 
     try {
@@ -1785,6 +2064,8 @@ export class AgentSupervisor {
         live.turnInFlight = false;
         live.turnStartedAt = 0;
         live.turnCorrelation = null;
+        // 看门狗按"回合已结束"处理 = 这个池位也不再有人占着，还位并冲等位者
+        this.releasePoolTurn(agent.vendor);
         await this.flushPending(agentId, null, 'queued');
         return 'released' as const;
       }).catch((error) => {
@@ -1833,6 +2114,9 @@ export class AgentSupervisor {
    */
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
+    // 先退订解冻事件的冲刷通道：停机过程中不该再拉起任何等位的 Agent
+    this.detachQuotaUnfrozen?.();
+    this.detachQuotaUnfrozen = null;
     const ids = [...this.running.keys()];
     await Promise.all(ids.map((id) => this.stopProcess(id, 'shutdown')));
     // 干净停机时顺手把状态落成 sleeping。不做的话，DB 会带着一堆 active 过夜，

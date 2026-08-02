@@ -12,6 +12,7 @@ import { AGENT_EVENT_TYPES } from '../../src/kernel/agents/events.js';
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import { actorForAgent } from '../../src/kernel/events/types.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
+import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
 
 /**
  * Agent 生命周期完整版（票 010，SPEC §6 / §7）。
@@ -48,6 +49,7 @@ function makeSupervisor(
     },
   });
   return new AgentSupervisor({
+    pools: new FakeVendorPoolGate(),
     db: testDb.db,
     eventLog,
     registry,
