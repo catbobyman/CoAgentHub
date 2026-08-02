@@ -56,6 +56,7 @@ import { registerSpaceCommands } from './space-commands.js';
 import { registerTaskCommands } from './task-commands.js';
 import { registerTeamCommands } from './team-commands.js';
 import { registerEmergencyCommand } from './emergency-commands.js';
+import { registerGuiCommand } from './gui-commands.js';
 import { taskStatusLabel } from './task-render.js';
 import { projectStatusLabel } from './project-render.js';
 import { enterManagerChat } from './interactive.js';
@@ -494,6 +495,7 @@ export function buildProgram(): Command {
   registerTaskCommands(program, { connect: connectToKernel });
   registerTeamCommands(program, { connect: connectToKernel });
   registerEmergencyCommand(program, { connect: connectToKernel });
+  registerGuiCommand(program, { connect: connectToKernel });
 
   /**
    * 裸 `coagent`：工作台摘要（SPEC §13）。

@@ -1,0 +1,271 @@
+/*
+ * 检查器样式：分区标题 / 只读明细行 / worktree 现场盒 / 厂商池行。
+ * 颜色/圆角/阴影一律引用语义令牌（--cah-*），无裸值（gui-conventions 执法）。
+ * 布局照原型 ExecutionInspector 的分区形态；容器（aside 本体）归外壳。
+ */
+
+.inspector {
+  display: flex;
+  flex-direction: column;
+  font-size: 13px;
+  color: var(--cah-text);
+}
+
+.placeholder {
+  color: var(--cah-text-muted);
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 0;
+}
+
+/* ---- 分区骨架 ---- */
+
+.section {
+  border-top: 1px solid var(--cah-line);
+  padding: 10px 2px 12px;
+}
+
+.section:first-child {
+  border-top: 0;
+}
+
+.sectionTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cah-text-muted);
+  text-transform: none;
+}
+
+.count {
+  margin-left: auto;
+  color: var(--cah-text-faint);
+  font-weight: 400;
+  font-size: 12px;
+}
+
+.note {
+  margin: 8px 0 0;
+  color: var(--cah-text-faint);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.loading {
+  color: var(--cah-text-faint);
+  font-size: 12px;
+  margin: 0;
+}
+
+.error {
+  margin: 4px 0;
+  padding: 6px 8px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-danger-soft);
+  color: var(--cah-danger);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.empty {
+  color: var(--cah-text-faint);
+  font-size: 12px;
+  margin: 0;
+}
+
+/* ---- 状态区：dt/dd 明细行 ---- */
+
+.detailList {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+}
+
+.detailRow {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.detailRow dt {
+  color: var(--cah-text-muted);
+  flex-shrink: 0;
+}
+
+.detailRow dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.noteText {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ---- 徽章 ---- */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: var(--cah-radius-pill);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text-muted);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.badgeAccent {
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+}
+
+.badgeOk {
+  background: var(--cah-ok-soft);
+  color: var(--cah-ok);
+}
+
+.badgeWarn {
+  background: var(--cah-warn-soft);
+  color: var(--cah-warn);
+}
+
+.badgeDanger {
+  background: var(--cah-danger-soft);
+  color: var(--cah-danger);
+}
+
+/* ---- 参与者行 ---- */
+
+.memberList {
+  display: grid;
+  gap: 6px;
+}
+
+.memberRow {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.memberName {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.memberMeta {
+  color: var(--cah-text-muted);
+  font-size: 12px;
+}
+
+.memberSource {
+  margin-left: auto;
+}
+
+/* ---- worktree 现场盒 ---- */
+
+.worktreeList {
+  display: grid;
+  gap: 8px;
+}
+
+.worktreeBox {
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-soft);
+  padding: 8px 10px;
+  display: grid;
+  gap: 4px;
+}
+
+.worktreeHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.worktreeName {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.worktreeLine {
+  margin: 0;
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.worktreeWarn {
+  margin: 0;
+  color: var(--cah-warn);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.worktreeError {
+  margin: 0;
+  color: var(--cah-danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: var(--cah-text-faint);
+  overflow-wrap: anywhere;
+}
+
+/* ---- 厂商池行 ---- */
+
+.poolList {
+  display: grid;
+  gap: 6px;
+}
+
+.poolRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-soft);
+}
+
+.poolRowFrozen {
+  background: var(--cah-danger-soft);
+}
+
+.poolVendor {
+  font-weight: 600;
+}
+
+.poolMeta {
+  color: var(--cah-text-muted);
+  font-size: 12px;
+}
+
+.poolFrozenNote {
+  width: 100%;
+  margin: 0;
+  color: var(--cah-danger);
+  font-size: 12px;
+}

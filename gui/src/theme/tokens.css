@@ -1,0 +1,60 @@
+/**
+ * 语义设计令牌 —— 全仓 GUI 唯一允许出现裸色值 / 裸阴影 / 裸圆角的文件。
+ *
+ * 来源：wayfinder/prototypes/coagenthub-gui-prototype.fragment.html 头部的
+ * --cah-* 令牌，按语义重命名（对照表见 16 号票交付报告）。light-dark() 保留：
+ * 明暗不是主题，是每套主题内部的一个维度。
+ *
+ * 主题 = 一份令牌覆盖表，挂 [data-theme="<名>"] 作用域。v1 只带 codex 一套，
+ * 但切换机制与令牌边界第一天就在：加主题 = 复制本块换值，组件零改动。
+ * 组件不感知主题名——代码里出现 if (theme === 'x') 即地基被打穿。
+ */
+[data-theme='codex'] {
+  color-scheme: light dark;
+
+  /* 面（surface）：页底 / 抬升面板 / 柔和面板 / 悬停态 / 输入区 */
+  --cah-surface: light-dark(#f7f7f5, #171716);
+  --cah-surface-raised: light-dark(#ffffff, #20201f);
+  --cah-surface-soft: light-dark(#f1f1ee, #282826);
+  --cah-surface-hover: light-dark(#ecece8, #30302d);
+  --cah-surface-input: light-dark(#e7e7e2, #252523);
+
+  /* 文字（text）：正文 / 次要 / 微弱 */
+  --cah-text: light-dark(#191918, #f1f1ed);
+  --cah-text-muted: light-dark(#686864, #a8a8a1);
+  --cah-text-faint: light-dark(#91918b, #777772);
+
+  /* 线（line）：常规分隔线 / 输入区描边 */
+  --cah-line: light-dark(#deded8, #393936);
+  --cah-line-input: light-dark(#cdcdc6, #474743);
+
+  /* 实心强调（emphasis）：主按钮底 + 其上文字 */
+  --cah-emphasis: light-dark(#262625, #f1f1ed);
+  --cah-on-emphasis: light-dark(#ffffff, #191918);
+
+  /* 状态色（accent / ok / warn / danger）+ soft 底 */
+  --cah-accent: light-dark(#315fa8, #8ab4ef);
+  --cah-accent-soft: light-dark(#e9eff9, #243044);
+  --cah-ok: light-dark(#237a4b, #79c99b);
+  --cah-ok-soft: light-dark(#e7f4eb, #223a2c);
+  --cah-warn: light-dark(#9b6500, #e5b75f);
+  --cah-warn-soft: light-dark(#fff3d8, #3b3020);
+  --cah-danger: light-dark(#b13d35, #ed8d85);
+  --cah-danger-soft: light-dark(#fbeae8, #402724);
+
+  /* 圆角（原型使用面归拢为五档；组件禁裸圆角） */
+  --cah-radius-xs: 7px;
+  --cah-radius-sm: 8px;
+  --cah-radius-md: 10px;
+  --cah-radius-lg: 12px;
+  --cah-radius-xl: 14px;
+  --cah-radius-pill: 999px;
+
+  /* 阴影（原型三档：窗体 / 浮层 / 弹窗；组件禁裸阴影） */
+  --cah-shadow-window: 0 18px 50px light-dark(rgb(23 23 22 / 0.1), rgb(0 0 0 / 0.24));
+  --cah-shadow-float: 0 14px 36px light-dark(rgb(23 23 22 / 0.08), rgb(0 0 0 / 0.22));
+  --cah-shadow-modal: 0 16px 38px light-dark(rgb(23 23 22 / 0.16), rgb(0 0 0 / 0.42));
+
+  /* 字体 */
+  --cah-font-sans: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}

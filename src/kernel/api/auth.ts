@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { CoagentError, toErrorPayload } from '../../shared/errors.js';
 import { MCP_ROUTE_PREFIX } from '../mcp/config.js';
@@ -41,21 +41,53 @@ export interface KernelCredential {
   tokenFile: string;
 }
 
-export type AuthFailureReason = 'token_missing' | 'token_malformed' | 'token_mismatch';
+export type AuthFailureReason =
+  | 'token_missing'
+  | 'token_malformed'
+  | 'token_mismatch'
+  | 'gui_session_mismatch'
+  | 'gui_origin_forbidden';
 
-/** 一次待判定的请求。REST 与 WS 都归一到这三个字段。 */
+/**
+ * GUI 会话 cookie 的名字（16 号票）。
+ *
+ * 不用 `__Host-` 前缀是权衡过的：该前缀要求 `Secure`，而 Secure cookie 在
+ * `http://localhost` 上各浏览器行为不一（内核只监听 127.0.0.1，不上 TLS）。
+ * 前缀想防的"子域/别路径覆写"在纯本机场景没有对应威胁。
+ */
+export const GUI_SESSION_COOKIE = 'coagenthub_gui';
+
+/**
+ * 从 kernel token 派生 GUI 会话值（16 号票裁决，`.scratch/v1/design/16-gui-credentials.md`）。
+ *
+ * 为什么是派生而不是独立随机值 + 存储：无存储、守护重启不掉登录、轮换 kernel token
+ * 时自动一并轮换；保密强度与令牌文件等同，不新增残余风险面（同 OS 用户能读浏览器
+ * cookie 库 ≈ 能读令牌文件，SPEC §1.3 已记账的同一笔）。
+ * 派生方向单向（HMAC）：cookie 泄露不直接等于 kernel token 泄露。
+ */
+export function deriveGuiSessionToken(kernelToken: string): string {
+  return createHmac('sha256', kernelToken).update('coagenthub-gui-session-v1').digest('hex');
+}
+
+/** 一次待判定的请求。REST 与 WS 都归一到这几个字段。 */
 export interface AuthRequest {
   method: string;
   /** URL 的 path 部分（不含查询串）。 */
   path: string;
   /** Authorization 头原值；没有该头时传 undefined。 */
   authorization: string | undefined;
+  /** Cookie 头原值（16 号票 GUI 会话载体）；没有时传 undefined。 */
+  cookie?: string | undefined;
+  /** Host 头原值；cookie 载体要求它是 localhost 族（防 DNS rebinding）。 */
+  host?: string | undefined;
+  /** Origin 头原值；cookie 载体要求它缺席或属 localhost 族（防跨站）。 */
+  origin?: string | undefined;
 }
 
 export interface AuthVerdict {
   allowed: boolean;
-  /** 放行依据：凭据校验通过，还是命中了豁免名单 */
-  via: 'credential' | 'exempt' | null;
+  /** 放行依据：Bearer 凭据、GUI 会话 cookie，还是命中了豁免名单 */
+  via: 'credential' | 'cookie' | 'exempt' | null;
   /** 命中的豁免条目 id（via='exempt' 时才有），便于测试断言"因为哪一条被放行" */
   exemption?: string;
   /** 拒绝时的结构化错误；状态码由 shared/errors.ts 的登记表给出 */
@@ -104,6 +136,20 @@ export const AUTH_EXEMPTIONS: readonly AuthExemption[] = [
       '它只回 status/version/uptimeSec/pid，其中 pid 与 version 本来就写在 0644 的 daemon.json 里，' +
       '不新增任何暴露面，且**不改变任何状态**。' +
       '注意 /api/status 不在此列：那一条要报任务、项目、Agent、PG 连接串，属于工作台内容。',
+  },
+  {
+    id: 'gui-auth-bootstrap',
+    // 只豁免 GET：这是浏览器地址栏/重定向能发出的唯一形态，别的方法不是本端点的用法
+    methods: ['GET'],
+    match: (p) => p === '/auth',
+    reason:
+      'GUI 的"第一口凭据"只能坐在 URL 里进浏览器（取 HTML 发不出 Authorization 头），' +
+      '所以这条路必须在 kernel token 之外可达。豁免的只是 kernel token 这一道：' +
+      '处理器核销**一次性、短时效**的 ticket（持 Bearer 打 /api/gui/tickets 才 mint 得出来）' +
+      '才发 httpOnly cookie，不带有效 ticket 一样 401。它不暴露任何数据、不改任何业务状态，' +
+      '唯一副作用是给"已经证明持有凭据的人"的浏览器发一张派生会话——' +
+      '不是把 GUI 能干的事对 Agent 重新敞开（16 号票，' +
+      '裁决与验收见 .scratch/v1/design/16-gui-credentials.md）。',
   },
 ];
 
@@ -168,6 +214,54 @@ function failure(reason: AuthFailureReason, message: string, tokenFile: string):
   };
 }
 
+/** 从 Cookie 头里取出 GUI 会话值。头缺席或没有这条 cookie 都返回 null。 */
+function readGuiSessionCookie(header: string | undefined): string | null {
+  if (header === undefined || header === '') return null;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() !== GUI_SESSION_COOKIE) continue;
+    const value = part.slice(eq + 1).trim();
+    return value === '' ? null : value;
+  }
+  return null;
+}
+
+/** 主机名是否属于本机族。输入是纯主机名（已剥端口）。 */
+function isLocalHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '[::1]'
+  );
+}
+
+/** Host 头（可能带端口，IPv6 带方括号）是否属于本机族。 */
+function isLocalHostHeader(host: string | undefined): boolean {
+  if (host === undefined || host === '') return false;
+  const trimmed = host.trim();
+  // IPv6 形态 [::1]:7317 —— 端口在右括号之后
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    if (end === -1) return false;
+    return isLocalHostname(trimmed.slice(0, end + 1));
+  }
+  const colon = trimmed.indexOf(':');
+  return isLocalHostname(colon === -1 ? trimmed : trimmed.slice(0, colon));
+}
+
+/** Origin 头是否属于本机族。缺席算通过（同源 GET 常不带 Origin）；'null' 与解析失败算拒。 */
+function isLocalOriginHeader(origin: string | undefined): boolean {
+  if (origin === undefined) return true;
+  try {
+    return isLocalHostname(new URL(origin).hostname);
+  } catch {
+    return false; // 含字面量 'null'（跨站重定向链、沙箱 iframe）——来路不明，拒
+  }
+}
+
 /**
  * 唯一判据：这次请求能不能进内核。
  *
@@ -186,7 +280,34 @@ export function judgeKernelAuth(
   const presented = readBearer(request.authorization);
   const { tokenFile } = credential;
 
+  // GUI 会话 cookie 载体（16 号票）：只在 Authorization 头**缺席**时参与判定。
+  // Bearer 在场时坏令牌不许靠好 cookie 兜底——否则"带错令牌的脚本恰好在有 cookie
+  // 的环境里跑通了"，症状离根因极远。cookie 载体额外执法 Host/Origin 属本机族
+  // （防 DNS rebinding 与跨站页面），Bearer 载体不受此限：curl 的信任来自令牌本身。
   if (presented.kind === 'absent') {
+    const sessionCookie = readGuiSessionCookie(request.cookie);
+    if (sessionCookie !== null) {
+      if (!isLocalHostHeader(request.host) || !isLocalOriginHeader(request.origin)) {
+        return failure(
+          'gui_origin_forbidden',
+          `内核拒绝了这次调用：请求带着 GUI 会话 cookie，但来源不是本机浏览器` +
+            `（Host="${(request.host ?? '').slice(0, 64)}"，` +
+            `Origin="${(request.origin ?? '（缺席）').slice(0, 64)}"）。` +
+            `GUI 只服务 localhost——这是对 DNS rebinding 与跨站页面的执法，不是配置问题。`,
+          tokenFile,
+        );
+      }
+      if (!tokensEqual(sessionCookie, deriveGuiSessionToken(credential.token))) {
+        return failure(
+          'gui_session_mismatch',
+          `内核拒绝了这次调用：浏览器带的 GUI 会话已失效。常见原因：` +
+            `内核重装或令牌轮换过（GUI 会话随之一并作废）、或 cookie 已过期。` +
+            `重跑一次 \`coagent gui\` 重新打开即可。`,
+          tokenFile,
+        );
+      }
+      return { allowed: true, via: 'cookie' };
+    }
     return failure(
       'token_missing',
       `内核拒绝了这次调用：请求没有带本地凭据（Authorization: Bearer <令牌>）。\n` +
@@ -235,7 +356,14 @@ export function judgeKernelAuth(
 export function kernelAuthMiddleware(credential: KernelCredential): RequestHandler {
   return (req: Request, res: Response, next: NextFunction): void => {
     const verdict = judgeKernelAuth(
-      { method: req.method, path: req.path, authorization: req.headers.authorization },
+      {
+        method: req.method,
+        path: req.path,
+        authorization: req.headers.authorization,
+        cookie: req.headers.cookie,
+        host: req.headers.host,
+        origin: req.headers.origin,
+      },
       credential,
     );
     if (verdict.allowed) {
