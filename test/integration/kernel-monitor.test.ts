@@ -2,7 +2,8 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
-import { AgentMonitor, type SupervisedAgents } from '../../src/kernel/agents/monitor.js';
+import { AgentMonitor, type AgentMonitorOptions, type SupervisedAgents } from '../../src/kernel/agents/monitor.js';
+import { CoagentError } from '../../src/shared/errors.js';
 import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
 import { TASK_EVENT_TYPES, NOTIFICATION_TASK_EVENT_TYPES } from '../../src/kernel/tasks/events.js';
 import { AGENT_EVENT_TYPES } from '../../src/kernel/agents/events.js';
@@ -474,6 +475,32 @@ describe('Agent 重试耗尽 → 它手上的任务不能悬着（SPEC §6 监�
     monitor = makeMonitor();
     await monitor.blockTasksOfFailedAgent(worker.id);
     assert.equal((await env.taskService.get(cancelled)).status, 'cancelled');
+  });
+});
+
+describe('必填依赖的运行时闸（红线"必填或缺了 throw"，评审 P2-8）', () => {
+  it('AgentMonitor 缺 quotaPools 时构造即炸，而不是等第一轮 sweep 才炸出 undefined 调用', () => {
+    assert.throws(
+      () =>
+        // 模拟 JS 调用方绕过类型系统漏传——这正是运行时闸要兜的场景
+        new AgentMonitor({
+          supervisor: fakeSupervisor(),
+          taskService: env.taskService,
+          eventLog: env.eventLog,
+          settings: {
+            intervalMs: 0,
+            taskAckTimeoutMs: 60_000,
+            taskStallTimeoutMs: 300_000,
+            maxNudges: 2,
+          },
+        } as unknown as AgentMonitorOptions),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError, `实得 ${String(error)}`);
+        assert.equal(error.code, 'internal');
+        assert.match(error.message, /缺必填依赖 quotaPools/);
+        return true;
+      },
+    );
   });
 });
 

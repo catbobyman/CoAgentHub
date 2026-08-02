@@ -450,6 +450,16 @@ export class TaskService {
   private readonly worktreeLedger: TaskWorktreeStore;
 
   constructor(private readonly options: TaskServiceOptions) {
+    // 运行时再拦一道（红线"必填或缺了 throw"）：JS 调用方绕过类型时，缺了闸门等于
+    // "厂商额度池已冻结、派单却照出不误，且不报错"，必须与 AgentSupervisor 同款地
+    // 在构造时就炸，而不是等第一单 delegate 跑出 undefined 调用。
+    if (options.quota === undefined || options.quota === null) {
+      throw new CoagentError(
+        'internal',
+        'TaskService 缺必填依赖 quota（VendorPoolGate）：没有它，厂商额度池冻结时' +
+          '派单照出不误且不报错——这正是 11 号票"设了没生效且不报错"要堵的失败形态。',
+      );
+    }
     this.tasks = new TaskStore(options.db);
     this.conversations = new ConversationStore(options.db);
     this.projects = new ProjectStore(options.db);
@@ -1692,6 +1702,10 @@ export class TaskService {
           if (task.projectId !== null) await this.requireProjectOpenForWork(task.projectId);
           const assignee = await this.options.agents.get(request.assignee);
           this.assertExecutableAssignee(assignee);
+          // 厂商池冻结闸（11 号票评审 P1 补齐）：与 doDelegate 同一道闸、同一个
+          // 位置纪律——放在零副作用区（快照/状态迁移/成员同步/投递之前），
+          // 冻结时这一单必然送不到执行者手上，那就一个副作用都不留地拒。
+          this.options.quota.assertDispatchAllowed(assignee.vendor);
           const note = request.note ?? `指派给 ${assignee.name}`;
           const rollbackSnapshot = await this.tasks.snapshotForCompensation(task.id);
           const assigned = await this.applyTransition(task, 'assign_task', {
@@ -3656,6 +3670,11 @@ export class TaskService {
         const task = await this.tasks.require(request.taskId);
         const nextAssignee = await this.options.agents.get(request.assignee);
         this.assertExecutableAssignee(nextAssignee);
+        // 厂商池冻结闸（11 号票评审 P1 补齐）：改派 = 把同一个任务派给一个**新**
+        // 执行者，与 doDelegate 同一道闸。放在零副作用区（状态迁移/空间成员替换/
+        // 通知之前）：新执行者的池冻结时这单必然送不到，那就原样留下旧执行者，
+        // 一个副作用都不留地拒。
+        this.options.quota.assertDispatchAllowed(nextAssignee.vendor);
         if (task.assigneeAgentId === null) {
           throw new CoagentError('precondition_failed', `任务 ${task.id} 当前没有执行者，不能按改派处理`, {
             details: { taskId: task.id },

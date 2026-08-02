@@ -191,7 +191,7 @@ describe('Codex：错误文案产出 rate_limit → codex 池冻结 → 通知 �
     assert.equal(item.payload.resetAtEpochSec, resetsAt);
 
     // 到点解冻，另两池依旧无事
-    assert.deepEqual(await pools.releaseExpired(resetsAt * 1000), ['codex']);
+    await pools.releaseExpired(resetsAt * 1000);
     await waitForEvents(
       (list) => list.some((e) => e.type === NOTIFICATION_EVENT_TYPES.quotaUnfrozen),
       'notification.quota.unfrozen',
@@ -256,7 +256,7 @@ describe('Kimi：403 + usage limit 的 retrying → kimi 池冻结 → 通知 �
     assert.equal(item.payload.resetAtEpochSec, null);
 
     // resetAt 未知的冻结**不自动解**（那不是"马上就好"，是"厂商没说什么时候好"）
-    assert.deepEqual(await pools.releaseExpired(clock + 30 * 24 * 3600 * 1000), []);
+    await pools.releaseExpired(clock + 30 * 24 * 3600 * 1000);
     assert.equal(pools.poolSnapshot().find((s) => s.vendor === 'kimi')!.frozen, true);
 
     // 人工解冻是唯一的出路

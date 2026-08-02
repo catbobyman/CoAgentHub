@@ -44,8 +44,8 @@ export class FakeVendorPoolGate implements VendorPoolGate {
     return !this.frozen.has(vendor);
   }
 
-  releaseTurn(_vendor: VendorId): VendorId[] {
-    return [];
+  releaseTurn(_vendor: VendorId): void {
+    // 11 号票评审收成 void：等位者台账在 supervisor 一侧，返回值无人消费
   }
 
   /** 排队计数：替身不维护快照口径，记一笔即可（默认全放行，正常路径不会走到）。 */

@@ -86,7 +86,9 @@ function setup(options: SetupOptions = {}): void {
     eventLog,
     registry,
     pools,
-    settings: { maxResumeRetries: 0, resumeBackoffMs: 20 },
+    // turnWatchdogMs 只被显式调用的 releaseStuckTurns 消费（本文件不跑监控器），
+    // 给个非零值让看门狗路径可测，既有用例行为不受影响。
+    settings: { maxResumeRetries: 0, resumeBackoffMs: 20, turnWatchdogMs: 1_000 },
   });
 }
 
@@ -267,8 +269,8 @@ describe('冻结 → 不冲；解冻 → 冲', () => {
     );
 
     // sweep 路径：monitor 每轮调 releaseExpired，到点解冻 → quota.unfrozen 事件 → 冲刷
-    const released = await pools.releaseExpired(resetAt * 1000 + 1000);
-    assert.deepEqual(released, ['claude-code']);
+    await pools.releaseExpired(resetAt * 1000 + 1000);
+    assert.equal(snapshotOf('claude-code').frozen, false, '到点解冻');
     await waitForEvents(
       (list) =>
         list.some((e) => e.type === AGENT_EVENT_TYPES.messageDelivered && e.agentId === agent.id),
@@ -302,6 +304,232 @@ describe('冻结 → 不冲；解冻 → 冲', () => {
       '人工解冻后等位者的消息被投出',
     );
     assert.equal(snapshotOf('claude-code').frozen, false);
+    assert.equal(snapshotOf('claude-code').pending, 0);
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// 11 号票两轴评审 findings 的回归钉
+// ---------------------------------------------------------------------------
+
+/** 轮询池快照直到条件满足；失败时把当前快照打出来。 */
+async function waitForSnapshot(
+  vendor: VendorId,
+  predicate: (snap: { inFlight: number; pending: number; frozen: boolean }) => boolean,
+  label: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const snap = snapshotOf(vendor);
+    if (predicate(snap)) return;
+    if (Date.now() > deadline) {
+      assert.fail(`等待快照「${label}」超时；当前：${JSON.stringify(snap)}`);
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+const eventsFor = async (type: string, agentId: string) =>
+  (await eventLog.query({ limit: 1000 })).filter((e) => e.type === type && e.agentId === agentId);
+
+describe('P1-1：还位点的持有性检查（onTurnEnded）', () => {
+  it('看门狗还位后，旧回合迟到的 turn_end 不再还位、不冲队列', async () => {
+    // stateFile 让回合数跨进程累计：A 是第 1 回合（400ms 后发 turn_end），
+    // B 是第 2 回合（30s，测试期间永不终结）。C 的消息全程排队，不消耗回合数。
+    setup({
+      claudeBehavior: {
+        stateFile: path.join(scratchDir, 'turns.json'),
+        turnDelayMsByTurn: { '1': 400, '2': 30_000 },
+      },
+      maxConcurrent: { 'claude-code': 1 },
+    });
+
+    const agentA = await supervisor.create({ name: 'wd-a', vendor: 'claude-code', cwd: workDir });
+    await supervisor.send(agentA.id, { text: 'A 的活' });
+    assert.equal(snapshotOf('claude-code').inFlight, 1, 'A 占了唯一的位');
+
+    // 看门狗按"回合已结束"处理 A：位被还掉，A 的 entry 变空闲（CLI 那边回合还在跑）
+    const watchdog = await supervisor.releaseStuckTurns(Date.now() + 3_600_000);
+    assert.deepEqual(watchdog.released, [agentA.id]);
+    assert.equal(snapshotOf('claude-code').inFlight, 0, '看门狗已经把位还了');
+
+    // B 拿到这个位（30s 长回合）；C 排队等位
+    const agentB = await supervisor.create({ name: 'wd-b', vendor: 'claude-code', cwd: workDir });
+    await supervisor.send(agentB.id, { text: 'B 的活' });
+    const agentC = await supervisor.create({ name: 'wd-c', vendor: 'claude-code', cwd: workDir });
+    await supervisor.send(agentC.id, { text: 'C 的活' });
+    assert.deepEqual(
+      { inFlight: snapshotOf('claude-code').inFlight, pending: snapshotOf('claude-code').pending },
+      { inFlight: 1, pending: 1 },
+      'B 占位、C 等位——这是迟到 turn_end 到达前的快照',
+    );
+
+    // A 的旧回合此刻才发 turn_end（400ms 到点）：曾经它会**再还一次位**并把 C 冲起来
+    await waitForEvents(
+      (list) => list.some((e) => e.type === AGENT_EVENT_TYPES.turnEnded && e.agentId === agentA.id),
+      'A 迟到的 turn_end',
+    );
+    // 给"错误的还位+冲刷"留足发生窗口再断言（空集会说谎：断言"没发生"前先证明它有机会发生）
+    await delay(400);
+
+    const snap = snapshotOf('claude-code');
+    assert.equal(snap.inFlight, 1, 'B 仍占着位：迟到的 turn_end 不许再还一次（双还会欠 1）');
+    assert.equal(snap.pending, 1, 'C 仍在等位：迟到的 turn_end 不许冲队列');
+    assert.ok(
+      (await eventsFor(AGENT_EVENT_TYPES.messageDelivered, agentC.id)).length === 0,
+      'C 的消息在 B 的回合结束前不许被投出——否则实际并发就是 2，超过上限 1',
+    );
+  });
+});
+
+describe('P1-2：stopAll 期间的还位冲刷不拉起孤儿进程', () => {
+  it('retryPoolWaiter 与 retryAfterCrash 同款：shuttingDown 早退', async () => {
+    // A 的回合拖 30s：stopAll 时它仍在飞，stopProcess 还位 → drainPoolWaiters →
+    // retryPoolWaiter(B)。没有 shuttingDown 早退的话，B 会在停机途中被重新拉起。
+    setup({
+      claudeBehavior: { turnDelayMs: 30_000 },
+      maxConcurrent: { 'claude-code': 1 },
+    });
+
+    const agentA = await supervisor.create({ name: 'sd-a', vendor: 'claude-code', cwd: workDir });
+    await supervisor.send(agentA.id, { text: 'A 的长回合' });
+    assert.equal(snapshotOf('claude-code').inFlight, 1);
+
+    const agentB = await supervisor.create({
+      name: 'sd-b',
+      vendor: 'claude-code',
+      cwd: workDir,
+      autoStart: false,
+    });
+    await supervisor.send(agentB.id, { text: 'B 排队的活' });
+    assert.equal(
+      (await eventsFor(AGENT_EVENT_TYPES.processStarted, agentB.id)).length,
+      1,
+      '前提：B 的 send 拉起过一次进程（撞闸后排队等位）',
+    );
+    assert.equal(snapshotOf('claude-code').pending, 1, '前提：B 在等位台账上');
+
+    await supervisor.stopAll();
+
+    assert.equal(
+      (await eventsFor(AGENT_EVENT_TYPES.processStarted, agentB.id)).length,
+      1,
+      '停机途中不许再把等位的 B 拉成孤儿进程',
+    );
+    assert.equal(supervisor.processIdOf(agentB.id), null);
+  });
+});
+
+describe('P2-1：等位台账与 pending 计数同生同灭', () => {
+  it('等位者被 disable 后，位空出来时摘台账、pending 回落', async () => {
+    setup({
+      claudeBehavior: {
+        stateFile: path.join(scratchDir, 'turns.json'),
+        turnDelayMsByTurn: { '1': 400 },
+      },
+      maxConcurrent: { 'claude-code': 1 },
+    });
+
+    const agentA = await supervisor.create({ name: 'ds-a', vendor: 'claude-code', cwd: workDir });
+    await supervisor.send(agentA.id, { text: 'A 的活' });
+    const agentB = await supervisor.create({
+      name: 'ds-b',
+      vendor: 'claude-code',
+      cwd: workDir,
+      autoStart: false,
+    });
+    await supervisor.send(agentB.id, { text: 'B 排队的活' });
+    assert.equal(snapshotOf('claude-code').pending, 1, '前提：B 在等位台账上');
+
+    await supervisor.disable(agentB.id, '排查中');
+
+    // A 的回合结束 → 还位 → 冲刷：B 已是 disabled，台账该在这里被摘掉
+    await waitForEvents(
+      (list) => list.some((e) => e.type === AGENT_EVENT_TYPES.turnEnded && e.agentId === agentA.id),
+      'A 的回合结束',
+    );
+    await waitForSnapshot('claude-code', (s) => s.pending === 0, 'pending 回落');
+    assert.ok(
+      (await eventsFor(AGENT_EVENT_TYPES.messageDelivered, agentB.id)).length === 0,
+      'disabled 的等位者不该被冲起',
+    );
+  });
+
+  it('急停作废队列时同步摘台账（cancelPendingAtEmergency）', async () => {
+    setup({
+      claudeBehavior: { turnDelayMs: 30_000 },
+      maxConcurrent: { 'claude-code': 1 },
+    });
+
+    const agentA = await supervisor.create({ name: 'em-a', vendor: 'claude-code', cwd: workDir });
+    await supervisor.send(agentA.id, { text: 'A 的长回合' });
+    const agentB = await supervisor.create({
+      name: 'em-b',
+      vendor: 'claude-code',
+      cwd: workDir,
+      autoStart: false,
+    });
+    await supervisor.send(agentB.id, { text: 'B 排队的活' });
+    assert.equal(snapshotOf('claude-code').pending, 1, '前提：B 在等位台账上');
+
+    await supervisor.emergencyStopMany([agentB.id], { actor: 'human', reason: '别动' });
+
+    // 急停把 B 的排队消息全部作废：它不再需要位——台账与计数必须同步消失，
+    // 不然快照会一直为一个永远不需要位的 Agent 撒谎
+    assert.equal(snapshotOf('claude-code').pending, 0);
+  });
+});
+
+describe('P2-2：还位冲刷先过闸再拉进程', () => {
+  it('池重冻时 retryPoolWaiter 不白拉进程；解冻后才拉起并投出', async () => {
+    setup({
+      claudeBehavior: {
+        stateFile: path.join(scratchDir, 'turns.json'),
+        turnDelayMsByTurn: { '1': 400 },
+      },
+      maxConcurrent: { 'claude-code': 1 },
+    });
+
+    const agentA = await supervisor.create({ name: 'fz-a', vendor: 'claude-code', cwd: workDir });
+    await supervisor.send(agentA.id, { text: 'A 的活' });
+    const agentB = await supervisor.create({
+      name: 'fz-b',
+      vendor: 'claude-code',
+      cwd: workDir,
+      autoStart: false,
+    });
+    await supervisor.send(agentB.id, { text: 'B 排队的活' });
+    assert.equal(snapshotOf('claude-code').pending, 1, '前提：B 在等位台账上');
+
+    // B 的进程先睡掉（等位期间进程不常驻）；再把池冻上
+    await supervisor.sleep(agentB.id, '等位期间省资源');
+    assert.equal(supervisor.processIdOf(agentB.id), null);
+    await freezeVendor('claude-code', null);
+
+    // A 的回合结束 → 还位 → 冲刷：池冻着，retryPoolWaiter 必须过闸即返，
+    // 不能把 B 拉起来再让 flushPending 撞闸（白拉进程）
+    await waitForEvents(
+      (list) => list.some((e) => e.type === AGENT_EVENT_TYPES.turnEnded && e.agentId === agentA.id),
+      'A 的回合结束',
+    );
+    await delay(400); // 给"错误的拉起"留足发生窗口再断言
+    assert.equal(
+      (await eventsFor(AGENT_EVENT_TYPES.processStarted, agentB.id)).length,
+      1,
+      '冻结期间不许白拉进程（仍只有 send 那一次）',
+    );
+    assert.equal(supervisor.processIdOf(agentB.id), null);
+    assert.equal(snapshotOf('claude-code').pending, 1, '台账保留：解冻后还要冲它');
+
+    // 解冻 → quota.unfrozen 事件 → 冲刷：这次过闸了，拉起并投出
+    assert.equal(await pools.forceUnfreeze('claude-code'), true);
+    await waitForEvents(
+      (list) =>
+        list.some((e) => e.type === AGENT_EVENT_TYPES.messageDelivered && e.agentId === agentB.id),
+      '解冻后 B 的消息被投出',
+    );
     assert.equal(snapshotOf('claude-code').pending, 0);
   });
 });

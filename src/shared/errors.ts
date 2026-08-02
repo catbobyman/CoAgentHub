@@ -6,8 +6,9 @@
  * - message 是给人看的中文说明，可随时润色，不承诺稳定；
  * - 新增错误码必须同时在 ERROR_HTTP_STATUS 与 ERROR_EXIT_CODE 登记，测试会强制这一点。
  *
- * 后续票预留：quota_frozen（§6 额度冻结）、invalid_transition（§8.3 任务状态机）、
- * agent_not_found（§10）已先行占位，实现方直接复用，不要另造码。
+ * quota_frozen（§6 额度冻结，11 号票）、invalid_transition（§8.3 任务状态机）、
+ * agent_not_found（§10）三个码当初先行占位，现均已在用——实现方直接复用占位码，
+ * 未另造新码。新增码照此办理：先在本表与 ERROR_EXIT_CODE 登记，再在用点引用。
  */
 export const ERROR_HTTP_STATUS = {
   /** 请求格式/参数不合法 */

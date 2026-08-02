@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createTaskTestEnv, type TaskTestEnv } from '../helpers/task-env.js';
 import { CoagentError } from '../../src/shared/errors.js';
+import { TaskService, type TaskServiceOptions } from '../../src/kernel/tasks/service.js';
 import { CONVERSATION_EVENT_TYPES, TASK_EVENT_TYPES } from '../../src/kernel/tasks/events.js';
 import { SPACE_EVENT_TYPES } from '../../src/kernel/spaces/events.js';
 
@@ -229,5 +230,145 @@ describe('冻结闸：人直派（routeWorker 选完人后的同一道闸）', (
     });
     assert.ok(started.task !== null);
     assert.equal(started.routing.mode, 'direct');
+  });
+});
+
+describe('冻结闸：assign（先建后派走的同一道闸，评审 P1 补齐）', () => {
+  it('冻结时 assign 返回 quota_frozen 且零副作用；解冻后同一请求成功', async () => {
+    const worker = await env.createAgent({ name: 'w1' });
+    const task = await env.taskService.create({
+      title: '先建后派的任务',
+      spec: '建好现场，稍后才指派。',
+      delegatedBy: 'human',
+    });
+    assert.equal(task.status, 'unassigned');
+    const taskSpace = await env.spaceService.resolve(`task:${task.id}`);
+    const membersBefore = (
+      await env.spaceService.listMembers(taskSpace.id, { limit: 20 })
+    ).members.map((member) => `${member.type}:${member.id}`);
+    const eventsBefore = (await env.eventLog.query({ taskId: task.id })).length;
+
+    env.quota.freeze('claude-code', RESET_AT);
+    const assertCallsBefore = env.quota.assertCalls.length;
+    await assertQuotaFrozen(
+      env.taskService.assign({ taskId: task.id, assignee: worker.id, actor: 'human' }),
+      'claude-code',
+    );
+    assert.ok(
+      env.quota.assertCalls.length > assertCallsBefore,
+      '必须是闸门拦下的（不能是别的检查先炸，那等于闸没装上）',
+    );
+
+    // 零副作用：状态、执行者、线程成员、投递、任务线程事件一样都不能多
+    const after = await env.taskService.get(task.id);
+    assert.equal(after.status, 'unassigned');
+    assert.equal(after.assigneeAgentId, null);
+    assert.deepEqual(
+      (await env.spaceService.listMembers(taskSpace.id, { limit: 20 })).members.map(
+        (member) => `${member.type}:${member.id}`,
+      ),
+      membersBefore,
+      '线程成员不能动',
+    );
+    assert.equal(env.delivered.length, 0, 'Worker 不能被通知');
+    assert.equal(
+      (await env.eventLog.query({ taskId: task.id })).length,
+      eventsBefore,
+      '任务线程不能多任何事件',
+    );
+
+    // 解冻后同一请求必须能走通——也顺带证明上面的"没多"断言查的是会动的对象
+    env.quota.unfreeze('claude-code');
+    const assigned = await env.taskService.assign({
+      taskId: task.id,
+      assignee: worker.id,
+      actor: 'human',
+    });
+    assert.equal(assigned.status, 'assigned');
+    assert.equal(assigned.assigneeAgentId, worker.id);
+    assert.equal(env.delivered.length, 1);
+  });
+});
+
+describe('冻结闸：reassign（改派 = 派给一个新执行者，评审 P1 补齐）', () => {
+  it('冻结时 reassign 返回 quota_frozen 且零副作用（旧执行者原样保留）；解冻后成功', async () => {
+    const w1 = await env.createAgent({ name: 'w1' });
+    const w2 = await env.createAgent({ name: 'w2' });
+    const task = await env.taskService.delegate({
+      title: '先派给 w1 的活',
+      spec: 'w1 干到一半要改派给 w2。',
+      assignee: w1.id,
+      delegatedBy: 'human',
+    });
+    assert.equal(task.assigneeAgentId, w1.id);
+    assert.equal(env.delivered.length, 1, '前提：w1 已收到派单');
+    const taskSpace = await env.spaceService.resolve(`task:${task.id}`);
+    const membersBefore = (
+      await env.spaceService.listMembers(taskSpace.id, { limit: 20 })
+    ).members.map((member) => `${member.type}:${member.id}`);
+    const eventsBefore = (await env.eventLog.query({ taskId: task.id })).length;
+
+    env.quota.freeze('claude-code', RESET_AT);
+    const assertCallsBefore = env.quota.assertCalls.length;
+    await assertQuotaFrozen(
+      env.taskService.reassign({ taskId: task.id, actor: 'human', assignee: w2.id }),
+      'claude-code',
+    );
+    assert.ok(
+      env.quota.assertCalls.length > assertCallsBefore,
+      '必须是闸门拦下的（不能是别的检查先炸，那等于闸没装上）',
+    );
+
+    // 零副作用：旧执行者原样保留，线程成员、投递、事件一样都不能多
+    const after = await env.taskService.get(task.id);
+    assert.equal(after.status, 'assigned');
+    assert.equal(after.assigneeAgentId, w1.id, '旧执行者必须原样保留');
+    assert.deepEqual(
+      (await env.spaceService.listMembers(taskSpace.id, { limit: 20 })).members.map(
+        (member) => `${member.type}:${member.id}`,
+      ),
+      membersBefore,
+      '线程成员不能动',
+    );
+    assert.equal(env.delivered.length, 1, '改派失败不能再发任何通知');
+    assert.equal(
+      (await env.eventLog.query({ taskId: task.id, types: [TASK_EVENT_TYPES.reassigned] })).length,
+      0,
+      '不能留下 task.reassigned 事件',
+    );
+    assert.equal(
+      (await env.eventLog.query({ taskId: task.id })).length,
+      eventsBefore,
+      '任务线程不能多任何事件',
+    );
+
+    // 解冻后同一请求成功
+    env.quota.unfreeze('claude-code');
+    const reassigned = await env.taskService.reassign({
+      taskId: task.id,
+      actor: 'human',
+      assignee: w2.id,
+    });
+    assert.equal(reassigned.assigneeAgentId, w2.id);
+  });
+});
+
+describe('必填依赖的运行时闸（红线"必填或缺了 throw"，评审 P2-8）', () => {
+  it('TaskService 缺 quota 时构造即炸，而不是等第一单派单才炸出 undefined 调用', () => {
+    assert.throws(
+      () =>
+        // 模拟 JS 调用方绕过类型系统漏传——这正是运行时闸要兜的场景
+        new TaskService({
+          db: env.testDb.db,
+          eventLog: env.eventLog,
+          tasksRoot: env.tasksRoot,
+        } as unknown as TaskServiceOptions),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError, `实得 ${String(error)}`);
+        assert.equal(error.code, 'internal');
+        assert.match(error.message, /缺必填依赖 quota/);
+        return true;
+      },
+    );
   });
 });

@@ -91,6 +91,37 @@ describe('agent_create（spawn_worker 的服务落点）', () => {
       '换了键就是一次新调用，撞名称唯一约束该照常报错',
     );
   });
+
+  it('并发同键 create：两边拿到同一个 Agent，只建一次（11 号票评审：幂等判定在串行链内）', async () => {
+    // 曾经的兜底是名称唯一约束：两个并发调用双双查不到幂等记录、各跑一遍
+    // doCreate，第二个撞 conflict 而不是回放第一个的结果——与 sleep/wake 的
+    // 锁内 guard 不一致。现在按名字串行化，重放走正常命中路径。
+    const input = { name: 'w1', vendor: 'claude-code' as const, cwd: workDir, autoStart: false };
+    const [first, second] = await Promise.all([
+      supervisor.create(input, { actor: 'agent:agt_mgr', idempotencyKey: 'spawn-cc' }),
+      supervisor.create(input, { actor: 'agent:agt_mgr', idempotencyKey: 'spawn-cc' }),
+    ]);
+    assert.equal(second.id, first.id, '并发重放的两边都要拿到同一个 Agent');
+    assert.equal((await supervisor.list()).length, 1, '只建得出一个');
+    assert.equal((await eventsOfType(AGENT_EVENT_TYPES.created, first.id)).length, 1);
+  });
+
+  it('并发同名不同键：一个建成，另一个撞 conflict（串行链不做去重，只保序）', async () => {
+    const input = { name: 'w1', vendor: 'claude-code' as const, cwd: workDir, autoStart: false };
+    const results = await Promise.allSettled([
+      supervisor.create(input, { actor: 'agent:agt_mgr', idempotencyKey: 'spawn-d1' }),
+      supervisor.create(input, { actor: 'agent:agt_mgr', idempotencyKey: 'spawn-d2' }),
+    ]);
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1, '同名只建得出一个');
+    assert.equal(rejected.length, 1);
+    assert.ok(
+      rejected[0]!.reason instanceof CoagentError && rejected[0]!.reason.code === 'conflict',
+      '换了键的那次该撞名称唯一约束，而不是静默建出第二个',
+    );
+    assert.equal((await supervisor.list()).length, 1);
+  });
 });
 
 describe('sleep_agent / wake_agent', () => {
@@ -169,6 +200,69 @@ describe('request_human', () => {
       (await eventsOfType(NOTIFICATION_EVENT_TYPES.humanRequested)).length,
       2,
       '主体不同 = 两次不同的请求，都该进收件箱',
+    );
+  });
+
+  it('同键同主体但换了个问题 → 不吞（11 号票评审：内容指纹纳入幂等作用域）', async () => {
+    // 曾经的 subjectId 只有 taskId ?? conversationId：同键同任务换个问题会被
+    // 静默回放吞掉——那是一条人永远看不到的请求。照 tasks delegate 先例把
+    // 内容指纹纳入作用域后，"换了内容的复用键"是一次新调用。
+    const agent = await supervisor.create({
+      name: 'w1',
+      vendor: 'claude-code',
+      cwd: workDir,
+      autoStart: false,
+    });
+    await supervisor.requestHuman({
+      agentId: agent.id,
+      question: '要建新团队吗？',
+      taskId: 'tsk_same',
+      idempotencyKey: 'ask-3',
+    });
+    await supervisor.requestHuman({
+      agentId: agent.id,
+      question: '同一个任务上的另一个问题：预算上限定多少？',
+      taskId: 'tsk_same',
+      idempotencyKey: 'ask-3',
+    });
+    assert.equal(
+      (await eventsOfType(NOTIFICATION_EVENT_TYPES.humanRequested)).length,
+      2,
+      '同键同主体但问题不同 = 两次不同的请求，都该进收件箱',
+    );
+    // 而"同一个问题的同键重试"仍然精确命中：再来一次不算第三条
+    await supervisor.requestHuman({
+      agentId: agent.id,
+      question: '要建新团队吗？',
+      taskId: 'tsk_same',
+      idempotencyKey: 'ask-3',
+    });
+    assert.equal(
+      (await eventsOfType(NOTIFICATION_EVENT_TYPES.humanRequested)).length,
+      2,
+      '顺序重放同一个问题必须精确命中，不多塞',
+    );
+  });
+
+  it('并发同键同问题 → 串行链收掉双查，收件箱只有一条（11 号票评审）', async () => {
+    // IdempotencyGuard 是"先查再做再记"：没有串行链时，两个并发的同键调用
+    // 双双查不到记录，各往收件箱塞一条——双待办。
+    const agent = await supervisor.create({
+      name: 'w1',
+      vendor: 'claude-code',
+      cwd: workDir,
+      autoStart: false,
+    });
+    const input = {
+      agentId: agent.id,
+      question: '要建新团队吗？',
+      idempotencyKey: 'ask-4',
+    };
+    await Promise.all([supervisor.requestHuman(input), supervisor.requestHuman(input)]);
+    assert.equal(
+      (await eventsOfType(NOTIFICATION_EVENT_TYPES.humanRequested)).length,
+      1,
+      '并发同键同问题只许塞一条待办',
     );
   });
 });

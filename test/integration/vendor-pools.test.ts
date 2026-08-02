@@ -114,7 +114,7 @@ describe('VendorPoolGate 门面（未冻结时）', () => {
     assert.equal(pools.tryAcquireTurn('codex'), true);
     assert.equal(pools.tryAcquireTurn('codex'), true);
     assert.equal(pools.tryAcquireTurn('codex'), false, '第 3 个回合超出上限，调用方该排队');
-    assert.deepEqual(pools.releaseTurn('codex'), [], '阶段一恒空数组（排队机制是阶段二的）');
+    pools.releaseTurn('codex');
     assert.equal(pools.tryAcquireTurn('codex'), true, '释放后又能占到位');
 
     const codex = pools.poolSnapshot().find((s) => s.vendor === 'codex')!;
@@ -176,7 +176,8 @@ describe('冻结消费者：agent.quota.limited（exhausted）→ 冻结 + 通�
     assert.equal(item.payload.resetAtEpochSec, RESET_AT);
     assert.equal(item.payload.pending, 2, '通知要带该池压着的排队数');
     assert.match(item.title, /claude-code/);
-    assert.ok(item.hint !== null && item.hint.length > 0);
+    // resetAt 已知档的 hint 也要教得出"想提前恢复"的真实动作（错误文案也是接口）
+    assert.match(item.hint ?? '', /POST \/api\/quota\/pools\/claude-code\/unfreeze/);
 
     // 派单门面的结构化错误（票面条文：quota_frozen，带 resetAtEpochSec/details）
     assert.throws(
@@ -263,7 +264,7 @@ describe('冻结消费者：agent.quota.limited（exhausted）→ 冻结 + 通�
 });
 
 describe('解冻：releaseExpired 与人工解冻', () => {
-  it('到点解冻：发 notification.quota.unfrozen（带 pending），返回解冻的 vendor 列表', async () => {
+  it('到点解冻：发 notification.quota.unfrozen（带 pending），池恢复派单', async () => {
     const pools = makePools();
     pools.adjustPending('claude-code', 3);
     const resetAtEpochSec = Math.floor(clock / 1000) + 60; // 60 秒后到期
@@ -273,8 +274,18 @@ describe('解冻：releaseExpired 与人工解冻', () => {
       '冻结通知',
     );
 
-    assert.deepEqual(await pools.releaseExpired(clock), [], '没到点不解');
-    assert.deepEqual(await pools.releaseExpired(clock + 61_000), ['claude-code'], '到点解冻并返回 vendor（阶段二冲队列用）');
+    await pools.releaseExpired(clock);
+    assert.equal(
+      pools.poolSnapshot().find((s) => s.vendor === 'claude-code')!.frozen,
+      true,
+      '没到点不解',
+    );
+    await pools.releaseExpired(clock + 61_000);
+    assert.equal(
+      pools.poolSnapshot().find((s) => s.vendor === 'claude-code')!.frozen,
+      false,
+      '到点解冻（等位者的冲刷走 quota.unfrozen 事件订阅，不靠返回值）',
+    );
 
     await waitForEvents(
       (events) => events.some((e) => e.type === NOTIFICATION_EVENT_TYPES.quotaUnfrozen),
@@ -296,12 +307,15 @@ describe('解冻：releaseExpired 与人工解冻', () => {
     );
 
     // 远未来也不解——"厂商没说什么时候好"不等于"明天就好"
-    assert.deepEqual(await pools.releaseExpired(clock + 365 * 86_400_000), []);
+    await pools.releaseExpired(clock + 365 * 86_400_000);
     assert.equal(pools.poolSnapshot().find((s) => s.vendor === 'claude-code')!.frozen, true);
 
-    // 通知文案必须如实说出"不会自动解冻"（错误文案也是接口）
+    // 通知文案必须如实说出"不会自动解冻"，且 hint 要教得出真实存在的人工解冻
+    // 动作（错误文案也是接口；11 号票评审：'入口随阶段二提供'已过期，入口就是
+    // POST /api/quota/pools/:vendor/unfreeze）
     const item = (await inbox.list()).find((i) => i.type === NOTIFICATION_EVENT_TYPES.quotaFrozen)!;
     assert.match(item.detail, /不会.*自动解冻/);
+    assert.match(item.hint ?? '', /POST \/api\/quota\/pools\/claude-code\/unfreeze/);
 
     assert.equal(await pools.forceUnfreeze('claude-code'), true);
     assert.equal(await pools.forceUnfreeze('claude-code'), false, '没冻着的池 forceUnfreeze 如实报 false');

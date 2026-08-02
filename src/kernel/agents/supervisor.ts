@@ -18,7 +18,7 @@ import type {
 } from '../adapters/types.js';
 import { approvalRefusalError } from '../adapters/approval.js';
 import type { ApprovalGate } from '../approvals/gate.js';
-import { IdempotencyGuard } from '../events/idempotency.js';
+import { fingerprint, IdempotencyGuard, SerialChains } from '../events/idempotency.js';
 import type { VendorPoolGate } from '../quota/pool.js';
 import { composeSystemPrompt } from '../prompts/protocol.js';
 import { renderDynamicLayer, type DynamicContext } from '../prompts/dynamic.js';
@@ -278,6 +278,11 @@ export class AgentSupervisor {
   /** 客户端幂等（SPEC §10：全员幂等）。实现见 kernel/events/idempotency.ts。 */
   private readonly idempotency: IdempotencyGuard;
   /**
+   * create 的 per-名字串行链（11 号票评审）：Agent 还没建出来，per-Agent 锁
+   * 无处可挂，而并发同键 create 不能靠名称唯一约束兜底（见 create 的说明）。
+   */
+  private readonly createChains = new SerialChains();
+  /**
    * 被厂商池闸门拦下、正在等位的 Agent（agentId → vendor）。
    *
    * 等位期间它同时被记进池的 pending 计数（`adjustPending(+1)`，见
@@ -453,19 +458,26 @@ export class AgentSupervisor {
    * 同键重放直接返回第一次建出来的那条记录，**不会**再建一个同名 Agent——
    * Manager 的 `spawn_worker` 重放不重复起人就靠它。主体取 Agent 名（名字唯一），
    * 于是"同键同名"命中、"同键但换了名字"不会被静默回放成上一个。
+   *
+   * 幂等判定排在 per-名字的串行链里（11 号票评审）：IdempotencyGuard 是
+   * "先查再做再记"，两个并发的同键 create 会双双查不到记录、各跑一遍 doCreate，
+   * 第二个撞名称唯一约束报 conflict 而不是回放第一个的结果——与 sleep/wake 的
+   * 锁内幂等 guard 不一致。名字唯一，按名字串行化之后重放走的就是正常命中路径。
    */
   async create(
     input: CreateAgentInput,
     options: { actor?: string; idempotencyKey?: string | null } = {},
   ): Promise<AgentRecord> {
-    return this.idempotency.run(
-      'agent_create',
-      {
-        callerId: options.actor ?? ACTOR_HUMAN,
-        subjectId: input.name,
-        key: options.idempotencyKey ?? null,
-      },
-      () => this.doCreate(input),
+    return this.createChains.run(`agent_create:${input.name}`, () =>
+      this.idempotency.run(
+        'agent_create',
+        {
+          callerId: options.actor ?? ACTOR_HUMAN,
+          subjectId: input.name,
+          key: options.idempotencyKey ?? null,
+        },
+        () => this.doCreate(input),
+      ),
     );
   }
 
@@ -799,35 +811,44 @@ export class AgentSupervisor {
   }): Promise<void> {
     const agent = await this.store.require(input.agentId);
     // 幂等（SPEC §10）：同键重放不再往人的收件箱里塞第二条一模一样的待办。
-    // 主体取关联任务/会话：同一个问题上同键重试命中，换个任务复用键则不会
-    // 被静默吞掉（那会是一条人永远看不到的请求）。
-    await this.idempotency.run(
-      'request_human',
-      {
-        callerId: input.agentId,
-        subjectId: input.taskId ?? input.conversationId ?? null,
-        key: input.idempotencyKey ?? null,
-      },
-      async () => {
-        await this.options.eventLog.append({
-          type: NOTIFICATION_EVENT_TYPES.humanRequested,
-          actor: ACTOR_KERNEL,
-          agentId: agent.id,
-          teamId: agent.teamId,
-          projectId: agent.projectId,
-          ...(input.taskId ? { taskId: input.taskId } : {}),
-          ...(input.conversationId ? { conversationId: input.conversationId } : {}),
-          payload: {
-            needsHuman: true,
-            severity: input.urgency ?? 'info',
-            agentName: agent.name,
-            title: `${agent.name} 需要你决定：${input.question.slice(0, 80)}`,
-            detail: input.context ? `${input.question}\n\n${input.context}` : input.question,
-            hint: `回它一句：coagent say agent:${agent.name} "…"`,
-          },
-        });
-        return { notified: true };
-      },
+    // 主体取关联任务/会话 + **内容指纹**（照 tasks delegate 先例）：同一个问题上
+    // 同键重试命中；同键同主体但换了个问题不会被静默回放吞掉（那会是一条人
+    // 永远看不到的请求）。
+    // 幂等判定排在 per-Agent 锁里（11 号票评审）：IdempotencyGuard 是"先查再做
+    // 再记"，两个并发的同键调用会双双查不到记录，各往收件箱塞一条——双待办。
+    await this.withLock(agent.id, () =>
+      this.idempotency.run(
+        'request_human',
+        {
+          callerId: input.agentId,
+          subjectId: `${input.taskId ?? input.conversationId ?? '-'}:${fingerprint(
+            input.question,
+            input.context ?? '',
+            input.urgency ?? '',
+          )}`,
+          key: input.idempotencyKey ?? null,
+        },
+        async () => {
+          await this.options.eventLog.append({
+            type: NOTIFICATION_EVENT_TYPES.humanRequested,
+            actor: ACTOR_KERNEL,
+            agentId: agent.id,
+            teamId: agent.teamId,
+            projectId: agent.projectId,
+            ...(input.taskId ? { taskId: input.taskId } : {}),
+            ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+            payload: {
+              needsHuman: true,
+              severity: input.urgency ?? 'info',
+              agentName: agent.name,
+              title: `${agent.name} 需要你决定：${input.question.slice(0, 80)}`,
+              detail: input.context ? `${input.question}\n\n${input.context}` : input.question,
+              hint: `回它一句：coagent say agent:${agent.name} "…"`,
+            },
+          });
+          return { notified: true };
+        },
+      ),
     );
   }
 
@@ -1179,8 +1200,18 @@ export class AgentSupervisor {
 
   /** 从等位台账摘掉（若在上面），池的 pending 计数同步 -1——两者同生同灭。 */
   private unmarkPoolWaiting(agent: AgentRecord): void {
-    if (!this.poolWaiters.delete(agent.id)) return;
-    this.options.pools.adjustPending(agent.vendor, -1);
+    this.unmarkPoolWaitingById(agent.id);
+  }
+
+  /**
+   * 按 id 摘：台账自己存着 vendor，Agent 记录已经没了（删除/异常/disabled
+   * 早退分支）时也摘得了——台账与 pending 计数同生同灭的纪律不因此破例。
+   */
+  private unmarkPoolWaitingById(agentId: string): void {
+    const vendor = this.poolWaiters.get(agentId);
+    if (vendor === undefined) return;
+    this.poolWaiters.delete(agentId);
+    this.options.pools.adjustPending(vendor, -1);
   }
 
   /**
@@ -1210,11 +1241,19 @@ export class AgentSupervisor {
    * 下一次解冻）都会再次走到闸门。
    */
   private async retryPoolWaiter(agentId: string): Promise<void> {
+    // stopAll 期间 stopProcess 还位 → drainPoolWaiters 会走到这里：ids 快照之后
+    // 再拉起的是一个没人收尸的孤儿进程（与 retryAfterCrash 同款的停机早退）。
+    if (this.shuttingDown) return;
     await this.withLock(agentId, async () => {
+      if (this.shuttingDown) return; // 等锁期间停机了
       // 急停 fence 期间绝不替它拉进程——那是人对"别动"的显式表达
       if ((this.emergencyFences.get(agentId) ?? 0) > 0) return;
       const agent = await this.store.findById(agentId);
-      if (agent === null || agent.state === 'disabled' || agent.state === 'error') return;
+      // 记录没了/停用/异常：它不再需要位——台账与 pending 计数同生同灭，摘掉再走
+      if (agent === null || agent.state === 'disabled' || agent.state === 'error') {
+        this.unmarkPoolWaitingById(agentId);
+        return;
+      }
       const live = this.running.get(agentId);
       // 已经又起了回合：这个回合结束时会照常冲它自己的队列
       if (live !== undefined && live.turnInFlight) return;
@@ -1223,6 +1262,12 @@ export class AgentSupervisor {
         this.unmarkPoolWaiting(agent);
         return;
       }
+      // 先过闸再拉进程（11 号票评审）：池若重冻，ensureRunning 会白拉一个进程——
+      // 拉起后 flushPending 撞闸照样起不了回合，进程空占内存。冻结不是"慢"是"停"：
+      // 台账保留（解冻事件还会再冲它），只是现在别拉。这里只看不占
+      // （tryAcquireTurn 是占不是看），占位的单点执法仍在 flushPending。
+      const snap = this.options.pools.poolSnapshot().find((s) => s.vendor === agent.vendor);
+      if (snap?.frozen === true) return;
       await this.ensureRunning(agent);
       await this.flushPending(agentId, null, 'queued');
     });
@@ -1309,6 +1354,9 @@ export class AgentSupervisor {
       limit: 1,
     });
     if (latest !== undefined) await this.store.advanceDeliveredSeq(agentId, latest.seq);
+    // 等位台账同步摘掉（pending 计数随之回落）：消息已全部作废，它不再需要位——
+    // 台账与计数同生同灭（11 号票评审）。
+    this.unmarkPoolWaitingById(agentId);
   }
 
   // -------------------------------------------------------------------------
@@ -1677,6 +1725,12 @@ export class AgentSupervisor {
   private onTurnEnded(agentId: string, vendor: VendorId): void {
     const entry = this.running.get(agentId);
     if (entry === undefined) return;
+    // 持有性检查（11 号票评审）：其余四个释放点（stopProcess / handleExit /
+    // releaseStuckTurns / send 失败回滚）都先确认"位是我占着"，这里原先无条件
+    // 还位——看门狗按"回合已结束"还过位之后，旧回合迟到的 turn_end 会在这里
+    // 再还一次（池快照永久欠 1，实际并发超上限）；空闲 Agent 收到一条伪
+    // turn_end 同样会偷走别家正在占的位。仅确实持位才还位、才冲队列。
+    if (!entry.turnInFlight) return;
     const interruptedSuccessor = entry.pendingInterruptCorrelations.shift();
     if (interruptedSuccessor !== undefined) {
       // 打断的后继直接过继旧回合的池位：不放位也不占新位（见 flushPending 的说明）

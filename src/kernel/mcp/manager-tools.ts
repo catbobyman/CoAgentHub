@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { CoagentError } from '../../shared/errors.js';
 import { AGENT_STATES, type AgentState } from '../agents/types.js';
+import { defaultAgentName } from '../teams/service.js';
 import { guard, idempotencyArg, ok, type ToolContext } from './tool-kit.js';
 
 /**
@@ -245,7 +246,11 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
           // 它不认幂等键——所以这里先按"这次调用会用的名字"查一次：已存在就说明
           // 是重放，直接回同一个 Agent，而不是再跑一遍 instantiate 撞名称冲突。
           // 名字是唯一的（agents 表唯一约束），"同名字 = 同一个 Agent"成立。
-          const agentName = name ?? `${team}-${member}`;
+          //
+          // 名字计算与 instantiate 同一份算法（判据一份，11 号票评审）：
+          // `(显式名 ?? defaultAgentName(团队, 成员)).trim()`。各写一份的话，
+          // 预查名与实例化名会在边界输入（首尾空白）上错开，重放就此 miss。
+          const agentName = (name ?? defaultAgentName(team, member)).trim();
           if (idempotencyKey !== undefined) {
             const existing = await lifecycle.get(agentName).catch(() => null);
             if (existing !== null) {
@@ -256,6 +261,11 @@ export function registerManagerTools(server: McpServer, ctx: ToolContext): void 
               );
             }
           }
+          // 残留登记（11 号票评审）：预查与 instantiate 之间没有锁（TOCTOU）。
+          // 两个并发的同键调用可能双双 miss、各跑一遍 instantiate——此时靠监督者
+          // 按名字的 create 串行链 + 名称唯一约束兜底：只建得出一个，第二个撞
+          // conflict 报错，不会静默默认出两个同名 Agent。要把"并发重放也返回同一
+          // 个"做满，得让 instantiate 本身认幂等键，那超出本次修复范围。
           const result = await ctx.teams.instantiate({
             team,
             member,

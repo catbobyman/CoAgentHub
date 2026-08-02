@@ -26,10 +26,6 @@ import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../agents/events.js
  *     supervisor 回合并发门控（tryAcquireTurn / releaseTurn / adjustPending）
  *     与 taskService 派单冻结闸（assertDispatchAllowed）。
  *
- * 阶段二遗留（如有后续票再议）：
- *   - `releaseTurn` / `releaseExpired` 的返回值目前不被消费——等位者台账在
- *     supervisor 一侧按 vendor 索引，被释放/被解冻的是哪家调用方自己知道。
- *
  * ## 池状态刻意只在内存里
  *
  * 冻结态不进数据库：内核重启后内存归零，而"这家厂商额度耗尽"这件事本身也是会过期的
@@ -52,12 +48,11 @@ export interface VendorPoolGate {
   /** 超并发 → false（调用方排队）；冻结 → false。拿到 true 才算占了一个在跑回合位。 */
   tryAcquireTurn(vendor: VendorId): boolean;
   /**
-   * 回合结束释放一个位。返回因此被唤醒/解冻而有位的 vendor（阶段二冲队列用）。
-   *
-   * 当前实现恒为空数组：supervisor 的等位者台账按 vendor 索引，"谁被释放了"
-   * 调用方自己就知道，不需要池再报一遍——所以冲队列直接冲被释放的那个 vendor。
+   * 回合结束释放一个位。不返回值（11 号票评审收成 void）：等位者台账在
+   * supervisor 一侧且按 vendor 索引，"谁被释放了"调用方自己知道，冲队列
+   * 直接冲被释放的那个 vendor——池再报一遍是一份没人消费的第二真相。
    */
-  releaseTurn(vendor: VendorId): VendorId[];
+  releaseTurn(vendor: VendorId): void;
   /**
    * 排队计数调整口（阶段二 supervisor 接线用）。pending 只进通知与快照，不参与
    * 门控判定——它是给人看的"压了多少单"，不是给内核看的闸门。计数必须正负相抵：
@@ -295,8 +290,10 @@ export class VendorPools implements VendorPoolGate {
           `当前该池压着 ${pool.pending} 个排队派单/回合。`,
         hint:
           info.resetAtEpochSec !== null
-            ? '到点自动解冻并恢复排队中的派单，无需操作；想提前恢复请先确认厂商侧额度已恢复。'
-            : '确认厂商侧额度恢复后需要人工解冻（人工解冻入口随 11 号票阶段二提供）。',
+            ? '到点自动解冻并恢复排队中的派单，无需操作；想提前恢复请先确认厂商侧额度已恢复，' +
+              `然后人工解冻：POST /api/quota/pools/${vendor}/unfreeze（带内核令牌）。`
+            : '确认厂商侧额度恢复后人工解冻：' +
+              `POST /api/quota/pools/${vendor}/unfreeze（带内核令牌）。`,
       },
     });
     this.options.onLog?.(`厂商池已冻结：${vendor}（${info.reason}）。${resetText}`);
@@ -307,26 +304,25 @@ export class VendorPools implements VendorPoolGate {
   // -------------------------------------------------------------------------
 
   /**
-   * 到点解冻。返回本次解冻的 vendor 列表（阶段二拿它去冲排队队列）。
+   * 到点解冻。不返回值（11 号票评审收成 void）：解冻后冲等位者走
+   * `quota.unfrozen` 事件订阅（supervisor 构造函数），返回值曾是没人消费的
+   * 第二份真相。
    *
    * **resetAt 未知（null）的冻结不自动解**：那不是"马上就好"，是"厂商没说什么时候
    * 好"——按一个保守拍脑袋的时长解冻，等于在厂商仍然拒绝时恢复派单，烧一串
    * 必然失败的回合。这类冻结只能靠人工（forceUnfreeze）或阶段二的保守回退。
    */
-  async releaseExpired(nowMs: number = this.now): Promise<VendorId[]> {
-    const released: VendorId[] = [];
+  async releaseExpired(nowMs: number = this.now): Promise<void> {
     for (const [vendor, pool] of this.pools) {
       if (pool.frozenAtMs === null || pool.resetAtEpochSec === null) continue;
       if (pool.resetAtEpochSec * 1000 > nowMs) continue;
       await this.unfreeze(vendor, `窗口重置时间已到（${new Date(pool.resetAtEpochSec * 1000).toISOString()}）`);
-      released.push(vendor);
     }
-    return released;
   }
 
   /**
-   * 人工解冻（resetAt 未知的冻结唯一的出路）。阶段一经 REST/CLI 的暴露缝在阶段二
-   * 提供，这里先把域操作本身做实。返回 false 表示该池本来就没冻着。
+   * 人工解冻（resetAt 未知的冻结唯一的出路），经 REST 暴露：
+   * `POST /api/quota/pools/:vendor/unfreeze`。返回 false 表示该池本来就没冻着。
    */
   async forceUnfreeze(vendor: VendorId): Promise<boolean> {
     const pool = this.poolOf(vendor);
@@ -370,7 +366,7 @@ export class VendorPools implements VendorPoolGate {
     const resetText =
       pool.resetAtEpochSec !== null
         ? `预计 ${new Date(pool.resetAtEpochSec * 1000).toISOString()} 自动解冻`
-        : '重置时间未知，需人工解冻';
+        : `重置时间未知，需人工解冻（POST /api/quota/pools/${vendor}/unfreeze）`;
     throw new CoagentError(
       'quota_frozen',
       `厂商 ${vendor} 的额度池处于冻结态（${pool.freezeReason ?? 'rate_limit'}），派单已暂停。${resetText}。`,
@@ -394,12 +390,9 @@ export class VendorPools implements VendorPoolGate {
     return true;
   }
 
-  releaseTurn(vendor: VendorId): VendorId[] {
+  releaseTurn(vendor: VendorId): void {
     const pool = this.poolOf(vendor);
     if (pool.inFlight > 0) pool.inFlight -= 1;
-    // 恒为空数组：等位者台账在 supervisor 一侧且按 vendor 索引，被释放的是哪家
-    // 调用方自己知道，直接冲那家的等待者即可（见接口签名处的说明）。
-    return [];
   }
 
   /**

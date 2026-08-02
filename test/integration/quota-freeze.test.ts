@@ -142,7 +142,7 @@ describe('额度耗尽 → 池冻结 → 收件箱通知 → 到点解冻（全�
     assert.equal(item.payload.resetAtEpochSec, resetsAt);
 
     // 到点解冻（monitor.sweep 的挂点在 vendor-pools.test.ts 单独钉）
-    assert.deepEqual(await pools.releaseExpired(resetsAt * 1000), ['claude-code']);
+    await pools.releaseExpired(resetsAt * 1000);
     await waitForEvents(
       (list) => list.some((e) => e.type === NOTIFICATION_EVENT_TYPES.quotaUnfrozen),
       'notification.quota.unfrozen',

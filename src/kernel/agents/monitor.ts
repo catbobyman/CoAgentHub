@@ -140,7 +140,18 @@ export class AgentMonitor {
   /** 一轮扫描还没跑完时不开下一轮，见 start() 里的说明。 */
   private sweeping = false;
 
-  constructor(private readonly options: AgentMonitorOptions) {}
+  constructor(private readonly options: AgentMonitorOptions) {
+    // 运行时再拦一道（红线"必填或缺了 throw"）：JS 调用方绕过类型时，缺了它等于
+    // "厂商额度池到期永远不会自动解冻，且不报错"，必须与 AgentSupervisor 同款地
+    // 在构造时就炸，而不是等 sweep 跑出第一个 undefined 调用。
+    if (options.quotaPools === undefined || options.quotaPools === null) {
+      throw new CoagentError(
+        'internal',
+        'AgentMonitor 缺必填依赖 quotaPools：没有它，厂商额度池到期永远不会自动解冻' +
+          '且不报错——这正是 11 号票"设了没生效且不报错"要堵的失败形态。',
+      );
+    }
+  }
 
   private get now(): number {
     return (this.options.now ?? Date.now)();
