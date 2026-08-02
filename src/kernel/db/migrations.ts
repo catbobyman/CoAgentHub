@@ -629,4 +629,23 @@ CREATE INDEX task_worktrees_repo_idx  ON task_worktrees (repo_name);
 CREATE INDEX task_worktrees_state_idx ON task_worktrees (state);
 `,
   },
+  {
+    version: '011_task_plan_node',
+    sql: `
+-- 节点 ↔ task-id 对账（09 号票；SPEC §8.5 第 3 件感知事）。
+--
+-- 破例加列而不是只落事件：SPEC §7 的纪律是"加事件类型不加表，除非确实需要
+-- 可查询的当前态"，而对账正是需要可查询的当前态——GUI 的项目图要为每个节点
+-- 显示"它那一单现在什么状态"。从事件流折叠的话，每渲染一次项目图就要全表扫。
+--
+-- **不加外键指向任何东西**：plan.md 是 Leader 全权所有的活文档，节点随时可能被
+-- 重写掉。外键会让"Leader 删了个节点"变成数据库错误，而 SPEC §8.5 明说重写即
+-- 重规划、零摩擦。节点没了就是对账对不上，那是一条顾问式警告，不是一次写入失败。
+ALTER TABLE tasks ADD COLUMN plan_node_id TEXT;
+
+-- 对账是按项目查"这些节点各自挂着哪单"，所以索引带上 project_id。
+CREATE INDEX tasks_plan_node_idx ON tasks (project_id, plan_node_id)
+  WHERE plan_node_id IS NOT NULL;
+`,
+  },
 ];

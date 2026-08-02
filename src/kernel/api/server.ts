@@ -9,6 +9,7 @@ import { appendEventSchema, eventQuerySchema, parseOrThrow } from './schemas.js'
 import { kernelAuthMiddleware, type KernelCredential } from './auth.js';
 import { registerAgentRoutes } from './agent-routes.js';
 import { registerProjectRoutes } from './project-routes.js';
+import type { ProjectDagObserver } from '../observers/plan-observer.js';
 import { registerRepoRoutes } from './repo-routes.js';
 import { registerSpaceRoutes } from './space-routes.js';
 import { registerTaskRoutes } from './task-routes.js';
@@ -60,6 +61,8 @@ export interface ApiServerOptions {
   taskService?: TaskService;
   /** 项目领域服务；给了就挂上 /api/projects 那一组端点（08 号票） */
   projectService?: ProjectService;
+  /** 项目 DAG 观察者（09 号票）；与 projectService 一起给才会挂 /api/projects/:ref/dag */
+  dagObserver?: ProjectDagObserver;
   /**
    * 协作空间领域服务；给了就挂上 /api/spaces 那一组端点（24 号票）。
    *
@@ -269,7 +272,12 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
   }
 
   if (options.projectService !== undefined) {
-    registerProjectRoutes(app, { projectService: options.projectService, eventLog, wrap });
+    registerProjectRoutes(app, {
+      projectService: options.projectService,
+      ...(options.dagObserver !== undefined ? { dagObserver: options.dagObserver } : {}),
+      eventLog,
+      wrap,
+    });
   }
 
   if (options.spaceService !== undefined) {

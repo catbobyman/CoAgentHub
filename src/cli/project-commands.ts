@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { Command } from 'commander';
 import { CoagentError, EXIT_OK } from '../shared/errors.js';
 import { parseTargetRef } from '../shared/ids.js';
@@ -14,6 +15,7 @@ import {
 import { renderEventLine } from './agent-render.js';
 import type { ApiClient } from './api-client.js';
 import type { DaemonState } from '../kernel/daemon-state.js';
+import type { ProjectDagView } from '../kernel/observers/plan-observer.js';
 import { resolveAgentId, resolveAgentRef } from './agent-commands.js';
 import { assertProjectStatusOption } from './option-values.js';
 
@@ -100,7 +102,7 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
     .option('--from <来源>', '由 conversation:<会话 id> 或 task:<任务 id> 升格')
     .option('--leader <Agent>', 'Team Leader 的 id 或名称；可省——无 Leader 的项目合法')
     .option('--activate', '建完直接启动（默认落在 draft）')
-    .option('--strict', '标记为 strict 项目（派单拦截由后续版本实现，当前只是标记）')
+    .option('--strict', '标记为 strict 项目：依赖未就绪的派单直接被拒（需配 --plan）')
     .option('--plan <路径>', 'Leader 那份 plan.md 的路径；不给即"无 DAG"，合法')
     .action(async (name: string, _options, command: Command) => {
       const out = scriptOptions(command);
@@ -111,6 +113,16 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
         const leaderRef =
           opts.leader === undefined ? undefined : resolveAgentRef(String(opts.leader));
 
+        // strict 但没挂计划 = 这个项目会拒绝**一切**派单（依赖判据全在 plan.md 里）。
+        // 内核那边照建不误（strict 与 planPath 本来就是两个独立属性），但人在这里
+        // 得知道自己造了什么，否则第一次派单被拒时完全摸不着头脑。
+        if (opts.strict && !opts.plan) {
+          printProgress(
+            '注意：标了 --strict 却没给 --plan。strict 的判据全在 plan.md 里，' +
+              '这个项目在挂上计划之前会拒绝所有派单。',
+            out,
+          );
+        }
         const { client } = await connect(out, resolveAutoStart(command));
         const leaderAgentId =
           leaderRef === undefined ? undefined : await resolveAgentId(client, leaderRef);
@@ -119,7 +131,10 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
           ...(opts.goal ? { goal: String(opts.goal) } : {}),
           ...(leaderAgentId ? { leaderAgentId } : {}),
           ...(opts.strict ? { strict: true } : {}),
-          ...(opts.plan ? { planPath: String(opts.plan) } : {}),
+          // **在 CLI 侧转绝对路径。** 相对路径发到内核后按守护进程的 cwd 解析，
+          // 而那是它自己的安装/启动目录——用户敲 `--plan docs/plan.md` 会得到一个
+          // 指向别处的路径，然后 DAG 永远读不出来。
+          ...(opts.plan ? { planPath: path.resolve(String(opts.plan)) } : {}),
           ...(opts.activate ? { activate: true } : {}),
           ...(from ? { from } : {}),
         });
@@ -280,4 +295,74 @@ export function registerProjectCommands(program: Command, ctx: ProjectCommandCon
         return EXIT_OK;
       });
     });
+  addScriptOptions(project.command('dag'))
+    .description('看项目 DAG：节点、依赖、各节点对应哪一单，以及内核发现的问题')
+    .argument('<项目>', '项目 id 或名称')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const projectRef = resolveProjectRef(ref);
+        const { client } = await connect(out, resolveAutoStart(command));
+        const dag = await client.get<ProjectDagView>(`/api/projects/${encodeRef(projectRef)}/dag`);
+        printResult(dag, () => renderDag(dag), out);
+        return EXIT_OK;
+      });
+    });
+}
+
+const MARK_GLYPH: Record<string, string> = {
+  todo: '[ ]',
+  doing: '[~]',
+  done: '[x]',
+  blocked: '[!]',
+};
+
+/**
+ * DAG 的文本呈现。
+ *
+ * 刻意**把问题印在节点清单之前**：一个有环的图，逐行读节点是看不出环的，
+ * 而人打开这条命令十有八九正是因为觉得哪里不对。
+ */
+function renderDag(dag: ProjectDagView): string {
+  if (dag.readState === 'no_plan') {
+    return (
+      `项目「${dag.projectName}」没挂 plan.md，因此没有 DAG（这是合法状态）。` +
+      // 别在这里教一条不存在的命令：`project` 下没有 update 子命令，改 planPath
+      // 目前只有 REST 那一条路。写一条敲下去会 "unknown command" 的提示，
+      // 正是 09 号票第 1 条说的"平台的文案教人走一条走不通的路"。
+      `
+  给它挂一份：PATCH /api/projects/${dag.projectId} {"planPath": "<绝对路径>"}` +
+      `
+  建项目时也可以直接给：coagent project create <名称> --plan <路径>`
+    );
+  }
+  if (dag.readState === 'unreadable') {
+    return `读不到 ${dag.planPath}：${dag.readError ?? '未知原因'}`;
+  }
+  const lines: string[] = [
+    `项目「${dag.projectName}」DAG（${dag.planPath}${dag.strict ? '，strict' : ''}）`,
+  ];
+  if (dag.problems.length > 0) {
+    lines.push('', '内核发现的问题：');
+    for (const problem of dag.problems) lines.push(`  ⚠ ${problem.message}`);
+  }
+  lines.push('', `节点 ${dag.nodes.length} 个：`);
+  for (const node of dag.nodes) {
+    const glyph = MARK_GLYPH[node.mark] ?? '[?]';
+    const task = node.taskId === null ? '未派单' : `${node.taskId} ${node.taskStatus}`;
+    const drift = node.drift ? '  ← 标记与任务状态不符' : '';
+    const deps = node.dependsOn.length > 0 ? `  依赖 ${node.dependsOn.join('、')}` : '';
+    lines.push(`  ${glyph} ${node.id}${node.title ? ` ${node.title}` : ''}${deps}`);
+    lines.push(`        ${task}${drift}`);
+  }
+  if (dag.orphanTasks.length > 0) {
+    lines.push('', '计划里已经没有、但单还在跑的节点：');
+    for (const orphan of dag.orphanTasks) {
+      lines.push(`  ${orphan.planNodeId} → ${orphan.taskId}（${orphan.status}）`);
+    }
+  }
+  if (dag.unparsed.length > 0) {
+    lines.push('', `另有 ${dag.unparsed.length} 行像节点但认不出 id（当普通文字处理）`);
+  }
+  return lines.join('\n');
 }

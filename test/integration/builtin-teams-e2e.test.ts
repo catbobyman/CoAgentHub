@@ -29,6 +29,9 @@ import { resolveDataPaths } from '../../src/shared/paths.js';
 import { taskDirLayout } from '../../src/kernel/tasks/directory.js';
 import { TASK_EVENT_TYPES } from '../../src/kernel/tasks/events.js';
 import type { TaskRecord } from '../../src/kernel/tasks/types.js';
+import { ProjectDagObserver } from '../../src/kernel/observers/plan-observer.js';
+import { ProjectStore } from '../../src/kernel/projects/store.js';
+import { TaskStore } from '../../src/kernel/tasks/store.js';
 
 /**
  * 20 号票阶段二：三套内置模板的三场景端到端验证（票面第 1、2 条）。
@@ -168,6 +171,12 @@ async function setupE2e(behavior: BehaviorOptions): Promise<E2eEnv> {
     worktrees: new WorktreeService({ worktreesRoot: paths.worktrees, db: testDb.db }),
     repos: new RepoRegistryService({ reposFile: paths.reposFile, teamsRoot: paths.teams }),
     quota,
+    // 09 号票的必填依赖：真观察者。本文件的项目都不是 strict，它只会静静地记账。
+    dag: new ProjectDagObserver({
+      events: eventLog,
+      projects: new ProjectStore(testDb.db),
+      tasks: new TaskStore(testDb.db),
+    }),
   });
   const projectService = new ProjectService({
     db: testDb.db,

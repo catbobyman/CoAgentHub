@@ -394,6 +394,7 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
     .option('--agent <Agent>', '指定 Worker（id 或名称）；给了就不经 Manager 澄清，直接派给它')
     .option('--title <标题>', '任务标题，默认取诉求首行')
     .option('--project <项目>', '归属项目：项目 id、项目名，或 project:<…>')
+    .option('--node <节点>', '对应项目 plan.md 里的节点 id；strict 项目直派时必填')
     .option('--team <团队 id>', '归属团队')
     .option('--direct', '绕过 Manager，由内核直接派给 Worker')
     .option('--review <方式>', '验收方式：human（关单前要你放行）/ auto（派单方验收即关单）')
@@ -443,6 +444,7 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
           ...(agentRef === undefined ? {} : { agent: agentRef }),
           // 前缀在这里剥掉，id 与名称原样透传给内核解析（SPEC §13：名称仅作便利别名）
           ...(projectRef === undefined ? {} : { projectId: projectRef }),
+          ...(opts.node === undefined ? {} : { nodeId: String(opts.node) }),
           ...(teamRef === undefined ? {} : { teamId: teamRef }),
           ...(opts.direct ? { direct: true } : {}),
           ...(review !== undefined ? { requiresHumanAcceptance: review === 'human' } : {}),
@@ -879,6 +881,25 @@ export function registerTaskCommands(program: Command, ctx: TaskCommandContext):
             ),
           out,
         );
+        return EXIT_OK;
+      });
+    });
+
+  addScriptOptions(inbox.command('dismiss'))
+    .description('划掉：把内核观察者的提醒标成看过了（只对 notification.observer.* 开放）')
+    .argument('<条目>', '条目 id')
+    .option('--note <说明>', '划掉的理由，可省')
+    .action(async (ref: string, _options, command: Command) => {
+      const out = scriptOptions(command);
+      await runCommand(out, async () => {
+        const opts = command.opts();
+        const inboxRef = resolveInboxRef(ref);
+        const { client } = await connect(out, resolveAutoStart(command));
+        const result = await client.post<{ item: InboxItemView }>(
+          `/api/inbox/${encodeURIComponent(inboxRef)}/dismiss`,
+          { ...(opts.note ? { note: String(opts.note) } : {}) },
+        );
+        printResult(result, () => `已划掉：${result.item.title}`, out);
         return EXIT_OK;
       });
     });

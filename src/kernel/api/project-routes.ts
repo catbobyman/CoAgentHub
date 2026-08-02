@@ -2,6 +2,7 @@ import type { Express, Request, Response } from 'express';
 import { CoagentError } from '../../shared/errors.js';
 import { ACTOR_HUMAN } from '../events/types.js';
 import type { EventLog } from '../events/event-log.js';
+import type { ProjectDagObserver } from '../observers/plan-observer.js';
 import type { ProjectService } from '../projects/service.js';
 import type { ProjectRecord } from '../projects/types.js';
 import {
@@ -31,12 +32,20 @@ import {
  */
 export interface ProjectRoutesOptions {
   projectService: ProjectService;
+  /**
+   * 项目 DAG 观察者（09 号票）。给了才挂 `GET /api/projects/:ref/dag`。
+   *
+   * 可选而不是必填：REST 层本来就是"给了哪个域就挂哪些端点"的装配方式
+   * （见 server.ts 的 taskService/projectService）。缺了的症状是端点 404，
+   * 而不是端点在但永远返回空图——后者才是会骗人的那种。
+   */
+  dagObserver?: ProjectDagObserver;
   eventLog: EventLog;
   wrap: (handler: (req: Request, res: Response) => Promise<void> | void) => any;
 }
 
 export function registerProjectRoutes(app: Express, options: ProjectRoutesOptions): void {
-  const { projectService, wrap } = options;
+  const { projectService, dagObserver, wrap } = options;
 
   const ref = (req: Request): string => String(req.params.ref);
 
@@ -212,6 +221,24 @@ export function registerProjectRoutes(app: Express, options: ProjectRoutesOption
       res.json(updated);
     }),
   );
+
+  /**
+   * 项目 DAG（09 号票；SPEC §8.5 第 1 件感知事：GUI 可视化）。
+   *
+   * 走的是 `observe` 而不是纯读的 `view`——**读取即校验**：这一次调用同时完成
+   * "算出当前图"与"把新出现的问题发成事件"。分开的话，一个从没被 Agent 回合
+   * 碰过的项目（比如人在外部编辑器里改了 plan.md）就永远不会产生警告，
+   * 而 GUI 上明明画着那个环。
+   */
+  if (dagObserver !== undefined) {
+    app.get(
+      '/api/projects/:ref/dag',
+      wrap(async (req: Request, res: Response) => {
+        const project = await projectService.resolve(ref(req));
+        res.json(await dagObserver.observe(project));
+      }),
+    );
+  }
 
   /**
    * 显式挡住 PUT。

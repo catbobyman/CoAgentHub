@@ -18,6 +18,10 @@ import type { AgentDispatcher, DispatchMessage } from '../../src/kernel/tasks/ty
 import type { AgentLifecyclePort } from '../../src/kernel/mcp/manager-tools.js';
 import { NOTIFICATION_EVENT_TYPES } from '../../src/kernel/agents/events.js';
 import { ACTOR_KERNEL } from '../../src/kernel/events/types.js';
+import { ProjectDagObserver } from '../../src/kernel/observers/plan-observer.js';
+import { TaskDirOwnershipObserver } from '../../src/kernel/observers/ownership.js';
+import { ProjectStore } from '../../src/kernel/projects/store.js';
+import { TaskStore } from '../../src/kernel/tasks/store.js';
 
 /**
  * 一套"真 DB + 真文件 + 假投递"的任务域测试环境。
@@ -33,6 +37,10 @@ export interface TaskTestEnv {
   taskService: TaskService;
   /** 项目领域服务（08 号票）。与 taskService 共用同一个 db 与事件日志。 */
   projectService: ProjectService;
+  /** 项目 DAG 观察者（09 号票）。与 taskService 里那道闸门是**同一个实例**。 */
+  dagObserver: ProjectDagObserver;
+  /** 任务目录所有权观察者（09 号票）。测试直接调它的两个回合钩子。 */
+  ownershipObserver: TaskDirOwnershipObserver;
   /** 协作空间领域服务（24 号票）：成员关系的唯一权威写入口。 */
   spaceService: CollaborationSpaceService;
   /**
@@ -167,6 +175,18 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
 
   const quota = new FakeVendorPoolGate();
 
+  // 09 号票的必填依赖：真观察者。用真的而不是空壳——非 strict 项目下它本来就
+  // 只发顾问事件、不拦任何东西，假掉的话 strict 闸门就永远没有测试覆盖。
+  const dagObserver = new ProjectDagObserver({
+    events: eventLog,
+    projects: new ProjectStore(testDb.db),
+    tasks: new TaskStore(testDb.db),
+  });
+  const ownershipObserver = new TaskDirOwnershipObserver({
+    events: eventLog,
+    tasks: new TaskStore(testDb.db),
+  });
+
   const taskService = new TaskService({
     db: testDb.db,
     eventLog,
@@ -180,6 +200,9 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     repos: new RepoRegistryService({ reposFile, teamsRoot }),
     // 11 号票的必填依赖：冻结闸门替身（默认全放行，测试按需冻结）。
     quota,
+    // 09 号票的必填依赖：真观察者。用真的而不是空壳——非 strict 项目下它本来就
+    // 只发顾问事件、不拦任何东西，假掉的话 strict 闸门就永远没有测试覆盖。
+    dag: dagObserver,
   });
 
   const projectService = new ProjectService({
@@ -237,6 +260,8 @@ export async function createTaskTestEnv(): Promise<TaskTestEnv> {
     agentStore,
     taskService,
     projectService,
+    dagObserver,
+    ownershipObserver,
     spaceService,
     teamService,
     teamsRoot,

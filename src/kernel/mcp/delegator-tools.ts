@@ -269,6 +269,15 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
             '归属项目（prj_…）。挂上之后这个任务的全部事件都会出现在项目活动流里；' +
               '项目已暂停或已收工时派单会被拒绝',
           ),
+        nodeId: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe(
+            '这一单对应项目 plan.md 里的哪个节点（如 "impl-core"）。带上它，项目图上这个节点' +
+              '就会显示这一单的状态；**strict 项目必填**，否则内核判不了依赖有没有就绪',
+          ),
         teamId: z
           .string()
           .min(1)
@@ -314,6 +323,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
       assignee,
       conversationId,
       projectId,
+      nodeId,
       teamId,
       note,
       repos,
@@ -338,6 +348,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
           delegatedBy: actor,
           conversationId: effectiveConversationId,
           projectId: projectId ?? null,
+          planNodeId: nodeId ?? null,
           teamId: effectiveTeamId,
           note: note ?? null,
           ...(repos !== undefined ? { repos } : {}),
@@ -350,6 +361,7 @@ export function registerDelegatorTools(server: McpServer, ctx: DelegatorToolCont
             `已派单：${task.id}（${task.title}）`,
             `执行者：${task.assigneeAgentId}`,
             ...(task.projectId ? [`归属项目：${task.projectId}`] : []),
+            ...(task.planNodeId ? [`对应计划节点：${task.planNodeId}`] : []),
             ...(task.teamId ? [`归属团队：${task.teamId}`] : []),
             `任务目录：${task.dir}`,
             `需求已写入：${layout.spec}`,

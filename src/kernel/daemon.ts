@@ -31,6 +31,10 @@ import { WorktreeService } from './worktrees/service.js';
 import { RepoRegistryService } from './repos/service.js';
 import { loadWorkspaceRepoRegistry } from './repos/store.js';
 import { ProjectService } from './projects/service.js';
+import { ProjectStore } from './projects/store.js';
+import { TaskStore } from './tasks/store.js';
+import { ProjectDagObserver } from './observers/plan-observer.js';
+import { TaskDirOwnershipObserver } from './observers/ownership.js';
 import { CollaborationSpaceService } from './spaces/service.js';
 import { TeamAssetService } from './teams/service.js';
 import { ensureBuiltinTeams } from './teams/builtin.js';
@@ -363,6 +367,23 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
     // 冻结消费者上线：agent.quota.limited（exhausted）→ 冻结该厂商池并通知人
     const detachQuotaPools = quotaPools.attach();
 
+    // 内核观察者（09 号票；SPEC §8.2、§8.5）。构造在 supervisor 之前，因为回合
+    // 边界钩子要在它装配时就位。
+    //
+    // 两者依赖的都是 **Store（数据）而不是领域服务**：TaskService 需要 DAG 闸门，
+    // ProjectService 又必须在 TaskService 之后构造（升格链条要经任务域），挂到领域
+    // 服务上就成了三角循环。挂到 store 上依赖方向依旧单向——观察者只读行，
+    // 它没有任何办法迁移状态。
+    const dagObserver = new ProjectDagObserver({
+      events: eventLog,
+      projects: new ProjectStore(db),
+      tasks: new TaskStore(db),
+    });
+    const ownershipObserver = new TaskDirOwnershipObserver({
+      events: eventLog,
+      tasks: new TaskStore(db),
+    });
+
     const supervisor = new AgentSupervisor({
       db,
       eventLog,
@@ -370,6 +391,17 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       // 厂商池闸门（11 号票阶段二）：回合并发上限与冻结停派的唯一执法点。
       // 必填——缺了它"上限与冻结不生效且不报错"。
       pools: quotaPools,
+      // 09 号票：回合边界是观察者的观察点。**为什么不架 fs.watch** 见
+      // observers/ownership.ts 抬头——一句话是 watch 说不出改文件的人是谁。
+      turnObserver: {
+        onTurnStart: (agentId) => ownershipObserver.onTurnStart(agentId),
+        onTurnEnd: async (agentId) => {
+          await ownershipObserver.onTurnEnd(agentId);
+          // 顺带扫一遍它当 Leader 的项目：plan.md 只可能在它的回合里被重写。
+          await dagObserver.observeProjectsLedBy(agentId);
+        },
+        forgetTurn: (agentId) => ownershipObserver.forget(agentId),
+      },
       settings: {
         maxResumeRetries: config.agents.maxResumeRetries,
         resumeBackoffMs: config.agents.resumeBackoffMs,
@@ -491,6 +523,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       // 同一个池实例喂两路（11 号票）：supervisor 管"回合能不能起"，taskService
       // 管"单能不能派"——判据同源，才不会出现"派单被拦、回合照跑"的分叉。
       quota: quotaPools,
+      // 09 号票：strict 项目的派单拦截与依赖未就绪的顾问式警告。
+      dag: dagObserver,
       // 防循环三段式的两个上限（21 号票），来自 shared/config.ts（可配置，
       // 且启动时已校验 maxNoProgressMessages > maxChainDepth）。
       loopGuard: {
@@ -628,6 +662,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       supervisor,
       taskService,
       projectService,
+      // 09 号票：GET /api/projects/:ref/dag（SPEC §8.5 第 1 件感知事）
+      dagObserver,
       spaceService,
       teamService,
       repoService,

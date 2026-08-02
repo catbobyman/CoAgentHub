@@ -12,6 +12,9 @@ import { RepoRegistryService } from '../../src/kernel/repos/service.js';
 import { loadWorkspaceRepoRegistry } from '../../src/kernel/repos/store.js';
 import type { AgentDispatcher } from '../../src/kernel/tasks/types.js';
 import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
+import { ProjectDagObserver } from '../../src/kernel/observers/plan-observer.js';
+import { ProjectStore } from '../../src/kernel/projects/store.js';
+import { TaskStore } from '../../src/kernel/tasks/store.js';
 
 /**
  * `coagent do` 的 repo 路由四档文案（07 号票，设计 07 §九；ticket-19 的既有通道）。
@@ -115,6 +118,12 @@ beforeEach(async () => {
     // 11 号票必填依赖：本文件不验冻结，给永不冻结的替身（冻结消费侧见
     // quota-dispatch-gate.test.ts）
     quota: new FakeVendorPoolGate(),
+    // 09 号票必填依赖：真观察者（本文件的项目都不是 strict，它只会静静地记账）
+    dag: new ProjectDagObserver({
+      events: env.eventLog,
+      projects: new ProjectStore(env.testDb.db),
+      tasks: new TaskStore(env.testDb.db),
+    }),
   });
 });
 

@@ -25,7 +25,9 @@ after(async () => {
 describe('迁移 010_task_worktrees', () => {
   it('按序号追加且严格递增', () => {
     const versions = MIGRATIONS.map((m) => m.version);
-    assert.equal(versions.at(-1), '010_task_worktrees');
+    // 断言"它在册"而不是"它排最后"：钉死末位的话，此后每加一条迁移都要来改这一行，
+    // 而这条断言真正要守的是**序号严格递增**（乱序 = 新库与老库的迁移历史不同）。
+    assert.ok(versions.includes('010_task_worktrees'));
     const numbers = versions.map((v) => Number(v.slice(0, 3)));
     for (let i = 1; i < numbers.length; i++) {
       assert.ok(numbers[i]! > numbers[i - 1]!, `${versions[i]} 应严格大于 ${versions[i - 1]}`);

@@ -13,6 +13,7 @@ import {
   createConversationSchema,
   createTaskSchema,
   inboxApproveSchema,
+  inboxDismissSchema,
   inboxQuerySchema,
   inboxRejectSchema,
   listConversationsQuerySchema,
@@ -66,6 +67,7 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
         assignee: input.agent ?? null,
         teamId: input.teamId ?? null,
         projectId: input.projectId ?? null,
+        planNodeId: input.nodeId ?? null,
         ...(input.actor !== undefined ? { actor: input.actor } : {}),
         ...(input.requiresHumanAcceptance !== undefined
           ? { requiresHumanAcceptance: input.requiresHumanAcceptance }
@@ -474,6 +476,22 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
       const result = await taskService.rejectInboxItem({
         itemRef: ref,
         reason: input.reason,
+      });
+      res.json(result);
+    }),
+  );
+
+  /**
+   * 划掉一条观察者提醒（09 号票）。与 approve/reject 分开是刻意的：
+   * 那两条会推动任务状态机，这条什么也不推，只是把提醒标成看过了。
+   */
+  app.post(
+    '/api/inbox/:id/dismiss',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(inboxDismissSchema, req.body ?? {}, '划掉提醒');
+      const result = await taskService.dismissInboxItem({
+        itemRef: String(req.params.id),
+        note: input.note ?? null,
       });
       res.json(result);
     }),

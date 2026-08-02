@@ -109,11 +109,37 @@ export interface SupervisorSettings {
   turnWatchdogMs?: number;
 }
 
+/**
+ * 回合边界观察者（09 号票）。由 {@link TaskDirOwnershipObserver} 与
+ * {@link ProjectDagObserver} 组合而成，见 daemon.ts 的装配。
+ *
+ * **两个钩子都不许抛、不许阻塞回合**：观察者是旁观者，它出问题不该让 Agent
+ * 停工。调用方用 track() 排后台任务，异常进 onError。
+ */
+export interface TurnBoundaryObserver {
+  onTurnStart(agentId: string): Promise<void>;
+  onTurnEnd(agentId: string): Promise<void>;
+  /**
+   * 丢掉这个 Agent 的回合基线，不做对比。
+   *
+   * 只在看门狗回收卡死回合时调（{@link AgentSupervisor.releaseStuckTurns}）：
+   * 那种回合没有可信的结束时刻。可选，缺了只是多留一份基线。
+   */
+  forgetTurn?(agentId: string): void;
+}
+
 export interface AgentSupervisorOptions {
   db: Queryable;
   eventLog: EventLog;
   registry: AdapterRegistry;
   settings: SupervisorSettings;
+  /**
+   * 回合边界观察者（09 号票；SPEC §8.2 的目录所有权观察、§8.5 的 DAG 观察）。
+   *
+   * 可选：观察者纯旁观，缺了的后果是没有警告，而不是行为出错。做成必填会逼着
+   * 每个只验回合机制的测试都装配一套文件系统观察者，而它们与所有权毫无关系。
+   */
+  turnObserver?: TurnBoundaryObserver;
   /**
    * 厂商分池闸门（11 号票阶段二；SPEC §2 约束 2、§6）。
    *
@@ -327,6 +353,19 @@ export class AgentSupervisor {
   }
 
   /** 登记一个在途的后处理，供停机时收口。 */
+  /**
+   * 把回合边界通知排成后台任务。
+   *
+   * 刻意不 await、不进 per-Agent 锁：观察者要读文件系统、查数据库，而这两个钩子
+   * 分别挂在"消息刚写向 CLI"与"事件链处理 turn_end"两条热路径上。同步等它的话，
+   * 一个慢磁盘就能拖慢每一个回合；进锁的话，onTurnEnded 那段注释里说的死锁会回来。
+   */
+  private notifyTurnBoundary(phase: 'start' | 'end', agentId: string): void {
+    const observer = this.options.turnObserver;
+    if (observer === undefined) return;
+    this.track(phase === 'start' ? observer.onTurnStart(agentId) : observer.onTurnEnd(agentId));
+  }
+
   private track(promise: Promise<unknown>): void {
     const wrapped = promise.catch((error) => this.options.onError?.(error));
     this.pending.add(wrapped);
@@ -1164,6 +1203,10 @@ export class AgentSupervisor {
       entry.turnInFlight = true;
       entry.turnStartedAt = Date.now();
       entry.turnCorrelation = nextCorrelation;
+      // 09 号票：回合开始，给这个 Agent 够得着的任务目录拍快照。排后台任务而不是
+      // await——观察者读盘慢的话不能拖住投递，而快照晚拍几毫秒最多漏掉这几毫秒里
+      // 的改动（那时 CLI 进程还没收到消息，不可能已经在写文件）。
+      this.notifyTurnBoundary('start', agentId);
     }
     try {
       await entry.session.send({
@@ -1883,6 +1926,8 @@ export class AgentSupervisor {
     entry.turnInFlight = false;
     entry.turnStartedAt = 0;
     entry.turnCorrelation = null;
+    // 09 号票：回合结束，对比快照报越权写，并扫一遍它当 Leader 的项目 plan.md。
+    this.notifyTurnBoundary('end', agentId);
     // 先把位还回池里并冲等位者，再冲自己的队列——闸门会裁决谁先拿到这个位，
     // 两边都是异步后台任务，不存在重入。
     this.releasePoolTurn(vendor);
@@ -2205,6 +2250,10 @@ export class AgentSupervisor {
         live.turnInFlight = false;
         live.turnStartedAt = 0;
         live.turnCorrelation = null;
+        // 09 号票：这一回合**没有可信的结束时刻**（CLI 静默了才被回收），所以不做
+        // 快照对比——硬比会把回收之后别人写的东西记到它头上。但基线必须丢掉，
+        // 否则它一直留到这个 Agent 下次起回合；再也不起回合的就是永久驻留。
+        this.options.turnObserver?.forgetTurn?.(agentId);
         // 看门狗按"回合已结束"处理 = 这个池位也不再有人占着，还位并冲等位者
         this.releasePoolTurn(agent.vendor);
         await this.flushPending(agentId, null, 'queued');

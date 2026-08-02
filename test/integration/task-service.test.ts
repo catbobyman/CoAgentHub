@@ -23,6 +23,9 @@ import { toolsForRole } from '../../src/kernel/mcp/tools.js';
 import { CoagentError } from '../../src/shared/errors.js';
 import type { AgentDispatcher, TaskAgentRef } from '../../src/kernel/tasks/types.js';
 import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
+import { ProjectDagObserver } from '../../src/kernel/observers/plan-observer.js';
+import { ProjectStore } from '../../src/kernel/projects/store.js';
+import { TaskStore } from '../../src/kernel/tasks/store.js';
 
 /**
  * 任务领域服务：delegate 原子化 + 状态机执法（SPEC §8、§10）。
@@ -134,6 +137,17 @@ function unusedWorktreeService(db: TestDb['db']): WorktreeService {
   return new WorktreeService({ worktreesRoot: path.join(tasksRoot, '.worktrees-unused'), db });
 }
 
+/**
+ * 09 号票的必填依赖：真观察者，共享同一套 DB。用真的而不是空壳——非 strict
+ * 项目下它只发顾问事件、不拦任何东西，假掉的话 strict 闸门就永远没有覆盖。
+ */
+const dagObserver = (): ProjectDagObserver =>
+  new ProjectDagObserver({
+    events: eventLog,
+    projects: new ProjectStore(testDb.db),
+    tasks: new TaskStore(testDb.db),
+  });
+
 beforeEach(async () => {
   testDb = await createTestDb();
   eventLog = new EventLog(testDb.db);
@@ -155,6 +169,7 @@ beforeEach(async () => {
     worktrees: unusedWorktreeService(testDb.db),
     repos: noRepos,
     quota: neverFrozenQuota,
+    dag: dagObserver(),
   });
 });
 
@@ -180,6 +195,7 @@ function createServiceWithLoopGuard(loopGuard: TaskServiceOptions['loopGuard']):
     worktrees: unusedWorktreeService(testDb.db),
     repos: noRepos,
     quota: neverFrozenQuota,
+    dag: dagObserver(),
   });
 }
 
@@ -452,6 +468,7 @@ describe('先建任务、后指派（Ticket 19）', () => {
       teams: noTeams,
       worktrees: unusedWorktreeService(precisionDb),
       repos: noRepos,
+      dag: dagObserver(),
       quota: neverFrozenQuota,
     });
     const injected = new Error('注入：微秒场景的状态事件失败');
@@ -1277,6 +1294,7 @@ describe('任务状态机执法 (SPEC §8.3)', () => {
       worktrees: unusedWorktreeService(testDb.db),
       repos: noRepos,
       quota: neverFrozenQuota,
+      dag: dagObserver(),
       onError: (error) => observedErrors.push(error),
     });
     const injected = new Error('注入：blocked Inbox resolve 写入失败');
