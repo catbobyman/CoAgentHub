@@ -121,13 +121,19 @@ describe('/api/agents 写入端的严格校验', () => {
     assert.match(body.error.message, /未知字段.*sandbox/);
   });
 
-  it('未实现的厂商被显式拒绝，不静默回退到 Claude Code', async () => {
-    // 静默回退最坏：用户以为自己在跑 Kimi Worker，实际在烧 Claude 的额度。
-    // （codex 曾经也在这一档，12 号票实现之后换成了 kimi——14 号票落地时这条要再换。）
+  it('kimi 已是受支持厂商：不再被当未实现拒绝，也绝不静默回退', async () => {
+    // 前身是"未实现的厂商被显式拒绝"（14 号票落地后按注释约定换档）：三家枚举厂商
+    // 都已实现，"未实现"这档不复存在。纪律不变——要么真用 kimi 起，要么如实报
+    // 环境前置（本测试环境没给 kimi 配假 CLI），不许静默回退到别家。
     const res = await createAgent('z', { vendor: 'kimi' });
-    assert.equal(res.status, 400);
+    assert.notEqual(res.status, 400, 'kimi 不该再被当成未实现厂商拒绝');
     const body: any = await res.json();
-    assert.match(body.error.message, /暂不支持|claude-code/);
+    if (res.status === 201) {
+      assert.equal(body.vendor, 'kimi', '说是 kimi 就得是 kimi，不许静默回退');
+    } else {
+      assert.equal(body.error.code, 'precondition_failed');
+      assert.doesNotMatch(body.error.message, /暂不支持/);
+    }
   });
 
   it('厂商值不在枚举里时报参数错误', async () => {
