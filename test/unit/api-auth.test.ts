@@ -97,6 +97,16 @@ const ALWAYS_EXEMPT_HEALTH: Record<Presentation, string> = {
   'gui-cookie-wrong': 'exempt:health-liveness',
 };
 
+const ALWAYS_EXEMPT_AUTH_BOOTSTRAP: Record<Presentation, string> = {
+  none: 'exempt:gui-auth-bootstrap',
+  correct: 'exempt:gui-auth-bootstrap',
+  wrong: 'exempt:gui-auth-bootstrap',
+  malformed: 'exempt:gui-auth-bootstrap',
+  'agent-mcp-token': 'exempt:gui-auth-bootstrap',
+  'gui-cookie-valid': 'exempt:gui-auth-bootstrap',
+  'gui-cookie-wrong': 'exempt:gui-auth-bootstrap',
+};
+
 /**
  * 期望表。
  *
@@ -160,6 +170,11 @@ const MATRIX: Array<{
   { label: 'MCP 调用', method: 'POST', path: `/mcp/${AGENT_MCP_TOKEN}`, expected: ALWAYS_EXEMPT_MCP },
   { label: 'MCP 的 405', method: 'GET', path: `/mcp/${AGENT_MCP_TOKEN}`, expected: ALWAYS_EXEMPT_MCP },
   { label: 'MCP 的 405', method: 'DELETE', path: `/mcp/${AGENT_MCP_TOKEN}`, expected: ALWAYS_EXEMPT_MCP },
+  // 豁免项：GUI bootstrap（16 号票）。豁免的只是"kernel token 这一道"——
+  // 处理器里核销一次性 ticket 才发 cookie，不带有效 ticket 一样 401
+  { label: 'GUI bootstrap', method: 'GET', path: '/auth', expected: ALWAYS_EXEMPT_AUTH_BOOTSTRAP },
+  // 只豁免 GET：别的方法不是浏览器地址栏能发出来的形态
+  { label: 'GUI bootstrap（POST）', method: 'POST', path: '/auth', expected: PROTECTED_BY_PRESENTATION },
 ];
 
 describe('judgeKernelAuth：判决表（笛卡尔积）', () => {
@@ -217,10 +232,18 @@ describe('豁免名单本身', () => {
     }
   });
 
-  it('只有两条：MCP 工具面与存活探测', () => {
+  it('只有三条：MCP 工具面、存活探测、GUI bootstrap', () => {
     // 这条断言的用途是"加洞要有人签字"：加豁免会让它红，改它的人必须在提交里
     // 解释新洞的理由，而不是让第三条豁免混在一堆改动里进来。
-    assert.deepEqual(AUTH_EXEMPTIONS.map((e) => e.id), ['mcp-per-agent-token', 'health-liveness']);
+    // 第三条（16 号票）的签字：GET /auth 豁免的只是 kernel token 这一道——
+    // 处理器核销**一次性 ticket**（持 Bearer 才 mint 得出来）才发 cookie，
+    // 不带有效 ticket 一样 401。它不暴露任何数据、不改任何业务状态，
+    // 唯一副作用是给"已经证明持有凭据的人"的浏览器发一张派生会话。
+    assert.deepEqual(AUTH_EXEMPTIONS.map((e) => e.id), [
+      'mcp-per-agent-token',
+      'health-liveness',
+      'gui-auth-bootstrap',
+    ]);
   });
 });
 

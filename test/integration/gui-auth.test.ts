@@ -177,3 +177,67 @@ describe('cookie 载体：REST 与 WS 同一份判据', () => {
     assert.equal(events.length, 1, '事件必须真的落了库，而不是只回了个状态码');
   });
 });
+
+describe('bootstrap：一次性 ticket 换 httpOnly cookie', () => {
+  /** 持 Bearer 换一张 ticket（coagent gui 干的事）。 */
+  async function mintTicket(): Promise<{ ticket: string; authPath: string }> {
+    const response = await fetch(`${baseUrl}/api/gui/tickets`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TEST_KERNEL_TOKEN}` },
+    });
+    assert.equal(response.status, 201, await response.clone().text());
+    return (await response.json()) as { ticket: string; authPath: string };
+  }
+
+  it('全流程：Bearer 换 ticket → /auth 核销 → Set-Cookie → cookie 打得通 API', async () => {
+    const { ticket, authPath } = await mintTicket();
+    assert.equal(authPath, `/auth?ticket=${ticket}`, 'CLI 直接拼 baseUrl + authPath 打开浏览器');
+
+    const redeemed = await fetch(`${baseUrl}${authPath}`, { redirect: 'manual' });
+    assert.equal(redeemed.status, 302, await redeemed.text());
+    assert.equal(redeemed.headers.get('location'), '/');
+
+    const setCookie = redeemed.headers.get('set-cookie');
+    assert.ok(setCookie !== null, '必须发 Set-Cookie');
+    assert.match(setCookie, new RegExp(`^${GUI_SESSION_COOKIE}=`));
+    assert.match(setCookie, /HttpOnly/i, 'JS 不许摸到凭据');
+    assert.match(setCookie, /SameSite=Strict/i, '跨站请求不许带着它');
+    assert.match(setCookie, /Max-Age=\d+/i, '要持久：第二次直开 localhost 即用');
+    assert.match(setCookie, /Path=\//, '三条通道（HTML/XHR/WS）都要覆盖');
+    assert.ok(!/Secure/i.test(setCookie), 'http://localhost 上带 Secure 的 cookie 会被部分浏览器丢弃');
+
+    // 拿发下来的 cookie 走一遍真 API——闭环到"浏览器此后能用"
+    const cookiePair = setCookie.split(';')[0]!;
+    const viaCookie = await fetch(`${baseUrl}/api/tasks`, { headers: { cookie: cookiePair } });
+    assert.equal(viaCookie.status, 200);
+  });
+
+  it('ticket 一次性：核销第二次 → 401（浏览器历史里的 URL 事后无害）', async () => {
+    const { authPath } = await mintTicket();
+    assert.equal((await fetch(`${baseUrl}${authPath}`, { redirect: 'manual' })).status, 302);
+    const again = await fetch(`${baseUrl}${authPath}`, { redirect: 'manual' });
+    assert.equal(again.status, 401);
+    const body: any = await again.json();
+    assert.equal(body.error.code, 'unauthorized');
+    assert.match(body.error.message, /coagent gui/, '自诊断：指路重新换票，而不是让人去猜');
+  });
+
+  it('没带 ticket / 瞎编 ticket 打 /auth → 401，绝不发 cookie（豁免的是路，不是随便进）', async () => {
+    for (const path of ['/auth', '/auth?ticket=', '/auth?ticket=made-up-value']) {
+      const response = await fetch(`${baseUrl}${path}`, { redirect: 'manual' });
+      assert.equal(response.status, 401, path);
+      assert.equal(response.headers.get('set-cookie'), null, `${path} 竟然发了 cookie`);
+    }
+  });
+
+  it('换票端点本身要凭据：无凭据 / Agent 的 mcp token 都换不出 ticket', async () => {
+    const anonymous = await fetch(`${baseUrl}/api/gui/tickets`, { method: 'POST' });
+    assert.equal(anonymous.status, 401);
+    const worker = await env.createAgent({ name: 'w-gui' });
+    const asAgent = await fetch(`${baseUrl}/api/gui/tickets`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${worker.token}` },
+    });
+    assert.equal(asAgent.status, 401, 'Agent 拿自己的 mcp token 换 GUI 会话 = 拿到人的全部界面');
+  });
+});

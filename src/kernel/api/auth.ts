@@ -137,6 +137,20 @@ export const AUTH_EXEMPTIONS: readonly AuthExemption[] = [
       '不新增任何暴露面，且**不改变任何状态**。' +
       '注意 /api/status 不在此列：那一条要报任务、项目、Agent、PG 连接串，属于工作台内容。',
   },
+  {
+    id: 'gui-auth-bootstrap',
+    // 只豁免 GET：这是浏览器地址栏/重定向能发出的唯一形态，别的方法不是本端点的用法
+    methods: ['GET'],
+    match: (p) => p === '/auth',
+    reason:
+      'GUI 的"第一口凭据"只能坐在 URL 里进浏览器（取 HTML 发不出 Authorization 头），' +
+      '所以这条路必须在 kernel token 之外可达。豁免的只是 kernel token 这一道：' +
+      '处理器核销**一次性、短时效**的 ticket（持 Bearer 打 /api/gui/tickets 才 mint 得出来）' +
+      '才发 httpOnly cookie，不带有效 ticket 一样 401。它不暴露任何数据、不改任何业务状态，' +
+      '唯一副作用是给"已经证明持有凭据的人"的浏览器发一张派生会话——' +
+      '不是把 GUI 能干的事对 Agent 重新敞开（16 号票，' +
+      '裁决与验收见 .scratch/v1/design/16-gui-credentials.md）。',
+  },
 ];
 
 /**

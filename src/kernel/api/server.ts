@@ -6,7 +6,13 @@ import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/error
 import { installChineseZodMessages } from '../../shared/zod-i18n.js';
 import { configFilePath } from '../../shared/paths.js';
 import { appendEventSchema, eventQuerySchema, parseOrThrow } from './schemas.js';
-import { kernelAuthMiddleware, type KernelCredential } from './auth.js';
+import {
+  GUI_SESSION_COOKIE,
+  deriveGuiSessionToken,
+  kernelAuthMiddleware,
+  type KernelCredential,
+} from './auth.js';
+import { GuiTicketStore } from './gui-tickets.js';
 import { registerAgentRoutes } from './agent-routes.js';
 import { registerProjectRoutes } from './project-routes.js';
 import { registerRepoRoutes } from './repo-routes.js';
@@ -234,6 +240,41 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
         subscribers: { websocket: hub.connectionCount },
         ...extra,
       });
+    }),
+  );
+
+  // ── GUI bootstrap（16 号票，裁决见 .scratch/v1/design/16-gui-credentials.md）──
+  // 换票（默认鉴权在前：只有持 kernel token 的人换得出来，Agent 的 mcp token 不行）
+  const guiTickets = new GuiTicketStore();
+  app.post(
+    '/api/gui/tickets',
+    wrap((_req, res) => {
+      const { ticket, expiresAt } = guiTickets.mint();
+      res.status(201).json({ ticket, expiresAt: expiresAt.toISOString(), authPath: `/auth?ticket=${ticket}` });
+    }),
+  );
+  // 核销（在豁免名单里，见 auth.ts gui-auth-bootstrap 条目的理由）：
+  // 一次性 ticket 换 httpOnly cookie，然后 302 回 GUI 首页。
+  app.get(
+    '/auth',
+    wrap((req, res) => {
+      const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
+      if (ticket === '' || !guiTickets.redeem(ticket)) {
+        throw new CoagentError(
+          'unauthorized',
+          `内核拒绝了这次 GUI 登录：ticket 缺失、已用过或已过期（它是一次性的，` +
+            `有效期也只有两分钟）。重跑一次 \`coagent gui\` 拿新的入口即可。`,
+          { details: { reason: 'gui_ticket_invalid' } },
+        );
+      }
+      // Max-Age 30 天：此后直开 localhost 即用（"打开即用"从第二次起字面成立）。
+      // 不加 Secure：内核只在 http://127.0.0.1 上服务，带 Secure 会被部分浏览器丢弃。
+      res.setHeader(
+        'Set-Cookie',
+        `${GUI_SESSION_COOKIE}=${deriveGuiSessionToken(options.auth.token)}; ` +
+          `Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000`,
+      );
+      res.redirect(302, '/');
     }),
   );
 
