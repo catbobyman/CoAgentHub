@@ -66,21 +66,22 @@ export function registerGuiCommand(program: Command, context: GuiCommandContext)
         const url = `${client.baseUrl}${minted.authPath}`;
 
         const wantOpen = command.optsWithGlobals().open !== false;
-        let opened = false;
+        // 不叫 opened：spawn 是异步的，失败回调晚于本输出，此刻只担保"尝试过拉起"
+        let openAttempted = false;
         if (wantOpen) {
-          opened = true;
+          openAttempted = true;
           openInBrowser(url, (message) => {
             printProgress(`拉不起默认浏览器（${message}），请手动打开上面的地址。`, out);
           });
         }
 
         printResult(
-          { url, opened, expiresAt: minted.expiresAt },
+          { url, openAttempted, expiresAt: minted.expiresAt },
           () =>
             [
               `GUI 登录入口（一次性，两分钟内有效）：`,
               `  ${url}`,
-              opened
+              openAttempted
                 ? `已尝试拉起默认浏览器；没弹出来就手动打开上面的地址。`
                 : `按 --no-open 要求未拉起浏览器，请手动打开。`,
               `登录后 cookie 会留在浏览器里，此后直接开 ${client.baseUrl} 即可。`,

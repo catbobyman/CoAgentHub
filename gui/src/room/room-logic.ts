@@ -318,46 +318,6 @@ export function isItemResolved(events: readonly KernelEvent[], targetEventId: st
   );
 }
 
-/**
- * 收到哪些事件后 TaskMetaBar 需要重新 GET 任务详情（REST 动作后不做乐观更新，
- * 一律等 WS 事件再刷新——事件只存一份）。status.changed 覆盖一切状态迁移；
- * lifecycle 族覆盖改派（执行者变了但可能没有状态迁移）；result.submitted
- * 覆盖 result.md 摘要出现。
- */
-export function isTaskMetaRefreshEvent(type: string): boolean {
-  return (
-    type === 'task.status.changed' ||
-    type === 'task.result.submitted' ||
-    type.startsWith('task.lifecycle.')
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 错误还原（契约：ApiClient 非 2xx 抛携带 code/message/details 的 Error）
-// ---------------------------------------------------------------------------
-
-export interface ApiErrorLike {
-  code: string;
-  message: string;
-  details?: Record<string, unknown>;
-}
-
-/** 从任意抛出物里鸭子型还原内核结构化错误；认不出返回 null。 */
-export function apiErrorShape(error: unknown): ApiErrorLike | null {
-  if (typeof error !== 'object' || error === null) return null;
-  const candidate = error as { code?: unknown; message?: unknown; details?: unknown };
-  if (typeof candidate.code !== 'string' || typeof candidate.message !== 'string') return null;
-  const details =
-    typeof candidate.details === 'object' && candidate.details !== null
-      ? (candidate.details as Record<string, unknown>)
-      : undefined;
-  return { code: candidate.code, message: candidate.message, ...(details ? { details } : {}) };
-}
-
-/** 展示用错误文本：内核中文错误按原样直显，兜底取 Error.message。 */
-export function errorText(error: unknown): string {
-  const shaped = apiErrorShape(error);
-  if (shaped !== null) return shaped.message;
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
+// TaskMetaBar 的任务详情刷新判据与展示层错误还原是房间/检查器共用的规则，
+// 分别上移到 store/task-refresh.ts（isTaskDetailRefreshEvent）与
+// api/error-text.ts（apiErrorShape / errorText），这里不再持有副本。

@@ -1,14 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  apiErrorShape,
-  errorText,
   inboxDecisionRequest,
   metaBarRequest,
   type ApiRequestPlan,
   type InboxDecision,
   type MetaBarAction,
 } from '../../gui/src/room/room-logic.js';
+import { apiErrorShape, errorText } from '../../gui/src/api/error-text.js';
 
 /**
  * 验收/审批动作与 TaskMetaBar 介入原语的端点映射（16 号票交付物 7）。

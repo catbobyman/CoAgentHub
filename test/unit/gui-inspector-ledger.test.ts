@@ -8,15 +8,15 @@ import {
 import {
   QUOTA_EVENT_TYPES,
   QUOTA_SUBSCRIPTION_ID,
-  errorMessageOf,
   inspectorSubscriptionId,
   isMembersRefreshEvent,
   isQuotaRefreshEvent,
-  isTaskDetailRefreshEvent,
   memberSource,
   refreshVersion,
   taskSpaceDetailPath,
 } from '../../gui/src/inspector/inspector-logic.js';
+import { isTaskDetailRefreshEvent } from '../../gui/src/store/task-refresh.js';
+import { errorText } from '../../gui/src/api/error-text.js';
 
 /** 造一条最小合法 KernelEvent（taskId 默认 tsk_1）。 */
 function evt(
@@ -331,7 +331,7 @@ describe('检查器纯逻辑（订阅装配 / 刷新判据 / 成员来源）', (
     assert.equal(taskSpaceDetailPath('tsk_9'), '/api/spaces/task%3Atsk_9');
   });
 
-  it('状态区刷新判据：status.changed / result.submitted / lifecycle 族命中，其余不命中', () => {
+  it('状态区刷新判据（共享判据 store/task-refresh）：status.changed / result.submitted / lifecycle 族命中，其余不命中', () => {
     assert.equal(isTaskDetailRefreshEvent('task.status.changed'), true);
     assert.equal(isTaskDetailRefreshEvent('task.result.submitted'), true);
     assert.equal(isTaskDetailRefreshEvent('task.lifecycle.reassigned'), true);
@@ -382,12 +382,12 @@ describe('检查器纯逻辑（订阅装配 / 刷新判据 / 成员来源）', (
     assert.equal(refreshVersion([], isTaskDetailRefreshEvent), 0);
   });
 
-  it('errorMessageOf：结构化错误取 message，Error 取 message，其余 String()', () => {
+  it('errorText（共享 helper api/error-text）：结构化错误取 message，Error 取 message，其余 String()', () => {
     assert.equal(
-      errorMessageOf({ code: 'not_found', message: '找不到任务' }),
+      errorText({ code: 'not_found', message: '找不到任务' }),
       '找不到任务',
     );
-    assert.equal(errorMessageOf(new Error('网络断了')), '网络断了');
-    assert.equal(errorMessageOf('boom'), 'boom');
+    assert.equal(errorText(new Error('网络断了')), '网络断了');
+    assert.equal(errorText('boom'), 'boom');
   });
 });

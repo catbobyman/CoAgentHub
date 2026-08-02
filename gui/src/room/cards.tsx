@@ -24,10 +24,10 @@ import type {
   WorktreeShape,
 } from '../store/event-shapes.js';
 import type { ApiClient } from '../api/contract.js';
+import { errorText } from '../api/error-text.js';
 import {
   cardVariant,
   channelModeOf,
-  errorText,
   inboxDecisionRequest,
   isItemResolved,
   reassignOutcome,

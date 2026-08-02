@@ -11,19 +11,21 @@
  */
 import { useEffect, useState } from 'react';
 import { useT } from '../i18n/index.js';
-import type { MessageKey } from '../i18n/index.js';
 import type { ApiClient } from '../api/contract.js';
-import {
-  TASK_STATUSES,
-  type TaskStatus,
-} from '../../../src/kernel/tasks/state-machine.js';
+import { apiErrorShape, errorText } from '../api/error-text.js';
 import {
   taskControlButtons,
   taskControlLabel,
   type TaskControlButton,
   type TaskControlMatrix,
 } from '../store/task-controls.js';
-import { errorText, metaBarRequest, apiErrorShape } from './room-logic.js';
+import {
+  asTaskStatus,
+  taskStatusMessageKey,
+  taskStatusTone,
+  type TaskStatusTone,
+} from '../store/task-status.js';
+import { metaBarRequest } from './room-logic.js';
 import styles from './room.module.css';
 
 interface TaskDetail {
@@ -43,33 +45,14 @@ interface AgentListItem {
   state: string;
 }
 
-const STATUS_LABEL: Record<TaskStatus, MessageKey> = {
-  unassigned: 'room.status.unassigned',
-  assigned: 'room.status.assigned',
-  in_progress: 'room.status.in_progress',
-  submitted: 'room.status.submitted',
-  completed: 'room.status.completed',
-  revision: 'room.status.revision',
-  blocked: 'room.status.blocked',
-  paused: 'room.status.paused',
-  cancelled: 'room.status.cancelled',
+/** 语义色调 → 本组件 css module 的徽章类（tone 语义在 store/task-status，绑定在视图层）。 */
+const TONE_BADGE_CLASS: Record<TaskStatusTone, string> = {
+  neutral: '',
+  accent: styles.badgeAccent ?? '',
+  warn: styles.badgeWarn ?? '',
+  ok: styles.badgeOk ?? '',
+  danger: styles.badgeDanger ?? '',
 };
-
-const STATUS_BADGE_TONE: Record<TaskStatus, string> = {
-  unassigned: '',
-  assigned: 'badgeAccent',
-  in_progress: 'badgeAccent',
-  submitted: 'badgeWarn',
-  completed: 'badgeOk',
-  revision: 'badgeWarn',
-  blocked: 'badgeDanger',
-  paused: 'badgeWarn',
-  cancelled: '',
-};
-
-function asTaskStatus(value: string): TaskStatus | null {
-  return (TASK_STATUSES as readonly string[]).includes(value) ? (value as TaskStatus) : null;
-}
 
 /** 全按钮禁用的矩阵：详情未加载/状态认不出时的兜底（宁可禁用，不许误亮）。 */
 const ALL_DISABLED: TaskControlMatrix = {
@@ -136,7 +119,9 @@ export function TaskMetaBar(props: { taskId: string; api: ApiClient; statusVersi
   const status = detail !== null ? asTaskStatus(detail.status) : null;
   const matrix = status !== null ? taskControlButtons(status) : ALL_DISABLED;
   const statusText =
-    status !== null ? t(STATUS_LABEL[status]) : (detail?.status ?? t('room.metabar.loading'));
+    status !== null
+      ? t(taskStatusMessageKey(status))
+      : (detail?.status ?? t('room.metabar.loading'));
 
   function disabledTitle(button: TaskControlButton): string | undefined {
     if (matrix[button]) return undefined;
@@ -191,7 +176,7 @@ export function TaskMetaBar(props: { taskId: string; api: ApiClient; statusVersi
   return (
     <div>
       <section className={styles.metaBar} aria-label={t('room.metabar.label')}>
-        <span className={`${styles.badge} ${styles[STATUS_BADGE_TONE[status ?? 'unassigned']] ?? ''}`}>
+        <span className={`${styles.badge} ${TONE_BADGE_CLASS[taskStatusTone(status ?? 'unassigned')]}`}>
           {statusText}
         </span>
         <span className={styles.metaBarAssignee}>

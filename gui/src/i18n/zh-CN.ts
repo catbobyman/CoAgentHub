@@ -27,6 +27,20 @@ export const zhCN = {
   // 带参数文案示例（占位符插值的地基用法，供后续票沿用）
   'ws.backfilling': '正在补收 {count} 条事件',
 
+  // 任务状态 9 态标签：房间（TaskMetaBar）与检查器（TaskInspector）共用，
+  // 跨片共享的文案放基础分片。键形 task.status.<状态>，状态全集与内核状态机
+  // TASK_STATUSES 一一对应，映射经 store/task-status.ts 消费——加态而不加键
+  // 会在 taskStatusMessageKey 处编译不过（判决表测试见 gui-task-status.test.ts）
+  'task.status.unassigned': '待指派',
+  'task.status.assigned': '已派单',
+  'task.status.in_progress': '执行中',
+  'task.status.submitted': '待验收',
+  'task.status.completed': '已完成',
+  'task.status.revision': '返工中',
+  'task.status.blocked': '阻塞',
+  'task.status.paused': '已暂停',
+  'task.status.cancelled': '已撤单',
+
   // store 层可冒泡的诊断文案：GUI 自产文本一律进目录（零豁免——
   // 与"内核文本按原样展示"边界不冲突，这不是内核产生的）
   'store.timeline.duplicateSubscription':

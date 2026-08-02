@@ -21,16 +21,7 @@ export const zhInspector = {
   'inspector.status.noNote': '（无）',
   'inspector.status.createdAt': '创建于',
   'inspector.status.updatedAt': '更新于',
-  // 9 态标签自持一份：检查器不 import 房间分片的键（并行开发的文件所有权边界）
-  'inspector.status.value.unassigned': '待指派',
-  'inspector.status.value.assigned': '已派单',
-  'inspector.status.value.in_progress': '执行中',
-  'inspector.status.value.submitted': '待验收',
-  'inspector.status.value.completed': '已完成',
-  'inspector.status.value.revision': '返工中',
-  'inspector.status.value.blocked': '阻塞',
-  'inspector.status.value.paused': '已暂停',
-  'inspector.status.value.cancelled': '已撤单',
+  // 9 态状态标签在基础分片（task.status.<状态>），房间与检查器共用，不在此重复
 
   // ---- 参与者区（任务线程空间成员，只读） ----------------------------------
   'inspector.members.title': '参与者',

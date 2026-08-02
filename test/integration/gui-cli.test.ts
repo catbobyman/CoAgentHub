@@ -76,10 +76,11 @@ describe('coagent gui', () => {
     assert.equal(result.code, 0, result.stderr);
     const payload = JSON.parse(result.stdout) as {
       url: string;
-      opened: boolean;
+      // 字段名是 openAttempted 不是 opened：spawn 异步，CLI 只担保"尝试过拉起"
+      openAttempted: boolean;
       expiresAt: string;
     };
-    assert.equal(payload.opened, false);
+    assert.equal(payload.openAttempted, false);
     assert.match(payload.url, /^http:\/\/127\.0\.0\.1:\d+\/auth\?ticket=[0-9a-f]{64}$/);
 
     // URL 是真的：核销 → Set-Cookie → cookie 打得通 API（浏览器此后干的事）

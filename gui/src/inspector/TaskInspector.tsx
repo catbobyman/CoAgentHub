@@ -20,16 +20,21 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { ApiClient, TimelineHub } from '../api/contract.js';
 import type { KernelEvent } from '../../../src/kernel/events/types.js';
-import { TASK_STATUSES, type TaskStatus } from '../../../src/kernel/tasks/state-machine.js';
 import { useT, formatDateTime, formatNumber, type MessageKey } from '../i18n/index.js';
+import { errorText } from '../api/error-text.js';
+import { isTaskDetailRefreshEvent } from '../store/task-refresh.js';
+import {
+  asTaskStatus,
+  taskStatusMessageKey,
+  taskStatusTone,
+  type TaskStatusTone,
+} from '../store/task-status.js';
 import {
   QUOTA_EVENT_TYPES,
   QUOTA_SUBSCRIPTION_ID,
-  errorMessageOf,
   inspectorSubscriptionId,
   isMembersRefreshEvent,
   isQuotaRefreshEvent,
-  isTaskDetailRefreshEvent,
   memberSource,
   refreshVersion,
   taskSpaceDetailPath,
@@ -88,28 +93,13 @@ interface QuotaPool {
 // 状态标签
 // ---------------------------------------------------------------------------
 
-const STATUS_LABEL: Record<TaskStatus, MessageKey> = {
-  unassigned: 'inspector.status.value.unassigned',
-  assigned: 'inspector.status.value.assigned',
-  in_progress: 'inspector.status.value.in_progress',
-  submitted: 'inspector.status.value.submitted',
-  completed: 'inspector.status.value.completed',
-  revision: 'inspector.status.value.revision',
-  blocked: 'inspector.status.value.blocked',
-  paused: 'inspector.status.value.paused',
-  cancelled: 'inspector.status.value.cancelled',
-};
-
-const STATUS_BADGE_TONE: Record<TaskStatus, string> = {
-  unassigned: '',
-  assigned: 'badgeAccent',
-  in_progress: 'badgeAccent',
-  submitted: 'badgeWarn',
-  completed: 'badgeOk',
-  revision: 'badgeWarn',
-  blocked: 'badgeDanger',
-  paused: 'badgeWarn',
-  cancelled: '',
+/** 语义色调 → 本组件 css module 的徽章类（tone 语义在 store/task-status，绑定在视图层）。 */
+const TONE_BADGE_CLASS: Record<TaskStatusTone, string> = {
+  neutral: '',
+  accent: styles.badgeAccent ?? '',
+  warn: styles.badgeWarn ?? '',
+  ok: styles.badgeOk ?? '',
+  danger: styles.badgeDanger ?? '',
 };
 
 const WORKTREE_STATE_LABEL: Record<WorktreeLedgerRow['state'], MessageKey> = {
@@ -127,10 +117,6 @@ const WORKTREE_STATE_TONE: Record<WorktreeLedgerRow['state'], string> = {
   removed: '',
   cleanup_failed: 'badgeDanger',
 };
-
-function asTaskStatus(value: string): TaskStatus | null {
-  return (TASK_STATUSES as readonly string[]).includes(value) ? (value as TaskStatus) : null;
-}
 
 // ---------------------------------------------------------------------------
 // 组件
@@ -178,7 +164,7 @@ export function TaskInspector(props: { taskId: string; api: ApiClient; hub: Time
         setDetailError(null);
       })
       .catch((error: unknown) => {
-        if (!cancelled) setDetailError(errorMessageOf(error));
+        if (!cancelled) setDetailError(errorText(error));
       });
     return () => {
       cancelled = true;
@@ -200,7 +186,7 @@ export function TaskInspector(props: { taskId: string; api: ApiClient; hub: Time
         setMembersError(null);
       })
       .catch((error: unknown) => {
-        if (!cancelled) setMembersError(errorMessageOf(error));
+        if (!cancelled) setMembersError(errorText(error));
       });
     return () => {
       cancelled = true;
@@ -238,7 +224,7 @@ export function TaskInspector(props: { taskId: string; api: ApiClient; hub: Time
         setPoolsError(null);
       })
       .catch((error: unknown) => {
-        if (!cancelled) setPoolsError(errorMessageOf(error));
+        if (!cancelled) setPoolsError(errorText(error));
       });
     return () => {
       cancelled = true;
@@ -296,10 +282,10 @@ export function TaskInspector(props: { taskId: string; api: ApiClient; hub: Time
                 <dt>{t('inspector.status.statusLabel')}</dt>
                 <dd>
                   <span
-                    className={`${styles.badge} ${styles[STATUS_BADGE_TONE[status ?? 'unassigned']] ?? ''}`}
+                    className={`${styles.badge} ${TONE_BADGE_CLASS[taskStatusTone(status ?? 'unassigned')]}`}
                   >
                     {/* 状态认不出时原样直显（内核文本按原样展示，不猜标签） */}
-                    {status !== null ? t(STATUS_LABEL[status]) : detail.status}
+                    {status !== null ? t(taskStatusMessageKey(status)) : detail.status}
                   </span>
                 </dd>
               </div>

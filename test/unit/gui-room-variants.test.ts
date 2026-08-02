@@ -5,10 +5,10 @@ import {
   cardVariant,
   channelModeOf,
   isItemResolved,
-  isTaskMetaRefreshEvent,
   reassignOutcome,
   type CardVariant,
 } from '../../gui/src/room/room-logic.js';
+import { isTaskDetailRefreshEvent } from '../../gui/src/store/task-refresh.js';
 
 function evt(
   seq: number,
@@ -160,7 +160,7 @@ describe('GUI 房间卡片变体（事件 → 变体名判决表）', () => {
     assert.equal(isItemResolved([review, resolvedOther, resolvedThis], review.id), true);
   });
 
-  it('TaskMetaBar 刷新触发面：状态迁移 / lifecycle 族 / result 提交都要触发重取', () => {
+  it('TaskMetaBar 刷新触发面（共享判据 store/task-refresh）：状态迁移 / lifecycle 族 / result 提交都要触发重取', () => {
     const CASES: Array<[string, boolean]> = [
       ['task.status.changed', true],
       ['task.result.submitted', true],
@@ -172,7 +172,7 @@ describe('GUI 房间卡片变体（事件 → 变体名判决表）', () => {
       ['task.worktree.cleaned', false],
     ];
     for (const [type, expected] of CASES) {
-      assert.equal(isTaskMetaRefreshEvent(type), expected, type);
+      assert.equal(isTaskDetailRefreshEvent(type), expected, type);
     }
   });
 });

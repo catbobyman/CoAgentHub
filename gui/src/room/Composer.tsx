@@ -12,10 +12,10 @@
 import { useEffect, useState } from 'react';
 import { useT } from '../i18n/index.js';
 import type { ApiClient, RoomTarget } from '../api/contract.js';
+import { errorText } from '../api/error-text.js';
 import {
   composerRequest,
   composerSpec,
-  errorText,
   type ChannelMode,
   type ComposerSend,
 } from './room-logic.js';

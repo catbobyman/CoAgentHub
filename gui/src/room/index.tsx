@@ -14,7 +14,8 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { useT } from '../i18n/index.js';
 import type { RoomMountProps } from '../api/contract.js';
 import type { KernelEvent } from '../../../src/kernel/events/types.js';
-import { isTaskMetaRefreshEvent, roomOpenInput, roomSubscriptionId } from './room-logic.js';
+import { isTaskDetailRefreshEvent } from '../store/task-refresh.js';
+import { roomOpenInput, roomSubscriptionId } from './room-logic.js';
 import { EventCard } from './cards.js';
 import { TaskMetaBar } from './TaskMetaBar.js';
 import { Composer } from './Composer.js';
@@ -72,7 +73,7 @@ export function TimelineRoom({ target, api, hub }: RoomMountProps) {
     if (target.kind !== 'task') return 0;
     let version = 0;
     for (const event of events) {
-      if (isTaskMetaRefreshEvent(event.type)) version += 1;
+      if (isTaskDetailRefreshEvent(event.type)) version += 1;
     }
     return version;
   }, [events, target.kind]);

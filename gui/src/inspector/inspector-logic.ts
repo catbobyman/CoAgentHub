@@ -29,19 +29,8 @@ export function isQuotaRefreshEvent(type: string): boolean {
   return QUOTA_EVENT_TYPES.includes(type);
 }
 
-/**
- * 状态区需要重新 GET /api/tasks/:id 的事件（REST 动作后不做乐观更新，
- * 一律等 WS 事件再刷新）。判据与 TaskMetaBar 的刷新面一致但独立成文：
- * status.changed 覆盖一切迁移；lifecycle 族覆盖改派/撤单等；result.submitted
- * 覆盖 revisionCount/lastNote 随验收变化的场景。
- */
-export function isTaskDetailRefreshEvent(type: string): boolean {
-  return (
-    type === 'task.status.changed' ||
-    type === 'task.result.submitted' ||
-    type.startsWith('task.lifecycle.')
-  );
-}
+// 状态区的任务详情刷新判据与 TaskMetaBar 同义，已上移共享：
+// store/task-refresh.ts 的 isTaskDetailRefreshEvent，这里不再持有副本。
 
 /**
  * 参与者区需要重拉空间成员的事件。task_thread 空间的 space.* 事件带 taskId
@@ -84,21 +73,8 @@ export function memberSource(addedBy: string): MemberSource {
   return { kind: 'unknown', raw: addedBy };
 }
 
-/**
- * 展示用错误文本：内核结构化错误（携带 code/message 的抛出物）的中文 message
- * 按原样直显，兜底取 Error.message。检查器不 import 房间的同名工具——
- * 并行开发的文件所有权边界，规则本身只有三行。
- */
-export function errorMessageOf(error: unknown): string {
-  if (typeof error === 'object' && error !== null) {
-    const candidate = error as { code?: unknown; message?: unknown };
-    if (typeof candidate.code === 'string' && typeof candidate.message === 'string') {
-      return candidate.message;
-    }
-  }
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
+// 展示用错误文本与房间同义，已合并到共享 helper：api/error-text.ts 的
+// errorText（apiErrorShape 还原、details 保留），这里不再持有副本。
 
 /**
  * 事件流 → 刷新版本号：符合判据的事件计数。版本号变了组件才重新 GET——
