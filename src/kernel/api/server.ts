@@ -1,5 +1,7 @@
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { EventLog } from '../events/event-log.js';
 import { CoagentError, toCoagentError, toErrorPayload } from '../../shared/errors.js';
@@ -112,6 +114,15 @@ export interface ApiServerOptions {
    * 开了逐操作审批却缺它必须启动即报错；未开审批时可省，显式 conversationId 仍可用。
    */
   turnCorrelationFor?: (agentId: string) => AgentTurnCorrelation | null;
+  /**
+   * 静态 GUI（16 号票）。给了就把 `distDir` 挂在根路径 + SPA fallback；
+   * 不给则根路径照旧 404（测试与纯 API 装配不受影响）。
+   *
+   * distDir 缺 index.html 时**装配即抛错**：内核起来了、页面打不开、日志里
+   * 一个字都没有，正是"设了没生效且不报错"那类失败形态——构建产物没进包
+   * 是打包缺陷，得在启动那一刻炸出来。
+   */
+  gui?: { distDir: string };
   /** 收到 POST /api/daemon/stop 时调用；由守护进程注入优雅停机逻辑 */
   onStopRequest?: () => void | Promise<void>;
   /** 供 /api/status 汇报的附加信息，后续票（调度器/Agent 池）往这里挂 */
@@ -378,6 +389,34 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
       }, 10);
     }),
   );
+
+  // ── 静态 GUI（16 号票）：挂在全部 API 路由之后、404 兜底之前 ──
+  // 鉴权中间件在最前面，所以 / 与静态资源对无凭据进程一律 401（SPEC §1.3 的红线：
+  // 不豁免 /）。fallback 只接 GET/HEAD，且保留前缀（/api /ws /mcp /auth）一概不吞——
+  // 把 API 的 404 JSON 换成一页 HTML 是给所有客户端的自诊断能力挖坑。
+  if (options.gui !== undefined) {
+    const indexHtml = path.join(options.gui.distDir, 'index.html');
+    if (!fs.existsSync(indexHtml)) {
+      throw new CoagentError(
+        'internal',
+        `GUI 静态目录里没有 index.html（找的是 ${indexHtml}）。` +
+          `这通常意味着前端没构建或构建产物没进包——修打包，而不是关掉 GUI。`,
+      );
+    }
+    app.use(express.static(options.gui.distDir, { index: 'index.html' }));
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      const first = req.path.split('/')[1] ?? '';
+      if (['api', 'ws', 'mcp', 'auth'].includes(first.toLowerCase())) {
+        next();
+        return;
+      }
+      res.sendFile(indexHtml);
+    });
+  }
 
   app.use((req: Request, res: Response) => {
     res
