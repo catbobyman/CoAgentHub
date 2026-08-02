@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CoagentError } from '../../shared/errors.js';
 // 措辞唯一实现（起 Leader 的三条路共用同一句话，见 agents/types.ts 的说明）
-import { teamLeaderConflict } from '../agents/types.js';
+import { teamLeaderConflict, wakesOnMessage } from '../agents/types.js';
 import type { AgentRecord, CreateAgentInput, ListAgentsFilter } from '../agents/types.js';
 import type { EventLog } from '../events/event-log.js';
-import { ACTOR_HUMAN } from '../events/types.js';
+import { IdempotencyGuard, SerialChains } from '../events/idempotency.js';
+import { ACTOR_HUMAN, isHumanActor, type KernelEvent } from '../events/types.js';
 import { TEAM_EVENT_TYPES } from './events.js';
 import { canonicalPathContains, isFullyQualifiedAbsolutePath } from './paths.js';
 import { assertMemberName, assertTeamName, type TeamYamlDoc } from './schema.js';
@@ -47,10 +48,12 @@ import type {
  * 分权靠"没注册"，不靠"调了再拒"（见 mcp/tools.ts）。
  */
 
-/** 团队域能对 Agent 做的事。刻意窄：它只能建与列，碰不到状态机的任何迁移。 */
+/** 团队域能对 Agent 做的事。刻意窄：建、列、频道定向投递；碰不到状态机迁移。 */
 export interface TeamAgentPort {
   create(input: CreateAgentInput): Promise<AgentRecord>;
   list(filter: ListAgentsFilter): Promise<AgentRecord[]>;
+  /** 走监督者既有的消息/唤醒链，不在团队域另造进程控制路径。 */
+  send?(idOrName: string, message: { text: string; actor?: string }): Promise<AgentRecord | unknown>;
   /**
    * 这个团队里**活着的** Leader（SPEC §5：一个团队一个 Leader）。
    *
@@ -169,7 +172,12 @@ const STUB_PROMPT = (team: string, member: string): string =>
   ].join('\n');
 
 export class TeamAssetService implements TeamAssetLookup {
-  constructor(private readonly options: TeamServiceOptions) {}
+  private readonly idempotency: IdempotencyGuard;
+  private readonly channelMessageChains = new SerialChains();
+
+  constructor(private readonly options: TeamServiceOptions) {
+    this.idempotency = new IdempotencyGuard(options.eventLog);
+  }
 
   get teamsRoot(): string {
     return this.options.teamsRoot;
@@ -397,6 +405,180 @@ export class TeamAssetService implements TeamAssetLookup {
       total: teams.length,
       broken: broken.length,
       members: teams.reduce((sum, team) => sum + team.members.length, 0),
+    };
+  }
+
+  /** 人在团队频道发布消息；默认档只是公告，不产生任何 Agent 投递副作用。 */
+  async postHumanChannelMessage(input: {
+    team: string;
+    text: string;
+    mention?: string;
+    coordinator?: boolean;
+    projectId?: string | null;
+    actor?: string;
+    idempotencyKey?: string | null;
+  }): Promise<{
+    event: KernelEvent;
+    team: string;
+    mode: 'publish' | 'mention' | 'coordinator';
+    deliveredTo: string[];
+    undelivered: Array<{ agentId: string; reason: string }>;
+    recipient?: string;
+    resolution?: 'team_leader' | 'team_has_no_leader_fallback_manager';
+  }> {
+    const actor = input.actor ?? ACTOR_HUMAN;
+    const teamName = assertTeamName(input.team);
+    return this.channelMessageChains.run(teamName, () =>
+      this.idempotency.run(
+        'post_human_team_channel_message',
+        {
+          callerId: actor,
+          subjectId: teamName,
+          key: input.idempotencyKey ?? null,
+        },
+        () => this.doPostHumanChannelMessage(input),
+      ),
+    );
+  }
+
+  private async doPostHumanChannelMessage(input: {
+    team: string;
+    text: string;
+    mention?: string;
+    coordinator?: boolean;
+    projectId?: string | null;
+    actor?: string;
+    idempotencyKey?: string | null;
+  }): Promise<{
+    event: KernelEvent;
+    team: string;
+    mode: 'publish' | 'mention' | 'coordinator';
+    deliveredTo: string[];
+    undelivered: Array<{ agentId: string; reason: string }>;
+    recipient?: string;
+    resolution?: 'team_leader' | 'team_has_no_leader_fallback_manager';
+  }> {
+    const actor = input.actor ?? ACTOR_HUMAN;
+    if (!isHumanActor(actor)) {
+      throw new CoagentError(
+        'invalid_request',
+        `这条通道只给人用（当前 actor 是 "${actor}"）。` +
+          'Agent 往线程说话请用 `send_message`（kind: inform / request / escalate）。',
+        { details: { actor, team: input.team } },
+      );
+    }
+    const team = await this.require(input.team);
+    const coordinator = input.coordinator === true;
+    let resolution: 'team_leader' | 'team_has_no_leader_fallback_manager' | undefined;
+    let target: AgentRecord | null | undefined;
+    if (coordinator) {
+      const leader = (await this.options.agents.liveLeaders(team.name))[0];
+      if (leader !== undefined) {
+        target = leader;
+        resolution = 'team_leader';
+      } else {
+        // Manager 是 Workspace 协调者，不是团队成员；协调者档刻意豁免 mention 的成员限制。
+        target = (await this.options.agents.list({ role: 'manager' }))[0];
+        resolution = 'team_has_no_leader_fallback_manager';
+      }
+    } else {
+      target =
+        input.mention === undefined
+          ? null
+          : (await this.options.agents.list({ teamId: team.name })).find(
+              (agent) => agent.id === input.mention || agent.name === input.mention,
+            );
+    }
+    // 事件先落、投递在后：send 失败也不能让频道里的原话消失。
+    const event = await this.options.eventLog.append({
+      type: TEAM_EVENT_TYPES.channelMessage,
+      actor,
+      teamId: team.name,
+      projectId: input.projectId ?? null,
+      payload: coordinator
+        ? {
+            text: input.text,
+            mention: target?.id ?? null,
+            coordinator: true,
+            recipient: target?.id ?? null,
+            resolution,
+          }
+        : { text: input.text, mention: input.mention ?? null },
+    });
+    if (target === null) {
+      return { event, team: team.name, mode: 'publish', deliveredTo: [], undelivered: [] };
+    }
+    if (target === undefined) {
+      return {
+        event,
+        team: team.name,
+        mode: coordinator ? 'coordinator' : 'mention',
+        deliveredTo: [],
+        undelivered: [
+          {
+            agentId: input.mention ?? 'coordinator',
+            reason: coordinator
+              ? `团队「${team.name}」没有可解析的协调者，未投递。`
+              : `目标「${input.mention}」不属于团队「${team.name}」的实例成员，未投递。`,
+          },
+        ],
+        ...(resolution !== undefined ? { resolution } : {}),
+      };
+    }
+    if (!wakesOnMessage(target.state)) {
+      return {
+        event,
+        team: team.name,
+        mode: coordinator ? 'coordinator' : 'mention',
+        deliveredTo: [],
+        undelivered: [
+          {
+            agentId: target.id,
+            reason: `Agent「${target.name}」当前状态为 ${target.state}，消息不会唤醒它。`,
+          },
+        ],
+        recipient: target.id,
+        ...(resolution !== undefined ? { resolution } : {}),
+      };
+    }
+    const send = this.options.agents.send;
+    if (send === undefined) {
+      return {
+        event,
+        team: team.name,
+        mode: coordinator ? 'coordinator' : 'mention',
+        deliveredTo: [],
+        undelivered: [{ agentId: target.id, reason: '团队频道消息投递端口未装配，未投递。' }],
+        recipient: target.id,
+        ...(resolution !== undefined ? { resolution } : {}),
+      };
+    }
+    try {
+      await send.call(this.options.agents, target.id, {
+        actor,
+        text: renderHumanChannelMention(team.name, input.text, coordinator),
+      });
+    } catch (error) {
+      return {
+        event,
+        team: team.name,
+        mode: coordinator ? 'coordinator' : 'mention',
+        deliveredTo: [],
+        undelivered: [
+          { agentId: target.id, reason: error instanceof Error ? error.message : String(error) },
+        ],
+        recipient: target.id,
+        ...(resolution !== undefined ? { resolution } : {}),
+      };
+    }
+    return {
+      event,
+      team: team.name,
+      mode: coordinator ? 'coordinator' : 'mention',
+      deliveredTo: [target.id],
+      undelivered: [],
+      recipient: target.id,
+      ...(resolution !== undefined ? { resolution } : {}),
     };
   }
 
@@ -835,6 +1017,19 @@ function filesystemErrorCode(error: unknown): string | null {
 /** 实例化出来的 Agent 默认名。稳定可推导，人一眼能看出它是哪个模板成员。 */
 export function defaultAgentName(teamName: string, memberName: string): string {
   return `${teamName}-${memberName}`;
+}
+
+/** 频道点名要明确标出来源；它不是任务指派，也不授予收件人越权派活能力。 */
+function renderHumanChannelMention(teamName: string, text: string, coordinator: boolean): string {
+  return [
+    coordinator ? `【团队频道·请协调者】${teamName}` : `【团队频道 @你】${teamName}`,
+    '',
+    '人说：',
+    '',
+    text.trim(),
+    '',
+    '这是一条频道点名，不是任务指派。请按你的既有角色与工具边界处理或回应。',
+  ].join('\n');
 }
 
 function toYamlMember(member: TeamMemberAsset): TeamYamlDoc['members'][number] {

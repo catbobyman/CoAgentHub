@@ -19,4 +19,6 @@ export const TEAM_EVENT_TYPES = {
   memberRemoved: 'team.member.removed',
   /** 按模板实例化出一个 Agent（SPEC §5：Manager 可从既有模板自主实例化） */
   memberInstantiated: 'team.member.instantiated',
+  /** 人在团队频道发布的消息；频道与项目活动都直接投影这一份事件。 */
+  channelMessage: 'team.channel.message',
 } as const;

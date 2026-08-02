@@ -77,6 +77,28 @@ const instantiateSchema = z.strictObject({
   autoStart: z.boolean().optional(),
 });
 
+const postChannelMessageSchema = z
+  .strictObject({
+    text: z.string().min(1).max(100_000),
+    mention: z.string().min(1).max(200).optional().describe('团队实例成员的 id 或名称'),
+    coordinator: z
+      .boolean()
+      .optional()
+      .describe('解析团队 Leader；无 Leader 回落 Workspace Manager（Manager 不受成员限制）'),
+    projectId: z.string().min(1).max(128).nullish(),
+    idempotencyKey: z.string().min(1).max(200).nullish(),
+    actor: z.string().min(1).max(200).optional(),
+  })
+  .superRefine((input, ctx) => {
+    if (input.mention !== undefined && input.coordinator !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['coordinator'],
+        message: 'mention 与 coordinator 是互斥的频道档位，不能同时提供',
+      });
+    }
+  });
+
 /** Agent 的精简投影：团队视图只需要"是谁、什么状态"，不该把凭据之类的东西带出来。 */
 const agentView = (agent: AgentRecord): Record<string, unknown> => ({
   id: agent.id,
@@ -172,6 +194,31 @@ export function registerTeamRoutes(app: Express, options: TeamRoutesOptions): vo
       parseOrThrow(z.strictObject({}), req.query, '团队详情查询');
       const roster = await teamService.roster(String(req.params.name));
       res.json(teamView(roster.team, roster.members, roster.unmatched, true));
+    }),
+  );
+
+  app.post(
+    '/api/teams/:name/messages',
+    wrap(async (req: Request, res: Response) => {
+      const input = parseOrThrow(postChannelMessageSchema, req.body ?? {}, '团队频道发言');
+      const posted = await teamService.postHumanChannelMessage({
+        team: String(req.params.name),
+        text: input.text,
+        ...(input.mention !== undefined ? { mention: input.mention } : {}),
+        ...(input.coordinator !== undefined ? { coordinator: input.coordinator } : {}),
+        projectId: input.projectId ?? null,
+        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+        ...(input.actor !== undefined ? { actor: input.actor } : {}),
+      });
+      res.status(202).json({
+        team: posted.team,
+        eventId: posted.event.id,
+        mode: posted.mode,
+        deliveredTo: posted.deliveredTo,
+        undelivered: posted.undelivered,
+        ...(posted.recipient !== undefined ? { recipient: posted.recipient } : {}),
+        ...(posted.resolution !== undefined ? { resolution: posted.resolution } : {}),
+      });
     }),
   );
 
