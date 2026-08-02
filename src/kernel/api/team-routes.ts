@@ -90,7 +90,7 @@ const postChannelMessageSchema = z
     actor: z.string().min(1).max(200).optional(),
   })
   .superRefine((input, ctx) => {
-    if (input.mention !== undefined && input.coordinator !== undefined) {
+    if (input.mention !== undefined && input.coordinator === true) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['coordinator'],

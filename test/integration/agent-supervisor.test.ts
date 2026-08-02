@@ -9,6 +9,7 @@ import { removeTempDir } from '../helpers/tmpdir.js';
 import { EventLog } from '../../src/kernel/events/event-log.js';
 import { AgentSupervisor } from '../../src/kernel/agents/supervisor.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../../src/kernel/agents/events.js';
+import { TEAM_EVENT_TYPES } from '../../src/kernel/teams/events.js';
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
 import { FakeVendorPoolGate } from '../helpers/quota-gate.js';
@@ -187,6 +188,95 @@ describe('Agent 监督者：创建与对话', () => {
     const text = mine.find((e) => e.type === AGENT_EVENT_TYPES.messageText)!;
     assert.match(String(text.payload.text), /你好/);
     assert.equal(text.actor, `agent:${agent.id}`, 'Agent 说的话 actor 必须是它自己');
+  });
+
+  it('团队频道点名复用既有唤醒链，但不复制第二条人话事件', async () => {
+    supervisor = await makeSupervisor({ turnDelayMs: 500 });
+    const agent = await supervisor.create({
+      name: 'channel-worker',
+      vendor: 'claude-code',
+      cwd: workDir,
+      teamId: 'research',
+    });
+    await supervisor.send(agent.id, { text: '先处理已有工作' });
+    const channelEvent = await eventLog.append({
+      type: TEAM_EVENT_TYPES.channelMessage,
+      actor: 'human',
+      teamId: 'research',
+      payload: {
+        text: '请复核频道里的引用',
+        mention: agent.name,
+        recipient: agent.id,
+      },
+    });
+
+    await supervisor.send(agent.id, {
+      text: '请复核频道里的引用',
+      actor: 'human',
+      sourceEvent: channelEvent,
+    });
+
+    const events = await waitForEvents(
+      (items) =>
+        items.filter((event) => event.type === AGENT_EVENT_TYPES.turnEnded).length >= 2,
+      '频道点名回合结束',
+    );
+    assert.equal(
+      events.filter((event) => event.type === TEAM_EVENT_TYPES.channelMessage).length,
+      1,
+      '频道原事件是这句话的唯一持久副本',
+    );
+    assert.equal(
+      events.filter(
+        (event) =>
+          event.seq > channelEvent.seq && event.type === AGENT_EVENT_TYPES.messageUser,
+      ).length,
+      0,
+      '复用既有频道事件时不能再落 agent.message.user',
+    );
+    assert.equal(
+      events.filter(
+        (event) =>
+          event.seq > channelEvent.seq && event.type === AGENT_EVENT_TYPES.messageQueued,
+      ).length,
+      0,
+      '频道点名不能给 team 投影再添一条 queued 噪声事件',
+    );
+    const reply = events.find(
+      (event) =>
+        event.type === AGENT_EVENT_TYPES.messageText &&
+        String(event.payload.text).includes('请复核频道里的引用'),
+    )!;
+    assert.match(String(reply.payload.text), /团队频道 @你/);
+    assert.match(String(reply.payload.text), /不是任务指派/);
+  });
+
+  it('默认频道发布不独自唤醒 Agent，并在下一条真实指令到来时作为上下文注入', async () => {
+    supervisor = await makeSupervisor();
+    const agent = await supervisor.create({
+      name: 'context-worker',
+      vendor: 'claude-code',
+      cwd: workDir,
+      teamId: 'research',
+    });
+    await eventLog.append({
+      type: TEAM_EVENT_TYPES.channelMessage,
+      actor: 'human',
+      teamId: 'research',
+      payload: { text: '周知：今晚冻结发布', mention: null },
+    });
+
+    assert.equal(await supervisor.hasPendingMessages(agent.id), false, '纯发布不是待执行指令');
+    await supervisor.send(agent.id, { text: '现在请处理明确任务' });
+
+    const events = await waitForEvents(
+      (items) => items.some((event) => event.type === AGENT_EVENT_TYPES.turnEnded),
+      '带频道上下文的下一回合结束',
+    );
+    const reply = events.find((event) => event.type === AGENT_EVENT_TYPES.messageText)!;
+    assert.match(String(reply.payload.text), /周知：今晚冻结发布/);
+    assert.match(String(reply.payload.text), /现在请处理明确任务/);
+    assert.match(String(reply.payload.text), /历史区/);
   });
 
   it('回合关联固定在真正执行的消息上，排队消息不能提前覆盖', async () => {

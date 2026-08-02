@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { removeTempDir } from '../helpers/tmpdir.js';
 
 const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 const CLI = path.join(ROOT, 'src', 'cli', 'index.ts');
@@ -137,7 +138,7 @@ after(async () => {
   await new Promise<void>((resolve, reject) => {
     server.close((error) => (error ? reject(error) : resolve()));
   });
-  fs.rmSync(dataRoot, { recursive: true, force: true });
+  removeTempDir(dataRoot);
 });
 
 describe('coagent say team:<name>', () => {

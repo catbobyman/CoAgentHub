@@ -91,7 +91,11 @@ describe('POST /api/teams/:name/messages', () => {
     const event = (
       await env.eventLog.query({ teamId: 'research', types: [TEAM_EVENT_TYPES.channelMessage] })
     )[0]!;
-    assert.deepEqual(event.payload, { text: '请复核引用', mention: 'research-digger' });
+    assert.deepEqual(event.payload, {
+      text: '请复核引用',
+      mention: 'research-digger',
+      recipient: agentId,
+    });
   });
 
   it('@非成员不吞成成功：频道事件仍先落库，响应如实列入 undelivered', async () => {

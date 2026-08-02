@@ -6,7 +6,7 @@ import { newId } from '../../shared/ids.js';
 import type { DataPaths } from '../../shared/paths.js';
 import type { Queryable } from '../db/queryable.js';
 import type { EventLog } from '../events/event-log.js';
-import { ACTOR_HUMAN, ACTOR_KERNEL, isHumanActor } from '../events/types.js';
+import { ACTOR_HUMAN, ACTOR_KERNEL, isHumanActor, type KernelEvent } from '../events/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type {
   AgentSession,
@@ -22,7 +22,13 @@ import { fingerprint, IdempotencyGuard, SerialChains } from '../events/idempoten
 import type { VendorPoolGate } from '../quota/pool.js';
 import { composeSystemPrompt } from '../prompts/protocol.js';
 import { renderDynamicLayer, type DynamicContext } from '../prompts/dynamic.js';
-import { renderMessagePacket, type InjectionReason, type PendingMessage } from '../prompts/injection.js';
+import {
+  renderMessagePacket,
+  renderTeamChannelMessage,
+  type InjectionReason,
+  type PendingMessage,
+} from '../prompts/injection.js';
+import { TEAM_EVENT_TYPES } from '../teams/events.js';
 import { AGENT_HOME_NOTE_FILES, renderAgentHomeNotes } from '../prompts/agent-home.js';
 import { AgentStore } from './store.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES, toInjectedMessageEvent, toKernelEventInput } from './events.js';
@@ -884,6 +890,11 @@ export class AgentSupervisor {
       /** 关联字段：让这条消息同时出现在任务线程/会话线程里（SPEC §7） */
       taskId?: string | null;
       conversationId?: string | null;
+      /**
+       * 已经落库的团队频道事件。提供时只复用本方法的唤醒/排队/补投链，
+       * 不再复制一条 `agent.message.user`；调用方仍须提供 text 供端口替身记录。
+       */
+      sourceEvent?: KernelEvent;
     },
   ): Promise<AgentRecord> {
     const agent = await this.store.resolve(idOrName);
@@ -929,16 +940,41 @@ export class AgentSupervisor {
       }
     }
 
-    // 先落库：这条事件的 seq 就是这条消息在 per-Agent 消费游标上的位置。
-    const messageEvent = await this.options.eventLog.append(
-      toInjectedMessageEvent(agent, message.text, {
-        actor,
-        ...(message.interrupt !== undefined ? { interrupt: message.interrupt } : {}),
-        ...(message.idempotencyKey !== undefined ? { idempotencyKey: message.idempotencyKey } : {}),
-        ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-        ...(message.conversationId !== undefined ? { conversationId: message.conversationId } : {}),
-      }),
-    );
+    if (message.sourceEvent !== undefined) {
+      const recipient = String(message.sourceEvent.payload.recipient ?? '');
+      if (
+        message.sourceEvent.type !== TEAM_EVENT_TYPES.channelMessage ||
+        message.sourceEvent.teamId !== agent.teamId ||
+        recipient !== agent.id
+      ) {
+        throw new CoagentError(
+          'invalid_request',
+          'sourceEvent 必须是已解析给当前 Agent 的 team.channel.message。',
+          {
+            details: {
+              agentId: agent.id,
+              eventId: message.sourceEvent.id,
+              eventType: message.sourceEvent.type,
+              eventTeamId: message.sourceEvent.teamId,
+              recipient,
+            },
+          },
+        );
+      }
+    }
+
+    // 先落库：频道入口已经持久化了唯一真相，普通 send 才在这里新建消息事件。
+    const messageEvent =
+      message.sourceEvent ??
+      (await this.options.eventLog.append(
+        toInjectedMessageEvent(agent, message.text, {
+          actor,
+          ...(message.interrupt !== undefined ? { interrupt: message.interrupt } : {}),
+          ...(message.idempotencyKey !== undefined ? { idempotencyKey: message.idempotencyKey } : {}),
+          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+          ...(message.conversationId !== undefined ? { conversationId: message.conversationId } : {}),
+        }),
+      ));
 
     return this.withLock(agent.id, async () => {
       try {
@@ -948,20 +984,24 @@ export class AgentSupervisor {
 
         // 排队：不打断，也不为此拉进程。回合结束时 handleNormalizedEvent 会冲队列。
         if (busy && message.interrupt !== true) {
-          await this.options.eventLog.append({
-            type: AGENT_EVENT_TYPES.messageQueued,
-            actor: ACTOR_KERNEL,
-            agentId: fresh.id,
-            teamId: fresh.teamId,
-            projectId: fresh.projectId,
-            ...(message.taskId ? { taskId: message.taskId } : {}),
-            ...(message.conversationId ? { conversationId: message.conversationId } : {}),
-            payload: {
-              from: actor,
-              reason: 'turn_in_flight',
-              note: '对方正在跑一个回合；本条消息会在回合结束后按「历史区 + 当前消息」注入',
-            },
-          });
+          // 频道事件本身已表达“谁在频道说了什么”；再写 queued 会让 team 投影
+          // 为同一次人侧发言多出第二条记录。它仍会被 readPending 按 seq 补投。
+          if (message.sourceEvent === undefined) {
+            await this.options.eventLog.append({
+              type: AGENT_EVENT_TYPES.messageQueued,
+              actor: ACTOR_KERNEL,
+              agentId: fresh.id,
+              teamId: fresh.teamId,
+              projectId: fresh.projectId,
+              ...(message.taskId ? { taskId: message.taskId } : {}),
+              ...(message.conversationId ? { conversationId: message.conversationId } : {}),
+              payload: {
+                from: actor,
+                reason: 'turn_in_flight',
+                note: '对方正在跑一个回合；本条消息会在回合结束后按「历史区 + 当前消息」注入',
+              },
+            });
+          }
           return fresh;
         }
 
@@ -1049,10 +1089,17 @@ export class AgentSupervisor {
       return;
     }
 
-    // 最后一条是"当前消息"，前面的进历史区。补投场景（reason=redelivered）下同样
-    // 如此——最后一条就是它该接着做的那件事。
-    const last = pending[pending.length - 1]!;
-    const history = pending.slice(0, -1);
+    // 纯发布和发给其他成员的频道消息只是上下文：没有真正定向给自己的消息时，
+    // 绝不能因此起一个回合，也不能推进游标（否则下一条真实指令来时上下文已丢）。
+    const actionable = pending.filter((message) => message.contextOnly !== true);
+    if (actionable.length === 0) {
+      this.unmarkPoolWaiting(agent);
+      return;
+    }
+
+    // 最新的可执行消息是“当前消息”；频道公告等其余内容都进历史区。
+    const last = actionable[actionable.length - 1]!;
+    const history = pending.filter((message) => message.seq !== last.seq);
     const text = renderMessagePacket(history, { text: last.text }, reason);
 
     const interruptsRunningTurn = current?.interrupt === true && entry.turnInFlight;
@@ -1075,7 +1122,7 @@ export class AgentSupervisor {
             type: AGENT_EVENT_TYPES.messageQueued,
             actor: ACTOR_KERNEL,
             agentId: agent.id,
-            teamId: agent.teamId,
+            ...(last.source === 'team-channel' ? {} : { teamId: agent.teamId }),
             projectId: agent.projectId,
             payload: {
               from: last.actor,
@@ -1151,13 +1198,13 @@ export class AgentSupervisor {
           : AGENT_EVENT_TYPES.messageDelivered,
       actor: ACTOR_KERNEL,
       agentId,
-      teamId: agent.teamId,
+      ...(last.source === 'team-channel' ? {} : { teamId: agent.teamId }),
       projectId: agent.projectId,
       payload: {
         count: pending.length,
         historyCount: history.length,
         fromSeq: pending[0]!.seq,
-        toSeq: last.seq,
+        toSeq: pendingRead.observedSeq,
         interrupt: current?.interrupt === true,
         reason,
       },
@@ -1281,11 +1328,86 @@ export class AgentSupervisor {
   async hasPendingMessages(agentId: string): Promise<boolean> {
     const agent = await this.store.findById(agentId);
     if (agent === null) return false;
-    return (await this.readPending(agent)).messages.length > 0;
+    return (await this.readPending(agent)).messages.some(
+      (message) => message.contextOnly !== true,
+    );
   }
 
-  /** 读游标之后尚未送达的定向消息，按 seq 升序。 */
+  /** 读游标之后尚未送达的定向消息与团队频道上下文，按 seq 升序。 */
   private async readPending(agent: AgentRecord): Promise<PendingRead> {
+    const [directRead, channelEvents] = await Promise.all([
+      this.readDirectPending(agent),
+      agent.teamId === null
+        ? Promise.resolve([] as KernelEvent[])
+        : this.options.eventLog.query({
+            teamId: agent.teamId,
+            types: [TEAM_EVENT_TYPES.channelMessage],
+            since: agent.deliveredSeq,
+            order: 'desc',
+            limit: MAX_PACKET_MESSAGES,
+          }),
+    ]);
+
+    const channelCancellationMarkers = await Promise.all(
+        channelEvents.map((event) =>
+          this.options.eventLog.findByIdempotencyKey(
+            emergencyMessageCancellationKey(agent.id, event.seq),
+          ),
+        ),
+    );
+    const channelMessages = channelEvents.flatMap((event, index): PendingMessage[] => {
+      if (channelCancellationMarkers[index] !== null) return [];
+      const recipient = String(event.payload.recipient ?? '');
+      const targeted = recipient === agent.id;
+      const mode =
+        event.payload.coordinator === true
+          ? 'coordinator'
+          : event.payload.mention === null || event.payload.mention === undefined
+            ? 'publish'
+            : 'mention';
+      return [
+        {
+          seq: event.seq,
+          text: renderTeamChannelMessage({
+            teamName: event.teamId ?? agent.teamId ?? 'unknown',
+            actor: event.actor,
+            text: String(event.payload.text ?? ''),
+            mode,
+            targeted,
+          }),
+          actor: event.actor,
+          ts: event.ts,
+          source: 'team-channel',
+          contextOnly: !targeted,
+        },
+      ];
+    });
+
+    const bySeq = new Map<number, PendingMessage>();
+    for (const message of [...directRead.messages, ...channelMessages]) bySeq.set(message.seq, message);
+    const combined = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    const actionable = combined
+      .filter((message) => message.contextOnly !== true)
+      .slice(0, MAX_PACKET_MESSAGES);
+    const contextSlots = MAX_PACKET_MESSAGES - actionable.length;
+    const context =
+      contextSlots === 0
+        ? []
+        : combined
+            .filter((message) => message.contextOnly === true)
+            .slice(-contextSlots);
+    const messages = [...actionable, ...context].sort((a, b) => a.seq - b.seq);
+    return {
+      messages,
+      observedSeq: Math.max(
+        directRead.observedSeq,
+        messages.at(-1)?.seq ?? agent.deliveredSeq,
+      ),
+    };
+  }
+
+  /** 保留既有 keyset 分页：一整页都被急停取消时，必须继续找到后面的有效消息。 */
+  private async readDirectPending(agent: AgentRecord): Promise<PendingRead> {
     const messages: PendingMessage[] = [];
     let observedSeq = agent.deliveredSeq;
     let afterSeq = agent.deliveredSeq;
@@ -1318,10 +1440,9 @@ export class AgentSupervisor {
             ts: event.ts,
             taskId: event.taskId,
             conversationId: event.conversationId,
+            source: 'direct',
           });
-          if (messages.length === MAX_PACKET_MESSAGES) {
-            return { messages, observedSeq };
-          }
+          if (messages.length === MAX_PACKET_MESSAGES) return { messages, observedSeq };
         }
       }
 
@@ -1347,13 +1468,33 @@ export class AgentSupervisor {
    * 游标在数据库中单调推进，所以 daemon 重启后也不会重新补投这些旧工作。
    */
   private async cancelPendingAtEmergency(agentId: string): Promise<void> {
-    const [latest] = await this.options.eventLog.query({
-      agentId,
-      types: [AGENT_EVENT_TYPES.messageUser],
-      order: 'desc',
-      limit: 1,
-    });
-    if (latest !== undefined) await this.store.advanceDeliveredSeq(agentId, latest.seq);
+    const agent = await this.store.findById(agentId);
+    if (agent !== null) {
+      const [latestDirect, latestChannel] = await Promise.all([
+        this.options.eventLog.query({
+          agentId,
+          types: [AGENT_EVENT_TYPES.messageUser],
+          order: 'desc',
+          limit: 1,
+        }),
+        agent.teamId === null
+          ? Promise.resolve([] as KernelEvent[])
+          : this.options.eventLog.query({
+              teamId: agent.teamId,
+              types: [TEAM_EVENT_TYPES.channelMessage],
+              order: 'desc',
+              limit: 1,
+            }),
+      ]);
+      const latestSeq = Math.max(
+        agent.deliveredSeq,
+        latestDirect[0]?.seq ?? 0,
+        latestChannel[0]?.seq ?? 0,
+      );
+      if (latestSeq > agent.deliveredSeq) {
+        await this.store.advanceDeliveredSeq(agentId, latestSeq);
+      }
+    }
     // 等位台账同步摘掉（pending 计数随之回落）：消息已全部作废，它不再需要位——
     // 台账与计数同生同灭（11 号票评审）。
     this.unmarkPoolWaitingById(agentId);

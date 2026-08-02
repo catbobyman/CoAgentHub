@@ -33,6 +33,39 @@ export interface PendingMessage {
   taskId?: string | null;
   /** 这条消息属于哪个人机会话；`do --wait` 用它隔离并发会话的审批结论。 */
   conversationId?: string | null;
+  /** 频道消息与普通定向消息共用消费游标，但持久真相仍只有频道事件一份。 */
+  source?: 'direct' | 'team-channel';
+  /** 纯发布/发给其他成员的频道消息只进历史区，绝不能单独触发一个回合。 */
+  contextOnly?: boolean;
+}
+
+/** 把频道事件渲染成 Agent 能明确辨认来源与权限边界的上下文/点名消息。 */
+export function renderTeamChannelMessage(input: {
+  teamName: string;
+  actor: string;
+  text: string;
+  mode: 'publish' | 'mention' | 'coordinator';
+  targeted: boolean;
+}): string {
+  const title =
+    input.mode === 'coordinator'
+      ? input.targeted
+        ? '请协调者'
+        : '协调请求'
+      : input.mode === 'mention' && input.targeted
+        ? '@你'
+        : '发布';
+  return [
+    `【团队频道 ${title}】${input.teamName}`,
+    '',
+    `来自 ${input.actor}：`,
+    '',
+    input.text.trim(),
+    '',
+    input.targeted
+      ? '这是一条频道里的定向消息，不是任务指派；请按你已有的角色与工具边界处理或回应。'
+      : '这是团队频道上下文，不是发给你的任务指派。',
+  ].join('\n');
 }
 
 /** 消息包的来源：回合中排队攒下的，还是掉线期间没送到、这次补投的。 */
