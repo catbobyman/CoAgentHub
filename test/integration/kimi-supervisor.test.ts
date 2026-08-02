@@ -12,6 +12,9 @@ import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../../src/kernel/ag
 import { createAdapterRegistry } from '../../src/kernel/adapters/registry.js';
 import type { KimiNoSandboxPolicy } from '../../src/kernel/adapters/kimi/adapter.js';
 import type { KernelEvent } from '../../src/kernel/events/types.js';
+import { execFileSync } from 'node:child_process';
+import { WorktreeService } from '../../src/kernel/worktrees/service.js';
+import { resolveDataPaths, type DataPaths } from '../../src/shared/paths.js';
 
 /**
  * **Kimi 跑在真的监督者上**：退化路径（按需 spawn + resume）对上层是不是真的透明。
@@ -37,6 +40,11 @@ let scratchDir: string;
 let kimiHome: string;
 let recordFile: string;
 let stateFile: string;
+/** 数据根布局：给 per-Agent 家目录（cwd）与 worktrees 根（放行目录）用 */
+let dataHome: string;
+let paths: DataPaths;
+/** 真 git 仓库落在这里；worktree 由服务建到 paths.worktrees 下 */
+let worktreeRepoRoot: string;
 
 /**
  * @param options.noSandbox 默认显式给 `accept-risk`。这一项的默认档是"拒绝创建
@@ -45,7 +53,7 @@ let stateFile: string;
  */
 function buildSupervisor(
   behavior: Record<string, unknown> = {},
-  options: { noSandbox?: KimiNoSandboxPolicy } = {},
+  options: { noSandbox?: KimiNoSandboxPolicy; additionalDirectories?: string[] } = {},
 ): AgentSupervisor {
   const registry = createAdapterRegistry({
     scratchDir,
@@ -64,8 +72,19 @@ function buildSupervisor(
     db: testDb.db,
     eventLog,
     registry,
-    settings: { maxResumeRetries: 2, resumeBackoffMs: 20 },
+    paths,
+    settings: {
+      maxResumeRetries: 2,
+      resumeBackoffMs: 20,
+      ...(options.additionalDirectories !== undefined
+        ? { additionalDirectories: options.additionalDirectories }
+        : {}),
+    },
   });
+}
+
+function git(args: string[], cwd: string): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
 
 beforeEach(async () => {
@@ -76,6 +95,10 @@ beforeEach(async () => {
   kimiHome = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-kimisup-home-'));
   recordFile = path.join(scratchDir, 'invocations.jsonl');
   stateFile = path.join(scratchDir, 'state.json');
+  dataHome = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-kimisup-data-'));
+  paths = resolveDataPaths({ home: dataHome });
+  fs.mkdirSync(paths.worktrees, { recursive: true });
+  worktreeRepoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-kimisup-repos-'));
 });
 
 afterEach(async () => {
@@ -84,6 +107,8 @@ afterEach(async () => {
   removeTempDir(workDir);
   removeTempDir(scratchDir);
   removeTempDir(kimiHome);
+  removeTempDir(dataHome);
+  removeTempDir(worktreeRepoRoot);
 });
 
 function readRecords(): Array<Record<string, any>> {
@@ -308,6 +333,91 @@ describe('Kimi 落进内核：事件与 Claude 同构，退化路径对上层透
       (e) => e.some((x) => x.type === AGENT_EVENT_TYPES.messageText && String(x.payload.text).includes('二')),
       '第二条的回复',
     );
+  });
+
+  /**
+   * 14 号票最后一条验收（等 07 落地后补跑）：**任务结束 → worktree 清理 → 唤醒**。
+   *
+   * 这条要防的故障非常具体。Kimi 与另两家一样按 **cwd 作用域**取上下文（SPEC §2
+   * 约束 4），而它又是**一次性形态**——每次唤醒都要重新 spawn 一个进程。两件事叠加，
+   * 如果 cwd 或放行目录指向的是 per-task worktree，那么任务一结束、worktree 一删，
+   * 这个 Agent 就**永久唤不醒**（spawn 当场 ENOENT），而它在库里还是 active——
+   * 症状与"Agent 卡住不动"一模一样，最难查。
+   *
+   * 07 路线 C 用两条结构性不变量消灭它，本用例逐条验：
+   *   1. cwd = per-Agent 平台家目录 `<agents>/<id>/`，恒定不删；
+   *   2. 放行的是 worktrees **根**，不是某一个 worktree——根不随任务生灭。
+   *
+   * 所以这里用**真 git 仓库 + 真 worktree + 真 WorktreeService.cleanup**（delete 档
+   * 走干净度准入，真删），只有末端 CLI 是假的。清理之后必须仍能 resume 回同一段会话。
+   */
+  it('worktree 清理不影响唤醒：cwd 是家目录、放行的是 worktrees 根（07 路线 C × 一次性形态）', async () => {
+    // ——真仓库、真 worktree（落在 worktrees 根下，就是内核真实的落点布局）
+    const repoDir = path.join(worktreeRepoRoot, 'core');
+    fs.mkdirSync(repoDir, { recursive: true });
+    git(['init', '-b', 'main'], repoDir);
+    fs.writeFileSync(path.join(repoDir, 'README.md'), '# core\n', 'utf8');
+    git(['add', '.'], repoDir);
+    git(['-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-m', 'init'], repoDir);
+
+    const worktrees = new WorktreeService({ worktreesRoot: paths.worktrees, db: testDb.db });
+    const taskId = 'tsk_kimi_cleanup';
+    const created = await worktrees.create({ taskId, repoName: 'core', repoPath: repoDir });
+    const worktreePath = created.record.worktreePath;
+    assert.ok(fs.existsSync(worktreePath), '前置：worktree 真的建出来了');
+
+    // ——Agent 省略 cwd（走家目录），放行 worktrees 根（与内核装配处同源）
+    supervisor = buildSupervisor(undefined, { additionalDirectories: [paths.worktrees] });
+    const agent = await supervisor.create({ name: 'km-wt', vendor: 'kimi' });
+    const home = path.join(paths.agents, agent.id);
+    assert.equal(fs.realpathSync(agent.cwd), fs.realpathSync(home), '前置：cwd 是家目录不是 worktree');
+
+    await supervisor.send(agent.id, { text: '干活' });
+    await waitForEvents((e) => e.some((x) => x.type === AGENT_EVENT_TYPES.turnEnded), '清理前的回合');
+
+    const first = readRecords()[0]!;
+    const sessionId = first.sessionId;
+    assert.equal(fs.realpathSync(first.cwd), fs.realpathSync(home));
+    assert.ok(
+      (first.addDirs ?? []).some((d: string) => fs.realpathSync(d) === fs.realpathSync(paths.worktrees)),
+      '放行的必须是 worktrees 根；放行单个 worktree 正是这条验收要防的写法',
+    );
+
+    // 路线 C 的第二重红利（突变测试逼出来的，不是推想）：适配器的私货落在家目录里，
+    // **没有弄脏用户的 worktree**。把 cwd 设成 worktree 的旧写法下，Kimi 会往
+    // `<cwd>/.kimi-code/mcp.json` 写 MCP 配置——工作区当场变脏，于是 delete 档
+    // 每次都被干净度准入降级成 keep：worktree 永远删不掉，任务分支里还留着平台私货。
+    assert.equal(
+      git(['status', '--porcelain'], worktreePath),
+      '',
+      'Agent 跑完一回合后 worktree 仍须干净：平台的文件不该落进用户仓库',
+    );
+
+    // ——任务结束：真清理（delete 档，工作区干净所以真删）
+    const cleaned = await worktrees.cleanup({ taskId, repoName: 'core' });
+    assert.equal(cleaned.policy, 'delete');
+    assert.equal(cleaned.removed, true);
+    assert.equal(cleaned.record.state, 'removed');
+    assert.ok(!fs.existsSync(worktreePath), 'worktree 本体确实没了——下面唤醒面对的是真实现场');
+
+    // ——唤醒：一次性形态要重新 spawn，这一步在旧设计里会 ENOENT
+    await supervisor.sleep(agent.id);
+    await supervisor.send(agent.id, { text: '下一件事' });
+    await waitForEvents(
+      (e) => e.filter((x) => x.type === AGENT_EVENT_TYPES.turnEnded).length === 2,
+      'worktree 清理之后的唤醒回合',
+    );
+
+    const second = readRecords()[1]!;
+    assert.equal(second.resumed, true, '清理之后仍要续回原会话，而不是丢上下文开新的');
+    assert.equal(second.sessionId, sessionId);
+    assert.equal(fs.realpathSync(second.cwd), fs.realpathSync(home), '家目录恒定：清理动不到它');
+    assert.ok(fs.existsSync(paths.worktrees), 'worktrees 根恒定：删的是它下面的某一个');
+
+    const types = (await eventLog.query({ limit: 1000 })).map((e) => e.type);
+    assert.ok(!types.includes(AGENT_EVENT_TYPES.processFailed), '不该有进程失败');
+    assert.ok(!types.includes(NOTIFICATION_EVENT_TYPES.agentFailed), '不该有 Agent 异常通知');
+    assert.equal((await supervisor.get(agent.id)).state, 'active');
   });
 
   it('CLI 起不来时建 Agent 当场失败，不会留下一条永远唤不醒的记录', async () => {

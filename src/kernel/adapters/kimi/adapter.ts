@@ -124,10 +124,18 @@ const KIMI_SANDBOX_UNAVAILABLE =
  * ## 为什么默认是拒绝
  *
  * 与 Codex 的 windowsSandboxRefusal 同一条立论，且更严厉：Codex 只是 Windows 上
- * 拿不到沙箱，Kimi 是**任何平台上都没有**这个机制。SPEC §2 约束 1 给"无沙箱"配的
- * 补偿手段是 git worktree 弱隔离，那是 07 号票、**尚未落地**。于是现状是放行即裸奔：
- * 建一个 Kimi Worker 等于交给它一个无限制的 shell，而唯一的告知会是一条无人值守时
- * 没人会看的事件——本项目明令禁止的"设了没生效且不报错"。
+ * 拿不到沙箱，Kimi 是**任何平台上都没有**这个机制。放行即裸奔：建一个 Kimi Worker
+ * 等于交给它一个无限制的 shell，而唯一的告知会是一条无人值守时没人会看的事件——
+ * 本项目明令禁止的"设了没生效且不报错"。
+ *
+ * ## 07 落地之后为什么这道闸门没跟着撤（2026-08-01 裁决）
+ *
+ * SPEC §2 约束 1 给"无沙箱"配的补偿手段是 git worktree 弱隔离，07 号票已经落地了。
+ * Codex 那道闸门据此撤了（`windowsSandbox` 默认改回 `bypass`），**这一道没有**：
+ * 两者的敞口面不是一回事。Codex 只在 Windows 上无沙箱，其余平台照旧有；Kimi 在
+ * 所有平台都没有，而 worktree 弱隔离只护住"改错仓库"这一类，护不住这台机器上
+ * 除仓库以外的一切。补偿到位不等于风险归零，所以默认仍是拒绝——但错误文案改成
+ * 如实说明"补偿手段已经有了，剩下的敞口是什么"，把判断权交给用户，而不是替他打开。
  *
  * ## 与权限档位无关，是故意的
  *
@@ -141,16 +149,20 @@ const KIMI_SANDBOX_UNAVAILABLE =
  * 都只调它，谁都不许就地另写一份条件——写两份的下场是同一套配置在两个执法点
  * 给出不同答案，而这种分叉不报错，只会让某一条路径悄悄放行。
  *
- * ## 07 号票落地后
+ * ## 默认值不再有"自动撤除条件"
  *
- * worktree 弱隔离到位时把默认值改成 `accept-risk`（07 落地是本闸门的撤除条件）。
+ * 早先这里写着"07 落地就把默认改成 accept-risk"。07 已于 2026-08-01 落地，裁决是
+ * **不撤**（理由见上一段：Kimi 的敞口面是全平台，worktree 护不住仓库以外的东西）。
+ * 要改这个默认值需要一次新的裁决，不要再当作已排期的待办顺手改掉。
  */
 export function kimiNoSandboxRefusal(options: { noSandbox: KimiNoSandboxPolicy }): string | null {
   if (options.noSandbox !== 'refuse-create') return null;
   return (
     `拒绝创建 Kimi Agent。${KIMI_SANDBOX_UNAVAILABLE}。\n` +
-    `而 SPEC §2 约束 1 给无沙箱配的补偿手段是 git worktree 弱隔离（07 号票），尚未落地，` +
-    `此刻放行等于把整台机器交给一个无人值守的进程，所以平台不替你做这个决定。\n` +
+    `SPEC §2 约束 1 给无沙箱配的补偿手段是 git worktree 弱隔离，它已经落地（07 号票）：` +
+    `编码任务各自跑在独立 worktree 里，改错仓库这一类已经被挡住。但 worktree 护不住` +
+    `这台机器上仓库以外的一切，而 Kimi 是全平台无沙箱——放行等于把机器其余部分` +
+    `交给一个无人值守的进程，所以平台不替你做这个决定。\n` +
     `两条出路，选一条：\n` +
     `  1. 承认风险、显式放行：把 ${configFilePath()} 里的 ` +
     `agents.vendors.kimi.noSandbox 设为 "accept-risk"（或设环境变量 ` +

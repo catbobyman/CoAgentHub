@@ -296,9 +296,10 @@ export interface KimiVendorConfig {
    *
    * - `refuse-create`（默认）：**拒绝创建 Kimi Agent**，并在错误里给出两条出路。
    *   Kimi 在任何平台上都没有 OS 沙箱（capabilities.sandbox = "none"），且无头
-   *   模式强制 auto 权限；SPEC §2 约束 1 给无沙箱配的补偿手段是 git worktree
-   *   弱隔离——那是 07 号票、尚未落地。默认放行等于"你要隔离，我给你裸奔"，
-   *   正是本项目明令禁止的失败形态。07 落地后这里改回 `accept-risk`。
+   *   模式强制 auto 权限。默认放行等于"你要隔离，我给你裸奔"，正是本项目明令
+   *   禁止的失败形态。**2026-08-01 裁决：07（worktree 弱隔离）落地后这道闸门不撤**
+   *   ——Codex 那道撤了是因为它只在 Windows 上无沙箱，而 Kimi 是全平台，
+   *   worktree 护不住仓库以外的东西。改这个默认值需要一次新的裁决。
    * - `accept-risk`：承认风险、显式放行。此后 Kimi Agent 以无沙箱全自动形态运行，
    *   隔离退回平台自管。
    *

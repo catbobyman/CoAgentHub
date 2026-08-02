@@ -119,13 +119,31 @@ describe('/api/agents 写入端的严格校验', () => {
     assert.match(body.error.message, /未知字段.*sandbox/);
   });
 
-  it('未实现的厂商被显式拒绝，不静默回退到 Claude Code', async () => {
-    // 静默回退最坏：用户以为自己在跑 Kimi Worker，实际在烧 Claude 的额度。
-    // （codex 曾经也在这一档，12 号票实现之后换成了 kimi——14 号票落地时这条要再换。）
+  /**
+   * 这条用例换过两次主角，现在**没有主角了**：codex 在 12 号票、kimi 在 14 号票
+   * 相继落地，枚举里三家全都实现了，"未实现的厂商"这个场景不复存在
+   * （老断言写的是 kimi → 400，而 14 号票落地后它返回的是无沙箱闸门的 412，
+   * 于是自 14c3abb 起一直红着——测试自己的注释预言过要换，只是没人换）。
+   *
+   * 它守的那条路仍在：**建 Agent 绝不静默变成另一家**——用户以为在跑 Kimi Worker、
+   * 实际在烧 Claude 的额度，是这一族里最坏的失败形态。所以断言改成 kimi 当前的
+   * 真实归宿：撞上无沙箱闸门被显式拒绝（412），而不是悄悄建成一个别家的 Agent。
+   * 枚举外的厂商由下一条用例守（gpt-cli → 400）。
+   */
+  it('建 Kimi 撞上无沙箱闸门被显式拒绝，而不是静默回退到 Claude Code', async () => {
     const res = await createAgent('z', { vendor: 'kimi' });
-    assert.equal(res.status, 400);
+    assert.equal(res.status, 412, '默认档拒绝创建是前置条件不满足，不是参数错');
     const body: any = await res.json();
-    assert.match(body.error.message, /暂不支持|claude-code/);
+    assert.equal(body.error.code, 'precondition_failed');
+    assert.match(body.error.message, /noSandbox/, '要指名改哪个配置项');
+    assert.match(body.error.message, /claude-code/, '要给出换一家这条出路');
+
+    const listed = await json(authFetch(`${base}/api/agents`));
+    assert.deepEqual(
+      (listed.agents ?? []).filter((a: any) => a.name === 'z'),
+      [],
+      '被拒绝就该一条记录都不留，更不该留下一个 vendor 被悄悄换成 claude-code 的 z',
+    );
   });
 
   it('厂商值不在枚举里时报参数错误', async () => {

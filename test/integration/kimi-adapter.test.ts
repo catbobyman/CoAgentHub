@@ -205,7 +205,8 @@ describe('Kimi 探测：不烧额度；无沙箱默认拒建（07 落地前的�
     assert.match(reason, /claude-code/, '要给出"换用 Claude Code"这条出路');
     // 为什么没有沙箱、闸门何时会撤
     assert.match(reason, /auto/, '要说清无头强制 auto');
-    assert.match(reason, /worktree|07/, '要说清补偿手段尚未落地，否则读者无从判断这道闸门何时会撤');
+    // 07 落地后（2026-08-01 裁决闸门不撤）这句要说清的变成了"补偿手段有了、剩下的敞口是什么"
+    assert.match(reason, /worktree/, '要说清 worktree 补偿的边界，否则读者无从判断这道闸门为何还在');
   });
 
   it('probe 的拒绝不去起任何进程——它是策略判断，与 CLI 装没装无关', async () => {
