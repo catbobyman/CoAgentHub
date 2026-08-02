@@ -23,6 +23,7 @@
     "test": "node --import tsx --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "test:unit": "node --import tsx --test \"test/unit/**/*.test.ts\"",
     "test:integration": "node --import tsx --test --test-concurrency=1 \"test/integration/**/*.test.ts\"",
+    "test:gui:e2e": "playwright test",
     "dev": "tsx src/cli/index.ts",
     "demo:unattended": "node examples/unattended-do.mjs"
   },
@@ -37,6 +38,7 @@
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.4",
     "@electric-sql/pglite-socket": "^0.2.7",
+    "@playwright/test": "^1.62.1",
     "@types/express": "^4.17.21",
     "@types/node": "^22.10.5",
     "@types/pg": "^8.11.10",
