@@ -22,6 +22,14 @@ export interface ApiErrorShape {
 export interface ApiClient {
   get<T>(path: string): Promise<T>;
   post<T>(path: string, body?: unknown): Promise<T>;
+  /**
+   * 删除。内核对少数几处刻意只给 DELETE、不设 POST 别名（如
+   * `DELETE /api/spaces/:ref/members/:member`），所以这条不是"为了对称"而存在。
+   *
+   * 走同一个 request 通道才能拿到同一套超时翻译、错误体还原与 401 闸门——
+   * 视图层自己 fetch 会同时绕开这三样，凭据过期时给出与全局不同的答案。
+   */
+  del<T>(path: string, body?: unknown): Promise<T>;
 }
 
 /** A 时间流的三种目标对象（SPEC §12.2：Task / Conversation / 团队频道）。 */

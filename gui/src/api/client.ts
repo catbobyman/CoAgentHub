@@ -61,7 +61,11 @@ export interface CreateApiClientOptions {
 const REQUEST_TIMEOUT_MS = 30_000;
 
 export function createApiClient(options: CreateApiClientOptions = {}): ApiClient {
-  async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  async function request<T>(
+    method: 'GET' | 'POST' | 'DELETE',
+    path: string,
+    body?: unknown,
+  ): Promise<T> {
     let response: Response;
     try {
       response = await fetch(path, {
@@ -109,5 +113,6 @@ export function createApiClient(options: CreateApiClientOptions = {}): ApiClient
   return {
     get: <T>(path: string) => request<T>('GET', path),
     post: <T>(path: string, body?: unknown) => request<T>('POST', path, body),
+    del: <T>(path: string, body?: unknown) => request<T>('DELETE', path, body),
   };
 }
