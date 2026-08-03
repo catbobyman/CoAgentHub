@@ -16,6 +16,7 @@
  *     这样 `coagent --json status` 与 `coagent status --json` 两种写法都成立；
  *   - 访问内核一律经 api-client.ts，不要裸写 fetch。
  */
+import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { Command, CommanderError } from 'commander';
 import { CoagentError, EXIT_OK, EXIT_USAGE } from '../shared/errors.js';
@@ -618,9 +619,29 @@ export async function main(argv: string[]): Promise<number> {
  * 而 test/helpers/cli-env.ts 的隔离契约完全拦不住这条路——它拦的是子进程的环境变量。
  *
  * 这不是假想：本票收尾时就这么误启过一次本机的真实守护进程。
+ *
+ * **两边都要先解符号链接再比**。Node 的 ESM 加载器默认解析符号链接，所以
+ * `import.meta.url` 恒为真实路径；而 `process.argv[1]` 是命令行给什么就是什么。
+ * `npm link`（以及 pnpm 的软链式安装）把 `node_modules/coagenthub` 做成指向源码目录的
+ * 链接，于是 npm 生成的 shim 会用链接路径调起本文件——argv[1] 是
+ * `C:\…\npm\node_modules\coagenthub\dist\cli\index.js`，`import.meta.url` 却是
+ * `D:\Project4work\CoAgenthub\dist\cli\index.js`，两者连盘符都不同，守卫恒假。
+ * 症状极隐蔽：**任何命令都静默退出 0，连 `--help` 都不打印一个字**。
+ * 2026-08-03 实机验证时撞出——README 里"从源码运行"教的正是 `npm link`，
+ * 而测试全部走真实路径调用，一条也复现不了。
  */
-const invokedAsEntry =
-  process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url;
+const invokedAsEntry = ((): boolean => {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  // realpathSync 会在路径不存在时抛（如 `node --eval`），那种情况下退回原路径比较
+  let resolved: string;
+  try {
+    resolved = realpathSync(entry);
+  } catch {
+    resolved = entry;
+  }
+  return pathToFileURL(resolved).href === import.meta.url;
+})();
 
 if (invokedAsEntry) {
   main(process.argv.slice(2)).then(
