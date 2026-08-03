@@ -31,6 +31,7 @@ export const zhShell = {
   'shell.library.agents': 'Agents',
   'shell.library.teams': 'Teams',
   'shell.library.repos': 'Repos',
+  'shell.library.spaces': 'Spaces',
   'shell.settings': '设置',
 
   // Kernel 状态行 + 全局急停（P1 裁决归 16 号票）

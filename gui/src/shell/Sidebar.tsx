@@ -13,12 +13,14 @@ import type { KernelDaemonSummary } from './useShellData.js';
 import { KernelFooter } from './KernelFooter.js';
 import styles from './shell.module.css';
 
-const LIBRARY_ENTRIES: Array<{ section: LibrarySection; labelKey: 'shell.library.skills' | 'shell.library.mcp' | 'shell.library.agents' | 'shell.library.teams' | 'shell.library.repos' }> = [
+// labelKey 收窄成 `shell.library.*`：加一档资源库入口而漏登记文案，会在这里编译不过
+const LIBRARY_ENTRIES: Array<{ section: LibrarySection; labelKey: `shell.library.${LibrarySection}` }> = [
   { section: 'skills', labelKey: 'shell.library.skills' },
   { section: 'mcp', labelKey: 'shell.library.mcp' },
   { section: 'agents', labelKey: 'shell.library.agents' },
   { section: 'teams', labelKey: 'shell.library.teams' },
   { section: 'repos', labelKey: 'shell.library.repos' },
+  { section: 'spaces', labelKey: 'shell.library.spaces' },
 ];
 
 /** 状态原文 → 状态点样式。组件不感知主题名，只挑语义档位。 */

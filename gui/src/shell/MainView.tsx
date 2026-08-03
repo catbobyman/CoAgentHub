@@ -22,6 +22,7 @@ import {
   WorkspaceDashboard,
 } from '../dashboard/index.js';
 import { InboxView } from '../inbox/index.js';
+import { SpaceDetail, SpacesLibrary } from '../spaces/index.js';
 import { useT, type MessageKey } from '../i18n/index.js';
 import type { LibrarySection, SelectedObject } from './routing.js';
 import styles from './shell.module.css';
@@ -121,6 +122,7 @@ const LIBRARY_LABEL_KEYS: Record<LibrarySection, MessageKey> = {
   agents: 'shell.library.agents',
   teams: 'shell.library.teams',
   repos: 'shell.library.repos',
+  spaces: 'shell.library.spaces',
 };
 
 export interface MainViewProps {
@@ -168,6 +170,16 @@ export function MainView(props: MainViewProps) {
           onSelect={props.onSelect}
         />
       );
+    case 'space':
+      return (
+        <SpaceDetail
+          key={`space:${selected.id}`}
+          spaceRef={selected.id}
+          api={props.api}
+          hub={props.hub}
+          onSelect={props.onSelect}
+        />
+      );
     case 'settings':
       return <Placeholder title={t('shell.settings')} bodyKey="shell.main.settingsPlaceholder" />;
     case 'library':
@@ -179,6 +191,9 @@ export function MainView(props: MainViewProps) {
       }
       if (selected.section === 'repos') {
         return <ReposLibrary api={props.api} hub={props.hub} onSelect={props.onSelect} />;
+      }
+      if (selected.section === 'spaces') {
+        return <SpacesLibrary api={props.api} hub={props.hub} onSelect={props.onSelect} />;
       }
       return (
         <Placeholder

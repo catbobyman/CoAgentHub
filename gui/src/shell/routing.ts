@@ -7,7 +7,7 @@
  * 纯模块：无 DOM、无 React，与 tree.ts 同层，可进 node:test。
  */
 
-export const LIBRARY_SECTIONS = ['skills', 'mcp', 'agents', 'teams', 'repos'] as const;
+export const LIBRARY_SECTIONS = ['skills', 'mcp', 'agents', 'teams', 'repos', 'spaces'] as const;
 export type LibrarySection = (typeof LIBRARY_SECTIONS)[number];
 
 export type SelectedObject =
@@ -22,6 +22,8 @@ export type SelectedObject =
   | { kind: 'agent'; id: string }
   /** Repository 资源详情页（17 号票；入口在资源库 Repos 清单） */
   | { kind: 'repo'; name: string }
+  /** 协作空间资源详情页（27 号票；入口在资源库 Spaces 清单。SPEC §12.2 独立一行） */
+  | { kind: 'space'; id: string }
   | { kind: 'library'; section: LibrarySection }
   | { kind: 'settings' };
 
@@ -44,6 +46,8 @@ export function encodeHash(selected: SelectedObject): string {
       return `#/agent/${encodeURIComponent(selected.id)}`;
     case 'repo':
       return `#/repo/${encodeURIComponent(selected.name)}`;
+    case 'space':
+      return `#/space/${encodeURIComponent(selected.id)}`;
     case 'library':
       return `#/library/${selected.section}`;
     case 'settings':
@@ -75,6 +79,8 @@ export function decodeHash(hash: string): SelectedObject | null {
       return rest !== undefined && rest !== '' ? { kind: 'agent', id: rest } : null;
     case 'repo':
       return rest !== undefined && rest !== '' ? { kind: 'repo', name: rest } : null;
+    case 'space':
+      return rest !== undefined && rest !== '' ? { kind: 'space', id: rest } : null;
     case 'library':
       return (LIBRARY_SECTIONS as readonly string[]).includes(rest ?? '')
         ? { kind: 'library', section: rest as LibrarySection }
