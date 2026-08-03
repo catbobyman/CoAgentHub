@@ -4,6 +4,7 @@ import type { KernelEvent } from '../events/types.js';
 import { ACTOR_KERNEL } from '../events/types.js';
 import { VENDOR_IDS, type AdapterCapabilities, type RateLimitQuota, type VendorId } from '../adapters/types.js';
 import { AGENT_EVENT_TYPES, NOTIFICATION_EVENT_TYPES } from '../agents/events.js';
+import { InboxProjection } from '../inbox/projection.js';
 
 /**
  * 厂商分池与额度冻结（11 号票阶段一；SPEC §2 约束 2、§6："并发与额度：按厂商分池"）。
@@ -110,8 +111,15 @@ export interface VendorPoolsOptions {
 export class VendorPools implements VendorPoolGate {
   private readonly pools = new Map<VendorId, VendorPoolState>();
   private detach: (() => void) | null = null;
+  /**
+   * 收件箱投影。解冻时要回头把自己那条冻结告警标成已处理——**只读投影 + 追加标记**，
+   * 池不因此获得任何改事件的能力（SPEC §4：Inbox 是投影不是真相源）。
+   * 在构造体里建而不是字段初始化式：字段初始化式跑在参数属性赋值之前，`this.options` 还没有。
+   */
+  private readonly inbox: InboxProjection;
 
   constructor(private readonly options: VendorPoolsOptions) {
+    this.inbox = new InboxProjection(options.eventLog);
     for (const vendor of VENDOR_IDS) {
       const maxConcurrent = options.maxConcurrent[vendor];
       // 上限为 0 等于永久停派——那必须是装配期就炸的配置错误，而不是一个
@@ -353,7 +361,40 @@ export class VendorPools implements VendorPoolGate {
         hint: null,
       },
     });
+    await this.resolveFrozenNotifications(vendor, cause);
     this.options.onLog?.(`厂商池已解冻：${vendor}（${cause}），排队 ${pool.pending} 个。`);
+  }
+
+  /**
+   * 解冻时把该厂商此前那条（些）尚未处理的 `notification.quota.frozen` 标成已处理。
+   *
+   * **不这么做，冻结告警就是永久垃圾**：它没有 approve/reject 语义（背后没有任务），
+   * 也不在 dismiss 的开放范围内（那只对 `notification.observer.*`），于是人在收件箱里
+   * 永远清不掉一条早就自动解冻了的告警——正是 projects/events.ts 顶部点破的
+   * "发了没人能 resolve，那比不发更糟"。
+   *
+   * 三点纪律：
+   *   - **原始事件保留**（SPEC §4），只追加 `notification.item.resolved` 指回它；
+   *   - 只 resolve **尚未处理**的那些：同一厂商会冻结-解冻多轮，历史上已经处理过的
+   *     不该被再标一次（`inbox-resolve:<id>` 幂等键也兜着这一层）；
+   *   - **按 vendor 过滤**：解冻 codex 不能顺手把 kimi 那条还冻着的告警清掉——
+   *     那才是真正的静默丢待办。
+   *
+   * 失败**不吞**：这里不 catch，异常照原样冒给调用方（人工解冻走 REST 报错，
+   * 到点解冻走 monitor.sweep 的 onError）。冻结告警清不掉却一声不响，
+   * 与它从来没被清过在现场是一模一样的。
+   */
+  private async resolveFrozenNotifications(vendor: VendorId, cause: string): Promise<void> {
+    const pending = await this.inbox.pendingOfType(NOTIFICATION_EVENT_TYPES.quotaFrozen);
+    for (const item of pending) {
+      if (item.payload.vendor !== vendor) continue;
+      await this.inbox.resolve({
+        item,
+        action: 'unfrozen',
+        actor: ACTOR_KERNEL,
+        note: `厂商池已解冻（${cause}）`,
+      });
+    }
   }
 
   // -------------------------------------------------------------------------

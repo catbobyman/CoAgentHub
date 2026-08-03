@@ -4289,6 +4289,30 @@ export class TaskService {
     return pending[0]!;
   }
 
+  /**
+   * approve / reject 的准入闸门，与 {@link dismissInboxItem} 那条**方向相反、判据同源**。
+   *
+   * dismiss 只对观察者提醒开放；approve/reject 就必须对观察者提醒**关闭**。缺了这一半，
+   * 闸门只挡住了一个方向：观察者提醒（`ownership_violation` 那类）是带 `taskId` 的，
+   * 于是 `coagent inbox approve <evt_id>` 会一路走到 `accept()`——人以为自己只是
+   * "处理掉一条越权写提醒"，实际把它挂着的那个 submitted 任务**验收关单**了。
+   * reject 同理（会把任务打回重做）。
+   *
+   * 判据故意与 dismiss 共用同一个 {@link OBSERVER_NOTIFICATION_PREFIX} 常量：
+   * 两处各写一份字符串，迟早只改一边，那时闸门又只剩半扇。
+   */
+  private assertNotObserverNotification(item: InboxItem, action: '放行' | '打回'): void {
+    if (!item.type.startsWith(OBSERVER_NOTIFICATION_PREFIX)) return;
+    throw new CoagentError(
+      'invalid_request',
+      `收件箱条目 ${item.id}（${item.type}）不能${action}——它是内核观察者的提醒，` +
+        '只是"内核看见了一件事"，背后没有任何待办状态机。' +
+        `${action}会去动它挂着的那个任务（验收关单 / 打回重做），而人只是想处理掉这条提醒。` +
+        '这类提醒只能划掉：`coagent inbox dismiss`，它不推动任何状态机。',
+      { details: { itemId: item.id, type: item.type } },
+    );
+  }
+
   /** 收件箱放行：submitted → completed。 */
   async approveInboxItem(input: {
     itemRef: string;
@@ -4297,6 +4321,7 @@ export class TaskService {
     force?: boolean;
   }): Promise<{ item: InboxItem; task: TaskRecord }> {
     const item = await this.resolveInboxItem(input.itemRef);
+    this.assertNotObserverNotification(item, '放行');
     if (item.taskId === null) {
       throw new CoagentError('invalid_request', `收件箱条目 ${item.id} 不是任务验收条目，无法放行`, {
         details: { itemId: item.id, type: item.type },
@@ -4361,6 +4386,7 @@ export class TaskService {
     actor?: string;
   }): Promise<{ item: InboxItem; task: TaskRecord }> {
     const item = await this.resolveInboxItem(input.itemRef);
+    this.assertNotObserverNotification(item, '打回');
     if (item.taskId === null) {
       throw new CoagentError('invalid_request', `收件箱条目 ${item.id} 不是任务条目，无法打回`, {
         details: { itemId: item.id, type: item.type },

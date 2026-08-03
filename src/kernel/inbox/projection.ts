@@ -210,6 +210,34 @@ export class InboxProjection {
   }
 
   /**
+   * 某个通知类型下尚未处理的待办（最新优先）。
+   *
+   * 给"发通知的那一方后来自己把它了结了"用：厂商池解冻时要回头把自己那条
+   * `notification.quota.frozen` 标成已处理，否则冻结告警在收件箱里永久留存，
+   * 人清不掉——正是 projects/events.ts 顶部点破的"发了没人能 resolve"那种坑。
+   *
+   * 走 eventLog 的 types 过滤 + 与 {@link list} 同一份 {@link resolvedIds}：
+   * "什么算已处理"只有一处判据，调用方不该自己再扫一遍库。
+   */
+  async pendingOfType(type: string): Promise<InboxItem[]> {
+    if (type === INBOX_RESOLVED_EVENT_TYPE) return [];
+    const events: KernelEvent[] = [];
+    const PAGE = 200;
+    let since = 0;
+    for (;;) {
+      const page = await this.eventLog.query({ types: [type], limit: PAGE, order: 'asc', since });
+      events.push(...page);
+      if (page.length < PAGE) break;
+      since = page[page.length - 1]!.seq;
+    }
+    const resolved = await this.resolvedIds();
+    return events
+      .filter((e) => !resolved.has(e.id))
+      .map(toInboxItem)
+      .reverse();
+  }
+
+  /**
    * 标记处理完毕。**原始通知事件原样保留**（SPEC §4），只追加一条指回它的标记。
    *
    * 幂等：同一条目重复 resolve 只留一条标记（靠 idempotency_key 唯一索引）。

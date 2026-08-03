@@ -326,6 +326,105 @@ describe('解冻：releaseExpired 与人工解冻', () => {
     assert.equal(pools.poolSnapshot().find((s) => s.vendor === 'claude-code')!.frozen, false);
   });
 
+  it('到点解冻把该厂商的冻结告警标成已处理：待处理列表里没了，--all 仍查得到', async () => {
+    const pools = makePools();
+    const resetAtEpochSec = Math.floor(clock / 1000) + 60;
+    await emitQuotaLimited({ exhausted: true, resetAtEpochSec, reason: 'five_hour', detail: '', quota: null });
+    await waitForEvents(
+      (events) => events.some((e) => e.type === NOTIFICATION_EVENT_TYPES.quotaFrozen),
+      '冻结通知',
+    );
+    const frozenItem = (await inbox.list()).find(
+      (i) => i.type === NOTIFICATION_EVENT_TYPES.quotaFrozen,
+    )!;
+    assert.equal(frozenItem.payload.vendor, 'claude-code');
+
+    await pools.releaseExpired(clock + 61_000);
+    await waitForEvents(
+      (events) => events.some((e) => e.type === NOTIFICATION_EVENT_TYPES.quotaUnfrozen),
+      'notification.quota.unfrozen',
+    );
+
+    // 冻结告警没有 approve/reject 语义（背后没有任务），也不在 dismiss 的开放范围内，
+    // 解冻时不自己收口的话，它就在收件箱里永久留着，人一辈子清不掉。
+    const pending = await inbox.list();
+    assert.ok(
+      !pending.some((i) => i.id === frozenItem.id),
+      '解冻之后那条冻结告警不该还在待处理列表里',
+    );
+
+    // 但**原始记录保留**（SPEC §4：Inbox 是投影不是真相源）：--all 照样查得到
+    const all = await inbox.list({ includeResolved: true });
+    assert.ok(
+      all.some((i) => i.id === frozenItem.id),
+      '处理标记只是追加，不许把原始通知抹掉',
+    );
+  });
+
+  it('人工解冻同样收口，且只清自己那家——另一家还冻着的告警不受影响', async () => {
+    const pools = makePools();
+    // 两家各冻一次：claude-code 的 resetAt 未知（只能人工解），codex 的照常冻着
+    await emitQuotaLimited({ exhausted: true, resetAtEpochSec: null, reason: 'rate_limit', detail: '', quota: null });
+    await emitQuotaLimited({ vendor: 'codex', exhausted: true, resetAtEpochSec: null, reason: 'rate_limit', detail: '', quota: null });
+    await waitForEvents(
+      (events) =>
+        events.filter((e) => e.type === NOTIFICATION_EVENT_TYPES.quotaFrozen).length === 2,
+      '两家的冻结通知',
+    );
+
+    assert.equal(await pools.forceUnfreeze('claude-code'), true);
+    await waitForEvents(
+      (events) => events.some((e) => e.type === NOTIFICATION_EVENT_TYPES.quotaUnfrozen),
+      'notification.quota.unfrozen',
+    );
+
+    const frozenPending = (await inbox.list()).filter(
+      (i) => i.type === NOTIFICATION_EVENT_TYPES.quotaFrozen,
+    );
+    assert.deepEqual(
+      frozenPending.map((i) => i.payload.vendor),
+      ['codex'],
+      '解冻 claude-code 只能清掉它自己那条；顺手清掉 codex 那条就是静默丢待办',
+    );
+    assert.equal(pools.poolSnapshot().find((s) => s.vendor === 'codex')!.frozen, true);
+  });
+
+  it('冻结-解冻多轮：新一轮的告警是新的一条，不会被上一轮的处理标记盖住', async () => {
+    const pools = makePools();
+    const firstReset = Math.floor(clock / 1000) + 60;
+    await emitQuotaLimited({ exhausted: true, resetAtEpochSec: firstReset, reason: 'five_hour', detail: '', quota: null });
+    await waitForEvents(
+      (events) => events.some((e) => e.type === NOTIFICATION_EVENT_TYPES.quotaFrozen),
+      '第一轮冻结通知',
+    );
+    await pools.releaseExpired(clock + 61_000);
+    await waitForEvents(
+      (events) => events.some((e) => e.type === NOTIFICATION_EVENT_TYPES.quotaUnfrozen),
+      '第一轮解冻通知',
+    );
+    assert.ok(
+      !(await inbox.list()).some((i) => i.type === NOTIFICATION_EVENT_TYPES.quotaFrozen),
+      '第一轮的告警已收口',
+    );
+
+    // 第二轮：又耗尽了
+    clock += 120_000;
+    const secondReset = Math.floor(clock / 1000) + 60;
+    await emitQuotaLimited({ exhausted: true, resetAtEpochSec: secondReset, reason: 'five_hour', detail: '', quota: null });
+    await waitForEvents(
+      (events) =>
+        events.filter((e) => e.type === NOTIFICATION_EVENT_TYPES.quotaFrozen).length === 2,
+      '第二轮冻结通知',
+    );
+    const pending = (await inbox.list()).filter(
+      (i) => i.type === NOTIFICATION_EVENT_TYPES.quotaFrozen,
+    );
+    assert.equal(pending.length, 1, '新一轮的冻结必须重新出现在待处理列表里');
+    assert.equal(pending[0]!.payload.resetAtEpochSec, secondReset);
+    assert.equal(pools.poolSnapshot().find((s) => s.vendor === 'claude-code')!.frozen, true);
+    assert.deepEqual(errors, [], '收口路径不该产生 onError');
+  });
+
   it('AgentMonitor.sweep 每轮调 releaseExpired（唯一周期定时器纪律）', async () => {
     // 这条钉的是 monitor.ts 的挂点本身：池不持有定时器，解冻全靠 sweep 带到。
     // 用真 AgentMonitor（假监督者 + 真任务环境）而不是直接调 releaseExpired——

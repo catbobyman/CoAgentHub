@@ -489,6 +489,82 @@ describe('收件箱 dismiss：只对观察者提醒开放', () => {
   });
 });
 
+describe('收件箱 approve/reject：对观察者提醒关闭（与 dismiss 反方向的同一扇闸门）', () => {
+  it('观察者提醒不能被 approve/reject——它挂着的任务状态必须原封不动', async () => {
+    const worker = await env.createAgent({ name: 'gate-w1', role: 'worker' });
+    const task = await env.taskService.delegate({
+      title: '别被顺手关单',
+      spec: '需求。验收：做完。',
+      assignee: worker.id,
+      delegatedBy: 'human',
+      requiresHumanAcceptance: true,
+    });
+    await env.taskService.ack({ taskId: task.id, agentId: worker.id, actor: `agent:${worker.id}` });
+    fs.writeFileSync(taskDirLayout(task.dir).result, '状态：SUCCESS\n\n干完了。', 'utf8');
+    await env.taskService.submit({
+      taskId: task.id,
+      agentId: worker.id,
+      actor: `agent:${worker.id}`,
+    });
+
+    // 任务停在 submitted 等人放行，同一个任务上再挂一条越权写提醒
+    await env.ownershipObserver.onTurnStart(worker.id);
+    fs.writeFileSync(taskDirLayout(task.dir).spec, '顺手把需求也改了', 'utf8');
+    await env.ownershipObserver.onTurnEnd(worker.id);
+    const violation = (await env.taskService.inboxProjection().pendingForTask(task.id)).find(
+      (item) => item.type === OBSERVER_NOTIFICATION_TYPES.ownershipViolation,
+    );
+    assert.ok(violation, '前提：越权写提醒已经在收件箱里');
+
+    // 观察者提醒是带 taskId 的，闸门缺了这一半的话 approve 会一路走到 accept()：
+    // 人以为自己只是处理掉一条提醒，实际把那单验收关掉了。
+    await assert.rejects(
+      env.taskService.approveInboxItem({ itemRef: violation.id }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_request');
+        assert.match(error.message, /dismiss/);
+        return true;
+      },
+    );
+    assert.equal(
+      (await env.taskService.get(task.id)).status,
+      'submitted',
+      '被拒的 approve 一步状态机都不许推',
+    );
+
+    await assert.rejects(
+      env.taskService.rejectInboxItem({ itemRef: violation.id, reason: '不要这条提醒了' }),
+      (error: unknown) => {
+        assert.ok(error instanceof CoagentError);
+        assert.equal(error.code, 'invalid_request');
+        assert.match(error.message, /dismiss/);
+        return true;
+      },
+    );
+    assert.equal(
+      (await env.taskService.get(task.id)).status,
+      'submitted',
+      '被拒的 reject 同样不许把任务打回重做',
+    );
+
+    // 被拒的动作不算处理：提醒还在，且 dismiss 依旧是它唯一的出路
+    const stillPending = await env.taskService.inboxProjection().pendingForTask(task.id);
+    assert.ok(
+      stillPending.some((item) => item.id === violation.id),
+      '拒了 approve/reject 却把提醒标成已处理，等于换个方式把它弄没了',
+    );
+    await env.taskService.dismissInboxItem({ itemRef: violation.id });
+    const afterDismiss = await env.taskService.inboxProjection().pendingForTask(task.id);
+    assert.ok(!afterDismiss.some((item) => item.id === violation.id));
+    assert.equal(
+      (await env.taskService.get(task.id)).status,
+      'submitted',
+      '划掉提醒之后任务照旧等人放行',
+    );
+  });
+});
+
 /**
  * 下面这一组全部来自 09 号票实现后的对抗性审查（2026-08-02）。每一条都对应一个
  * **审查发现、当场修掉**的缺陷；留在这里是为了它们不能悄悄回来。
