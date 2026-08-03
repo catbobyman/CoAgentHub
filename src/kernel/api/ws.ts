@@ -93,7 +93,7 @@ function rejectUpgrade(socket: Duplex, error: CoagentError): void {
  *   { type: 'unsubscribe', id }
  *   { type: 'ping' }
  * 服务端 → 客户端：
- *   { type: 'subscribed',   id, latestSeq }
+ *   { type: 'subscribed',   id, latestSeq }   // latestSeq 是**这条订阅**能看到的最新 seq
  *   { type: 'event',        subscription, event }
  *   { type: 'unsubscribed', id }
  *   { type: 'pong' }
@@ -222,13 +222,36 @@ export class WsHub {
     }
   }
 
+  /**
+   * 这条订阅**自己**的最新 seq——不是全库的。
+   *
+   * 回执里的 latestSeq 是客户端算"还要补多少"的分母（`latestSeq - deliveredSeq`，
+   * 见 gui/src/store/timeline.ts 的 backfillRemaining）。给全库值的话，带 filter 的
+   * 订阅永远推不到那个数：任务 A 的最后一条事件 seq=400、全库 900，房间顶部就常驻
+   * 一句「正在补收 500 条」，而补收其实早就完成了——一个永不归零的进度条比没有更糟。
+   *
+   * 无过滤器时就是全库最大 seq，一次额外查询都不发。
+   */
+  private async latestSeqFor(filter: SubscriptionFilter): Promise<number> {
+    const filtered =
+      filter.teamId !== undefined ||
+      filter.projectId !== undefined ||
+      filter.taskId !== undefined ||
+      filter.conversationId !== undefined ||
+      filter.agentId !== undefined ||
+      (filter.types !== undefined && filter.types.length > 0);
+    if (!filtered) return this.options.eventLog.latestSeq();
+    const [newest] = await this.options.eventLog.query({ ...filter, order: 'desc', limit: 1 });
+    return newest?.seq ?? 0;
+  }
+
   private async handleSubscribe(
     socket: WebSocket,
     id: string,
     filter: SubscriptionFilter,
     since: number | null,
   ): Promise<void> {
-    const latestSeq = await this.options.eventLog.latestSeq();
+    const latestSeq = await this.latestSeqFor(filter);
     const subscription: Subscription = {
       id,
       filter,

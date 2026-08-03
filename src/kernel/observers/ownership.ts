@@ -4,6 +4,7 @@ import { ACTOR_KERNEL, actorForAgent } from '../events/types.js';
 import type { EventLog } from '../events/event-log.js';
 import type { TaskRecord } from '../tasks/types.js';
 import { OBSERVER_NOTIFICATION_TYPES } from './events.js';
+import { collectAll } from './paging.js';
 
 /**
  * 任务目录所有权观察者（09 号票；SPEC §8.2）。
@@ -44,6 +45,16 @@ const ENTRY_OWNERS: ReadonlyArray<{ entry: string; owner: EntryOwner; why: strin
 export function ownerOfEntry(relativePath: string): EntryOwner {
   const head = relativePath.split(/[\\/]/)[0] ?? '';
   return ENTRY_OWNERS.find((rule) => rule.entry === head)?.owner ?? 'shared';
+}
+
+/** 一组路径的所有权理由，去重后各自成句。没有理由的条目（shared 档）不出声。 */
+function reasonsFor(paths: readonly string[]): string[] {
+  const seen = new Set<string>();
+  for (const rel of paths) {
+    const why = whyOwned(rel);
+    if (why !== '') seen.add(`${why}。`);
+  }
+  return [...seen];
 }
 
 export function whyOwned(relativePath: string): string {
@@ -87,11 +98,12 @@ export function mayWrite(role: ActorRole, owner: EntryOwner): boolean {
 export type DirSnapshot = Map<string, string>;
 
 /**
- * 目录快照：相对路径 → "大小:mtime纳秒"。
+ * 目录快照：相对路径 → "大小:mtime 毫秒"（`stat.mtimeMs`）。
  *
  * 不算内容哈希：任务目录里可能有大交付物，每个回合边界全量哈希一遍太贵。
- * 代价是同大小同时间戳的改写会被漏掉——那需要刻意构造，而这是顾问式警告，
- * 不是安全边界（真要防篡改得靠沙箱，见本文件抬头）。
+ * 代价是同大小、同毫秒时间戳的改写会被漏掉——**毫秒是真实的漏检窗口**
+ * （Windows 上 NTFS 的 mtime 粒度还更粗），别按纳秒去估它。那需要刻意构造，
+ * 而这是顾问式警告，不是安全边界（真要防篡改得靠沙箱，见本文件抬头）。
  */
 export function snapshotDir(root: string): DirSnapshot {
   const snapshot: DirSnapshot = new Map();
@@ -177,6 +189,8 @@ export interface OwnershipObserverOptions {
       delegatedBy?: string;
       statuses?: readonly TaskRecord['status'][];
       limit?: number;
+      /** keyset 游标：观察者一律分页取全，不拿 limit 当"全部"（见 paging.ts） */
+      afterId?: string;
     }): Promise<TaskRecord[]>;
     /**
      * 按 id 取任务。回合结束时必须按**回合开始那批 id** 逐个取，不能重新 list——
@@ -203,11 +217,28 @@ export class TaskDirOwnershipObserver {
   constructor(private readonly options: OwnershipObserverOptions) {}
 
   private async liveTasksOf(agentId: string): Promise<TaskRecord[]> {
+    // 两边都**分页取全**：拿一页当"全部"的话，活任务超过一页的 Agent 会有一批
+    // 任务目录整轮不拍快照、不做越权比对，而且没有任何日志或事件——症状与
+    // "观察者失效"完全一致（红线 2，见 paging.ts）。
     const [assigned, delegated] = await Promise.all([
-      this.options.tasks.list({ assigneeAgentId: agentId, statuses: LIVE_STATUSES, limit: 200 }),
+      collectAll((afterId, limit) =>
+        this.options.tasks.list({
+          assigneeAgentId: agentId,
+          statuses: LIVE_STATUSES,
+          limit,
+          ...(afterId === undefined ? {} : { afterId }),
+        }),
+      ),
       // 也要看它派出去的活：Leader 替 Worker 改 plan.md 正是 SPEC §8.2 点名的越权形态，
       // 而那些任务的 assignee 不是它。
-      this.options.tasks.list({ delegatedBy: actorForAgent(agentId), statuses: LIVE_STATUSES, limit: 200 }),
+      collectAll((afterId, limit) =>
+        this.options.tasks.list({
+          delegatedBy: actorForAgent(agentId),
+          statuses: LIVE_STATUSES,
+          limit,
+          ...(afterId === undefined ? {} : { afterId }),
+        }),
+      ),
     ]);
     const byId = new Map<string, TaskRecord>();
     for (const task of [...assigned, ...delegated]) byId.set(task.id, task);
@@ -302,7 +333,12 @@ export class TaskDirOwnershipObserver {
             message:
               `任务 ${task.id}（${task.title}）里，${roleLabel(role)} ${agentId} ` +
               `在这一回合改了${ownerLabel(owner)}所有的 ${paths.join('、')}。` +
-              (whyOwned(paths[0]!) !== '' ? `${whyOwned(paths[0]!)}。` : ''),
+              // **每条路径的理由都要说全。** 一条事件合并了同一所有者下的多个路径，
+              // 只讲第一条理由的话，`plan.md、progress/、result.md` 一起被改时，
+              // 人只看到"执行计划是 Worker 的协议义务"，而最重的那条
+              //（"派单方替它改结果，验收就成了自问自答"）压根不出现——据此会
+              // 低估这次越权的性质。理由按路径去重，同族路径不重复刷屏。
+              reasonsFor(paths).join(''),
             hint: '写入没有被阻止（SPEC §8.2：约定 + 观察者警告）。要么让它改回去，要么接受这次改动——看过就可以 `coagent inbox dismiss` 划掉。',
             agentId,
             role,

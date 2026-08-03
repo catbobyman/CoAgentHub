@@ -58,6 +58,7 @@ export const zhShell = {
 
   // ApiClient 兜底文案（错误体不是 JSON 时的最后一道）
   'shell.api.httpError': '内核返回 HTTP {status}',
+  'shell.api.timeout': '内核 {seconds} 秒没有把这次请求答完，已放弃等待；确认守护进程还在跑，然后重试。',
 
   // 主视图占位页（B 工作台 = 17 号票、C Inbox 分屏 = 18 号票、资源详情 = 后续波）
   'shell.main.workspacePlaceholder': '工作台视图由 17 号票交付，此处为占位。',

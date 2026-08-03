@@ -51,16 +51,39 @@ export interface CreateApiClientOptions {
   onUnauthorized?: (error: ApiError) => void;
 }
 
+/**
+ * 单次请求上限，与 CLI 侧客户端同一个数（cli/api-client.ts）。
+ *
+ * 没有上限的话，守护进程在响应头之后挂住（连接池耗尽、事件写入卡死）时 fetch
+ * 永不兑现：composer 的 busy、任务控制条的 pending 永远复位不了，按钮一直禁用、
+ * 既不报错也不能重试，只能刷新整页——而刷新会丢掉断线时保留的草稿。
+ */
+const REQUEST_TIMEOUT_MS = 30_000;
+
 export function createApiClient(options: CreateApiClientOptions = {}): ApiClient {
   async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-    const response = await fetch(path, {
-      method,
-      // same-origin 是默认值，仍显式写出：这行就是"凭据处理"的全部——交给浏览器
-      credentials: 'same-origin',
-      ...(body !== undefined
-        ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
-        : {}),
-    });
+    let response: Response;
+    try {
+      response = await fetch(path, {
+        method,
+        // same-origin 是默认值，仍显式写出：这行就是"凭据处理"的全部——交给浏览器
+        credentials: 'same-origin',
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        ...(body !== undefined
+          ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
+          : {}),
+      });
+    } catch (networkError) {
+      // 超时要翻译成一个**能看懂的错误**再抛：直接冒 DOMException 的话，
+      // 组件层的 errorText 只会显示一句 "The operation was aborted"。
+      if (networkError instanceof DOMException && networkError.name === 'TimeoutError') {
+        throw new ApiError(504, {
+          code: 'timeout',
+          message: t('shell.api.timeout', { seconds: Math.round(REQUEST_TIMEOUT_MS / 1000) }),
+        });
+      }
+      throw networkError;
+    }
     const text = await response.text();
     if (response.ok) {
       // 2xx 空响应体（理论上不该出现）按 undefined 返回，调用方类型自担

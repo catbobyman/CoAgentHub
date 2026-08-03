@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { CoagentError } from '../../shared/errors.js';
 import { newId } from '../../shared/ids.js';
 import { ConversationStore } from '../conversations/store.js';
@@ -241,6 +242,29 @@ export class ProjectService {
     );
   }
 
+  /**
+   * plan.md 路径必须是**绝对路径**——写入前当场拒，不留给观察者去读空。
+   *
+   * 观察者读它时走 `path.resolve`，而那是按**守护进程自己的 cwd** 解析的，
+   * 与调用方的工作目录毫无关系。CLI 的 `project create --plan` 在用户 shell 里
+   * 先绝对化过（cli/project-commands.ts），但 `PATCH /api/projects/:ref` 与任何
+   * 非 CLI 客户端（curl、GUI）都没有这道兜底：写 `docs/plan.md` 会写入成功、
+   * 不报任何错，然后内核去别的目录读，readState 恒为 unreadable——strict 项目
+   * 从此拒绝一切派单并报"plan.md 读不出来"，而用户看自己仓库里那个文件明明在。
+   * "设了没生效且不报错"是本项目的红线，所以这里报错。
+   */
+  private static assertAbsolutePlanPath(planPath: string | null | undefined): void {
+    if (planPath === null || planPath === undefined || planPath === '') return;
+    if (path.isAbsolute(planPath)) return;
+    throw new CoagentError(
+      'invalid_request',
+      `plan.md 路径必须是绝对路径，收到的是 "${planPath}"。` +
+        '内核是独立进程，相对路径会按守护进程自己的工作目录去解析，' +
+        '基本一定读不到你想要的那个文件（而且不会报错，只会表现成"计划读不出来"）。',
+      { details: { planPath } },
+    );
+  }
+
   private async doCreateProject(request: CreateProjectRequest): Promise<ProjectRecord> {
     const createdBy = request.createdBy ?? ACTOR_HUMAN;
     const name = request.name.trim();
@@ -249,6 +273,7 @@ export class ProjectService {
     }
     // 前置校验在建任何东西之前：指定了不存在的 Leader 是最常见的失败，
     // 让它在"什么都还没建"的时候失败，就完全不必回滚。
+    ProjectService.assertAbsolutePlanPath(request.planPath);
     const leaderAgentId = await this.resolveLeader(request.leaderAgentId ?? null);
 
     const project = await this.projects.create({
@@ -647,6 +672,9 @@ export class ProjectService {
     actor?: string;
   }): Promise<ProjectRecord> {
     const actor = input.actor ?? ACTOR_HUMAN;
+    // 两个写入点同一条判据（create 那边同款调用）：只堵一处，另一处就是那条
+    // 静默失效的路——而 PATCH 恰恰是非 CLI 客户端唯一的挂 plan.md 的入口。
+    ProjectService.assertAbsolutePlanPath(input.planPath);
     return this.withProjectLock(input.projectId, async () => {
       const project = await this.projects.require(input.projectId);
       const patch = {

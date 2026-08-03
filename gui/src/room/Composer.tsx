@@ -16,8 +16,11 @@ import { errorText } from '../api/error-text.js';
 import {
   composerRequest,
   composerSpec,
+  mentionOptionsOf,
   type ChannelMode,
   type ComposerSend,
+  type MentionOption,
+  type TeamView,
 } from './room-logic.js';
 import styles from './room.module.css';
 
@@ -30,10 +33,6 @@ interface Receipt {
   undelivered?: Array<{ agentId: string; reason: string }>;
 }
 
-interface TeamMemberOption {
-  name: string;
-}
-
 export function Composer(props: { target: RoomTarget; api: ApiClient; disabled: boolean }) {
   const t = useT();
   const { target, api, disabled } = props;
@@ -43,7 +42,7 @@ export function Composer(props: { target: RoomTarget; api: ApiClient; disabled: 
   const [interrupt, setInterrupt] = useState(false);
   const [mode, setMode] = useState<ChannelMode>('publish');
   const [mention, setMention] = useState('');
-  const [members, setMembers] = useState<TeamMemberOption[] | null>(null);
+  const [members, setMembers] = useState<MentionOption[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
@@ -53,9 +52,9 @@ export function Composer(props: { target: RoomTarget; api: ApiClient; disabled: 
     if (target.kind !== 'team') return;
     let cancelled = false;
     void api
-      .get<{ members: TeamMemberOption[] }>(`/api/teams/${encodeURIComponent(target.name)}`)
+      .get<TeamView>(`/api/teams/${encodeURIComponent(target.name)}`)
       .then((team) => {
-        if (!cancelled) setMembers(team.members);
+        if (!cancelled) setMembers(mentionOptionsOf(team));
       })
       .catch((loadError: unknown) => {
         if (!cancelled) setError(errorText(loadError));
@@ -175,6 +174,10 @@ export function Composer(props: { target: RoomTarget; api: ApiClient; disabled: 
               {mode === 'mention' ? (
                 members === null ? (
                   <span className={styles.composerHint}>{t('room.composer.membersLoading')}</span>
+                ) : members.length === 0 ? (
+                  // 一个活实例都没有 = 这一档现在谁也 @ 不到。给空下拉的话，人会以为
+                  // 是自己没选中，而真相是这个团队还没起过成员。
+                  <span className={styles.composerHint}>{t('room.composer.mentionEmpty')}</span>
                 ) : (
                   <label className={styles.checkboxRow}>
                     {t('room.composer.mentionLabel')}
@@ -185,9 +188,11 @@ export function Composer(props: { target: RoomTarget; api: ApiClient; disabled: 
                       onChange={(input) => setMention(input.target.value)}
                     >
                       <option value="" />
-                      {members.map((member) => (
-                        <option key={member.name} value={member.name}>
-                          {member.name}
+                      {members.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.slot === null
+                            ? option.agent
+                            : t('room.composer.mentionOption', { agent: option.agent, slot: option.slot })}
                         </option>
                       ))}
                     </select>

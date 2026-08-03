@@ -46,6 +46,8 @@ export type PlanProblemKind =
   | 'self_dependency'
   /** depends_on 里出现了不像节点 id 的 token（多半是分隔符写法不对） */
   | 'unparsable_dependency'
+  /** 一行里写了不止一个 assigned_to；只有第一个作数，其余的在这里留痕 */
+  | 'duplicate_assignee'
   | 'cycle';
 
 export interface PlanProblem {
@@ -98,6 +100,8 @@ interface SplitLine {
   /** 出现在 depends_on 里、但不是合法节点 id 的 token。留痕用，绝不静默丢弃 */
   droppedDependsOn: string[];
   assignedTo: string | null;
+  /** 同一行里第二次及以后写的 assigned_to。留痕用，理由同上 */
+  droppedAssignedTo: string[];
 }
 
 /**
@@ -115,11 +119,18 @@ function splitFields(body: string): SplitLine {
     marks.push({ key: m[1]!.toLowerCase(), start: m.index, valueStart: m.index + m[0]!.length });
   }
   if (marks.length === 0)
-    return { rest: body, dependsOn: [], droppedDependsOn: [], assignedTo: null };
+    return {
+      rest: body,
+      dependsOn: [],
+      droppedDependsOn: [],
+      assignedTo: null,
+      droppedAssignedTo: [],
+    };
 
   const dependsOn: string[] = [];
   const droppedDependsOn: string[] = [];
   let assignedTo: string | null = null;
+  const droppedAssignedTo: string[] = [];
   marks.forEach((mark, i) => {
     const end = i + 1 < marks.length ? marks[i + 1]!.start : body.length;
     const raw = body.slice(mark.valueStart, end).trim();
@@ -138,10 +149,23 @@ function splitFields(body: string): SplitLine {
     } else if (raw !== '') {
       // 取第一个 token：assigned_to 是单个执行者，写了两个名字也只认第一个，
       // 而不是拼成一个谁也匹配不上的长串。
-      assignedTo = raw.split(DEPENDS_SEPARATOR)[0]!.replace(/^`|`$/g, '') || null;
+      const candidate = raw.split(DEPENDS_SEPARATOR)[0]!.replace(/^`|`$/g, '') || null;
+      // **一行里写了两次 assigned_to：认先出现的那个，后来的留痕。** 与
+      // duplicate_node「认先出现的那个」同一条取舍。原来是后者覆盖前者且不留痕，
+      // 于是复制粘贴出来的 `assigned_to: dev-a … assigned_to: dev-b` 会让 dev-a
+      // 无声消失——人对账时看到节点归 dev-b，与自己写下的第一个名字对不上，
+      // 而 plan.md 原文里两个名字明明都在。
+      if (assignedTo === null) assignedTo = candidate;
+      else if (candidate !== null) droppedAssignedTo.push(candidate);
     }
   });
-  return { rest: body.slice(0, marks[0]!.start), dependsOn, droppedDependsOn, assignedTo };
+  return {
+    rest: body.slice(0, marks[0]!.start),
+    dependsOn,
+    droppedDependsOn,
+    assignedTo,
+    droppedAssignedTo,
+  };
 }
 
 /**
@@ -167,7 +191,12 @@ function extractId(rest: string): { id: string | null; title: string } {
     return { id: candidate, title };
   }
   const head = rest.trimStart();
-  const bare = /^([A-Za-z0-9_][A-Za-z0-9_-]*[A-Za-z0-9_]|[A-Za-z0-9_])(?=\s|$)/.exec(head);
+  // 字符集必须与 {@link ID_PATTERN} 同步（**点号也在里面**）：不同步的话，
+  // `- [ ] api.v2 …` 抽不出 id 整行落进 unparsed，节点在图上不存在，strict 项目
+  // 派这一单会被判"plan.md 里没有节点 api.v2"——而同一个 id 写进反引号又合法。
+  // 同一个名字两种写法两种命运，且错误提示不会提到点号。
+  // 末位仍收紧成字母数字下划线：句末的 `.` / `-` 不该被吞进 id。
+  const bare = /^([A-Za-z0-9_][A-Za-z0-9_.-]*[A-Za-z0-9_]|[A-Za-z0-9_])(?=\s|$)/.exec(head);
   if (bare !== null) {
     const candidate = bare[1]!;
     return { id: candidate, title: head.slice(candidate.length).trim() };
@@ -186,7 +215,9 @@ export function parsePlan(text: string): ParsedPlan {
     if (matched === null) return; // 没有状态标记：这就是"语法外自由发挥"，跳过
     const line = index + 1;
     const mark = MARK_OF_CHAR[matched[1]!]!;
-    const { rest, dependsOn, droppedDependsOn, assignedTo } = splitFields(matched[2] ?? '');
+    const { rest, dependsOn, droppedDependsOn, assignedTo, droppedAssignedTo } = splitFields(
+      matched[2] ?? '',
+    );
     const { id, title } = extractId(rest);
     if (id === null) {
       unparsed.push({ line, text: raw.trim() });
@@ -204,6 +235,17 @@ export function parsePlan(text: string): ParsedPlan {
     }
     seen.set(id, node);
     nodes.push(node);
+    for (const dropped of droppedAssignedTo) {
+      // 不发事件，只进视图的 problems——与 duplicate_node 同款：纯书写问题，
+      // 看一眼 plan.md 就明白，堆进时间流只会把真警告淹掉。
+      problems.push({
+        kind: 'duplicate_assignee',
+        nodeId: id,
+        message:
+          `节点 "${id}" 在第 ${line} 行写了不止一个 assigned_to；` +
+          `只有先出现的 "${assignedTo}" 作数，"${dropped}" 没有生效。`,
+      });
+    }
     for (const dropped of droppedDependsOn) {
       problems.push({
         kind: 'unparsable_dependency',
@@ -233,9 +275,10 @@ export function parsePlan(text: string): ParsedPlan {
     }
   }
 
-  // 兜底：detectCycles 是递归的，超长依赖链（约 6000 层以上）会爆栈。这里不让
-  // RangeError 逃出去——它会一路窜到 delegate_task，表现成一个不是 CoagentError
-  // 的裸崩溃。爆栈本身当成"这份计划我看不了"处理，如实进 problems。
+  // 兜底：detectCycles 现在是**显式栈**实现（见它自己的说明），深链不再爆栈，
+  // 所以这条 try/catch 平时不该被触发。留着它是因为环检测一旦真的抛点什么
+  // （将来改坏、OOM 一类），异常会一路窜到 delegate_task，表现成一个不是
+  // CoagentError 的裸崩溃。抛了就当成"这份计划我看不了"处理，如实进 problems。
   let cycles: string[][];
   try {
     cycles = detectCycles(nodes);
@@ -248,7 +291,7 @@ export function parsePlan(text: string): ParsedPlan {
           kind: 'cycle',
           nodeId: nodes[0]?.id ?? '-',
           message:
-            `依赖链太深，内核算不动环检测（${error instanceof Error ? error.message : String(error)}）。` +
+            `内核算不动这份计划的环检测（${error instanceof Error ? error.message : String(error)}）。` +
             '这份计划的环依赖检查这一轮跳过了。',
         },
       ],

@@ -159,6 +159,9 @@ export const zhRoom = {
   'room.composer.mentionRequired': '请选择要 @ 的成员。',
   'room.composer.textRequired': '消息内容不能为空。',
   'room.composer.membersLoading': '正在加载成员列表…',
+  // @ 的是**活实例**而不是成员位：内核只按 Agent 的 id/名字找人（见 Composer 的说明）
+  'room.composer.mentionOption': '{agent}（成员位 {slot}）',
+  'room.composer.mentionEmpty': '这个团队还没有在跑的成员实例，暂时 @ 不到人；先起一个成员再来。',
   'room.composer.disabledHint': '连接中断：草稿已保留，恢复连接后再发送',
   'room.composer.receiptTitle': '投递回执',
   'room.composer.receiptDelivered': '已送达：{names}',

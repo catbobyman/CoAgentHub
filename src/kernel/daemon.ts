@@ -398,9 +398,23 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       turnObserver: {
         onTurnStart: (agentId) => ownershipObserver.onTurnStart(agentId),
         onTurnEnd: async (agentId) => {
-          await ownershipObserver.onTurnEnd(agentId);
-          // 顺带扫一遍它当 Leader 的项目：plan.md 只可能在它的回合里被重写。
-          await dagObserver.observeProjectsLedBy(agentId);
+          // 两个观察者互不相干，**各自独立跑完**：串成一条 await 链的话，所有权
+          // 观察里的一次抛错（任务目录回合中途被删、权限变了）会让下面那一整轮
+          // DAG 观察不执行——环依赖、坏依赖、漂移警告集体缺席，而现场只有
+          // onError 一行日志，时间流上一点痕迹都没有，症状与"观察者静默失效"
+          // 一模一样。allSettled 之后仍把失败冒出去，让 onError 照样记账。
+          const results = await Promise.allSettled([
+            ownershipObserver.onTurnEnd(agentId),
+            // plan.md 只可能在它当 Leader 的回合里被重写
+            dagObserver.observeProjectsLedBy(agentId),
+          ]);
+          const failures = results.filter(
+            (result): result is PromiseRejectedResult => result.status === 'rejected',
+          );
+          // 第一条冒出去，由监督者的 onError 记账；其余的在这里各记一行——
+          // 不记的话，第二个观察者的失败连一行日志都不会有。
+          for (const failure of failures.slice(1)) logger.error('回合边界观察者出错', failure.reason);
+          if (failures.length > 0) throw failures[0]!.reason;
         },
         forgetTurn: (agentId) => ownershipObserver.forget(agentId),
       },

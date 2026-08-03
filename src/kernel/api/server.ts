@@ -175,6 +175,26 @@ const wrap =
   };
 
 /**
+ * 这次请求是不是"替用户先抓一下"（预取 / 预载 / 取图标），而不是真人的一次导航。
+ *
+ * 只用于 GET /auth 那条**一次性** ticket：判错方向要选保守的那边——把预取当真人
+ * 的代价是用户手上的 URL 被提前烧掉，把真人当预取的代价是他点了没反应。
+ * 所以只认请求**自己声明**的形态，不猜 User-Agent。
+ */
+function isPrefetch(req: Request): boolean {
+  const header = (name: string): string =>
+    (typeof req.headers[name] === 'string' ? (req.headers[name] as string) : '').toLowerCase();
+  const purpose = `${header('sec-purpose')} ${header('purpose')} ${header('x-purpose')} ${header('x-moz')}`;
+  if (purpose.includes('prefetch') || purpose.includes('preview') || purpose.includes('prerender')) {
+    return true;
+  }
+  // 浏览器给真人导航发的是 document；图标、脚本、预连接探测发别的值。
+  // 完全不发这个头的客户端（curl、老浏览器）不算预取。
+  const dest = header('sec-fetch-dest');
+  return dest !== '' && dest !== 'document';
+}
+
+/**
  * 内核 HTTP/WS API。
  *
  * 这是 GUI 与 CLI 共用的唯一入口（SPEC §13：与 GUI 共享同一套 Kernel API）——
@@ -273,6 +293,16 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
     '/auth',
     wrap((req, res) => {
       const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
+      // **不是人点开的那一次，就不核销。** ticket 一次性，而 `coagent gui` 把 URL
+      // 打印到终端之后，终端/IDE/聊天工具的链接预览、浏览器的预取都会先替用户抓一次
+      // ——抓完 ticket 就没了，用户自己点开反而得到 401「已用过」，而他确实是第一次点。
+      // 判据取请求自己的声明：Sec-Purpose/Purpose/X-Moz 说自己是预取，或 Sec-Fetch-Dest
+      // 说目标不是一篇文档（图标、脚本、预连接探测）。什么都不声明的客户端（curl）
+      // 照常核销——宁可放过不声明的抓取，也不能把真人的点击判成预取。
+      if (isPrefetch(req)) {
+        res.status(204).end();
+        return;
+      }
       if (ticket === '' || !guiTickets.redeem(ticket)) {
         throw new CoagentError(
           'unauthorized',

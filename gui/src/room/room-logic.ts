@@ -140,6 +140,58 @@ export function composerRequest(send: ComposerSend): ApiRequestPlan {
 }
 
 // ---------------------------------------------------------------------------
+// @成员 的候选（26 号票的 mention 档）
+// ---------------------------------------------------------------------------
+
+/** 团队详情里的活实例投影（team-routes.ts agentView 的子集）。 */
+export interface TeamInstance {
+  id: string;
+  name: string;
+}
+
+/** `GET /api/teams/:name` 里 composer 用得着的那部分。 */
+export interface TeamView {
+  members: Array<{
+    /** **成员位**的名字（团队资产里的槽位），不是 Agent 的名字 */
+    name: string;
+    instances?: TeamInstance[];
+  }>;
+  /** 对不上任何成员位、但确实挂在这个团队下的 Agent——它们同样 @ 得到 */
+  unmatchedInstances?: TeamInstance[];
+}
+
+/** @ 下拉的一个候选：value 是发给内核的 mention，其余字段供渲染文案。 */
+export interface MentionOption {
+  value: string;
+  agent: string;
+  /** 它占的成员位；对不上成员位的实例为 null */
+  slot: string | null;
+}
+
+/**
+ * 候选只能是**活实例**，不能是成员位。
+ *
+ * 内核按 `agent.id === mention || agent.name === mention` 在这个团队的活 Agent 里
+ * 找人（teams/service.ts），而成员位 `dev` 实例化出来的 Agent 叫 `frontend-dev`——
+ * 两个命名空间。拿成员位名去 @，内核一个人也找不到，消息只落库、回执里是
+ * undelivered，26 号票的 @成员 唤醒档在 GUI 上就成了一个恒不生效的按钮。
+ *
+ * value 取 agent.id 而不是名字：名字可改，id 不会。
+ */
+export function mentionOptionsOf(team: TeamView): MentionOption[] {
+  const options: MentionOption[] = [];
+  for (const member of team.members) {
+    for (const instance of member.instances ?? []) {
+      options.push({ value: instance.id, agent: instance.name, slot: member.name });
+    }
+  }
+  for (const instance of team.unmatchedInstances ?? []) {
+    options.push({ value: instance.id, agent: instance.name, slot: null });
+  }
+  return options;
+}
+
+// ---------------------------------------------------------------------------
 // TaskMetaBar 介入动作 → 端点（design/16-api-surface.md §1.4 / §1.6）
 // ---------------------------------------------------------------------------
 

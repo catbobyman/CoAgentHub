@@ -306,6 +306,13 @@ export class AgentSupervisor {
    * 若共用一把锁，进程启动期间到达的事件会把锁死锁住。
    */
   private readonly eventChains = new Map<string, Promise<unknown>>();
+  /**
+   * per-Agent 的回合边界串行链（见 {@link notifyTurnBoundary}）。
+   *
+   * 与 {@link eventChains} 分开：观察者的钩子会读一整棵任务目录，排进事件链
+   * 就等于让每条 CLI 输出的后处理都排在一次全目录扫描后面。
+   */
+  private readonly turnBoundaryChains = new Map<string, Promise<unknown>>();
   private shuttingDown = false;
   /** 客户端幂等（SPEC §10：全员幂等）。实现见 kernel/events/idempotency.ts。 */
   private readonly idempotency: IdempotencyGuard;
@@ -359,11 +366,32 @@ export class AgentSupervisor {
    * 刻意不 await、不进 per-Agent 锁：观察者要读文件系统、查数据库，而这两个钩子
    * 分别挂在"消息刚写向 CLI"与"事件链处理 turn_end"两条热路径上。同步等它的话，
    * 一个慢磁盘就能拖慢每一个回合；进锁的话，onTurnEnded 那段注释里说的死锁会回来。
+   *
+   * **但同一个 Agent 的边界通知必须串起来。** onTurnStart 要跑两条 DB 查询加一串
+   * readdirSync/statSync；回合极短时（CLI 立刻报错退出、假 CLI 秒回、人当场打断）
+   * onTurnEnd 会先跑完：它 `opened.get(agentId)` 拿到 undefined，直接返回空清单——
+   * 这一回合的越权写一条都不查，随后迟到的 onTurnStart 再把基线写进表里，留到下一个
+   * 回合去误伤。串行化不改变"不阻塞回合"这一点：链本身仍然是后台任务。
    */
-  private notifyTurnBoundary(phase: 'start' | 'end', agentId: string): void {
+  private notifyTurnBoundary(phase: 'start' | 'end' | 'forget', agentId: string): void {
     const observer = this.options.turnObserver;
     if (observer === undefined) return;
-    this.track(phase === 'start' ? observer.onTurnStart(agentId) : observer.onTurnEnd(agentId));
+    const previous = this.turnBoundaryChains.get(agentId) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      if (phase === 'start') return observer.onTurnStart(agentId);
+      if (phase === 'end') {
+        await observer.onTurnEnd(agentId);
+        return;
+      }
+      observer.forgetTurn?.(agentId);
+    });
+    // 链上一环失败不能截断后面的：吞掉异常的是这条"接着排"的引用，
+    // track() 那份仍然会把它报进 onError。
+    this.turnBoundaryChains.set(
+      agentId,
+      next.catch(() => undefined),
+    );
+    this.track(next);
   }
 
   private track(promise: Promise<unknown>): void {
@@ -2253,7 +2281,9 @@ export class AgentSupervisor {
         // 09 号票：这一回合**没有可信的结束时刻**（CLI 静默了才被回收），所以不做
         // 快照对比——硬比会把回收之后别人写的东西记到它头上。但基线必须丢掉，
         // 否则它一直留到这个 Agent 下次起回合；再也不起回合的就是永久驻留。
-        this.options.turnObserver?.forgetTurn?.(agentId);
+        // 走同一条串行链：直接调的话，一次还没跑完的 onTurnStart 会在"丢基线"
+        // **之后**才把基线写进去，于是要丢的那份反而留了下来。
+        this.notifyTurnBoundary('forget', agentId);
         // 看门狗按"回合已结束"处理 = 这个池位也不再有人占着，还位并冲等位者
         this.releasePoolTurn(agent.vendor);
         await this.flushPending(agentId, null, 'queued');

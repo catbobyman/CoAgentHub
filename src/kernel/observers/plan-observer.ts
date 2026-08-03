@@ -9,6 +9,7 @@ import type { ProjectRecord } from '../projects/types.js';
 import type { TaskRecord } from '../tasks/types.js';
 import type { TaskStatus } from '../tasks/state-machine.js';
 import { OBSERVER_EVENT_TYPES } from './events.js';
+import { collectAll } from './paging.js';
 import {
   type ParsedPlan,
   type PlanNode,
@@ -78,11 +79,12 @@ export interface ProjectDagView {
 
 export interface PlanObserverProjectPort {
   resolve(ref: string): Promise<ProjectRecord>;
-  list(filter: { leaderAgentId?: string; limit?: number }): Promise<ProjectRecord[]>;
+  /** `afterId` 是 keyset 游标：观察者一律分页取全，不拿 limit 当"全部"（见 paging.ts） */
+  list(filter: { leaderAgentId?: string; limit?: number; afterId?: string }): Promise<ProjectRecord[]>;
 }
 
 export interface PlanObserverTaskPort {
-  list(filter: { projectId?: string; limit?: number }): Promise<TaskRecord[]>;
+  list(filter: { projectId?: string; limit?: number; afterId?: string }): Promise<TaskRecord[]>;
 }
 
 export interface PlanObserverOptions {
@@ -152,7 +154,15 @@ export class ProjectDagObserver {
     if (text === null) return { ...base, readState: 'unreadable', readError: error };
 
     const parsed = parsePlan(text);
-    const tasks = await this.options.tasks.list({ projectId: project.id, limit: 1000 });
+    // 分页取全，不用 limit 当"全部"：截断的话 byNode 对账与 orphanTasks 都会不完整，
+    // 图上节点显示"未派单"而实际已有任务，且没有任何日志（红线 2，见 paging.ts）。
+    const tasks = await collectAll((afterId, limit) =>
+      this.options.tasks.list({
+        projectId: project.id,
+        limit,
+        ...(afterId === undefined ? {} : { afterId }),
+      }),
+    );
     const byNode = new Map<string, TaskRecord>();
     for (const task of tasks) {
       if (task.planNodeId === null) continue;
@@ -225,7 +235,6 @@ export class ProjectDagObserver {
 
     const previousHash = this.lastHash.get(project.id) ?? null;
     if (previousHash !== view.hash) {
-      this.lastHash.set(project.id, view.hash);
       await this.options.events.append({
         type: OBSERVER_EVENT_TYPES.planParsed,
         actor: ACTOR_KERNEL,
@@ -237,6 +246,11 @@ export class ProjectDagObserver {
           previousHash,
         },
       });
+      // **哈希在事件落库之后才推进。** 先推的话，append 抛一次（数据库瞬时错误，
+      // 异常经 track 进 onError）之后每一轮都比出 previousHash === view.hash，
+      // 这次变更的 planParsed 事件再也不会补发；而 GUI 正是靠这条事件决定何时
+      // 重拉 DAG（events.ts 写明的用途），项目图会一直停在旧版本直到内核重启。
+      this.lastHash.set(project.id, view.hash);
     }
 
     const fresh = new Set<string>();
@@ -419,8 +433,15 @@ export class ProjectDagObserver {
   async observeProjectsLedBy(agentId: string): Promise<void> {
     // 用 store 自己的 leaderAgentId 过滤，不是捞一批回来再在 JS 里挑：后者在
     // 项目数超过 limit 时会按 id 截断，而被截掉的那些**静默不再被观察**——
-    // 观察者失效无症状，正是本票最想避免的形态。
-    const projects = await this.options.projects.list({ leaderAgentId: agentId, limit: 500 });
+    // 观察者失效无症状，正是本票最想避免的形态。同理这里也分页取全：
+    // 一个带 limit 的列表照样会截断，只是门槛高一点（红线 2）。
+    const projects = await collectAll((afterId, limit) =>
+      this.options.projects.list({
+        leaderAgentId: agentId,
+        limit,
+        ...(afterId === undefined ? {} : { afterId }),
+      }),
+    );
     for (const project of projects) {
       if (project.planPath === null) continue;
       await this.observe(project);

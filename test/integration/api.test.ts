@@ -250,6 +250,20 @@ describe('WebSocket：实时订阅', () => {
     socket.close();
   });
 
+  it('过滤订阅的 latestSeq 是它自己能看到的最新 seq，不是全库值（否则补收进度永不归零）', async () => {
+    const mine = await json(postEvent({ type: 'mine', taskId: 'tsk_1' }));
+    // 别处又发生了一堆事——全库 seq 被推得很高，但这条订阅一条都收不到
+    for (let i = 0; i < 3; i += 1) await postEvent({ type: 'noise', taskId: 'tsk_2' });
+    const globalLatest = (await json(authFetch(`${base}/api/status`))).events.latestSeq;
+    assert.ok(globalLatest > mine.seq, '前置：全库 seq 必须已经越过这条订阅的最后一条事件');
+
+    const { socket, messages } = await connectAndSubscribe({ taskId: 'tsk_1' }, 0);
+    // 客户端拿 latestSeq - deliveredSeq 当"还要补多少"：给全库值的话，这条订阅的
+    // deliveredSeq 最多推到 mine.seq，差值恒为正，房间顶部就常驻一句「正在补收 N 条」。
+    assert.equal(messages[0].latestSeq, mine.seq);
+    socket.close();
+  });
+
   it('多个订阅共存于一条连接，各自独立过滤', async () => {
     const { socket, messages, waitFor } = await connectAndSubscribe({ taskId: 'tsk_1' });
     socket.send(JSON.stringify({ type: 'subscribe', id: 'sub2', filter: { taskId: 'tsk_2' } }));

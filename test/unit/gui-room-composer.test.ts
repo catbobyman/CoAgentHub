@@ -8,6 +8,7 @@ import {
   roomFilter,
   roomOpenInput,
   roomSubscriptionId,
+  mentionOptionsOf,
   type ComposerSend,
   type ComposerSpec,
   type ApiRequestPlan,
@@ -118,5 +119,30 @@ describe('GUI 房间 composer（target × 档位判决表）', () => {
       filter: { taskId: 'tsk_1' },
       since: 0,
     });
+  });
+
+  it('@ 候选来自**活实例**而不是成员位——内核只按 agent.id/name 找人', () => {
+    // GET /api/teams/:name 的真实形状：members[].name 是团队资产里的成员位，
+    // 实例化出来的 Agent 另有 id 与名字（约定是 <团队>-<成员位>）。
+    const options = mentionOptionsOf({
+      members: [
+        { name: 'lead', instances: [] },
+        { name: 'dev', instances: [{ id: 'agt_1', name: 'frontend-dev' }] },
+      ],
+      unmatchedInstances: [{ id: 'agt_9', name: '临时工' }],
+    });
+
+    // 成员位 dev 本身绝不能出现在 value 里：拿它去 @，内核一个人也找不到，
+    // 消息只落库不唤醒（teams/service.ts 按 agent.id === mention || agent.name === mention 找）。
+    assert.deepEqual(
+      options.map((option) => option.value),
+      ['agt_1', 'agt_9'],
+    );
+    assert.deepEqual(options[0], { value: 'agt_1', agent: 'frontend-dev', slot: 'dev' });
+    // 没起实例的成员位不进候选：给一个点了必然未投递的选项，比不给更糟
+    assert.equal(
+      options.some((option) => option.slot === 'lead'),
+      false,
+    );
   });
 });

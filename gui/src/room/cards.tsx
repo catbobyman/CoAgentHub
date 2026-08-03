@@ -635,14 +635,25 @@ export function EventCard(props: {
   }
 
   // ---- generic：按域兜底。notification 族有 title/detail 就按通知形态展示 ----
+  //
+  // `payload.message` 必须在兜底链里，与内核收件箱投影同款（inbox/projection.ts:66-67）：
+  // 09 号票全部观察者事件（环依赖、坏依赖、越权写）的人类文案都放在 message 里，
+  // 不认它的话，一条"Leader 改了 Worker 的 result.md"在时间流上只剩一行标题，
+  // 到底改了什么、为什么要紧整段消失。hint 同理——它讲的是"那该怎么办"。
+  const message = str(payload['message']);
   const genericTitle = str(payload['title']);
-  const genericDetail = str(payload['detail']);
+  const genericDetail = str(payload['detail']) ?? message;
   const summary = str(payload['summary']);
+  const hint = str(payload['hint']);
   return (
     <CardFrame event={event} tone={GENERIC_TONE[event.type] ?? 'neutral'} title={genericTitle ?? event.type}>
       {genericDetail !== undefined ? <p className={styles.detailLine}>{genericDetail}</p> : null}
       {summary !== undefined ? <p className={styles.detailLine}>{summary}</p> : null}
-      {genericTitle === undefined && genericDetail === undefined && summary === undefined ? (
+      {hint !== undefined ? <p className={styles.detailLine}>{hint}</p> : null}
+      {genericTitle === undefined &&
+      genericDetail === undefined &&
+      summary === undefined &&
+      hint === undefined ? (
         <PayloadPre payload={payload} />
       ) : null}
     </CardFrame>

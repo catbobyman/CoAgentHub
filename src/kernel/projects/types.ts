@@ -30,6 +30,13 @@ export interface ListProjectsFilter {
   status?: ProjectStatus;
   leaderAgentId?: string;
   limit?: number;
+  /**
+   * keyset 游标：只取 id 排在它后面的（列表恒按 id 降序，所以是"更小的 id"）。
+   *
+   * 给需要**遍历全部**项目的调用方用（观察者一族，见 observers/paging.ts）：
+   * 拿带 limit 的一页当"全部"会静默截断，而截掉的那些从此不再被观察。
+   */
+  afterId?: string;
 }
 
 /**

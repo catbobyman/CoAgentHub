@@ -167,6 +167,8 @@ export class ProjectStore {
     if (filter.status !== undefined) where.push(`status = ${bind(filter.status)}`);
     if (filter.leaderAgentId !== undefined)
       where.push(`leader_agent_id = ${bind(filter.leaderAgentId)}`);
+    // keyset 游标：列表恒按 id 降序，接着上一页的最后一行往下取，不重复也不漏。
+    if (filter.afterId !== undefined) where.push(`id < ${bind(filter.afterId)}`);
 
     const limit = Math.min(Math.max(1, filter.limit ?? 200), 1000);
     const { rows } = await this.db.query<ProjectRow>(

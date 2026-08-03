@@ -20,7 +20,9 @@ import type { KernelEvent } from '../../../src/kernel/events/types.js';
  * - `since` 是**排他游标**（schemas.ts:180）：重连时以 `since = deliveredSeq`
  *   重订，seq 等于它的那条不会重来，重叠补投靠去重收敛，无缺口。
  * - subscribe 回执带 `latestSeq`：`latestSeq - deliveredSeq` 就是
- *   "正在补收 N 条"，追平后清零（{@link backfillRemaining}）。
+ *   "正在补收 N 条"，追平后清零（{@link backfillRemaining}）。服务端给的是
+ *   **这条订阅自己**的最新 seq（ws.ts latestSeqFor），不是全库值——否则带
+ *   filter 的订阅（房间、检查器）追不平那个数，进度条永不归零。
  *
  * ## 两条红线
  *
@@ -245,6 +247,9 @@ export function resubscribeMessage(state: TimelineState, id: string): SubscribeM
 /**
  * "正在补收 N 条"的 N。追平（或超过，实时事件已越过订阅时刻的 latestSeq）后为 0；
  * 回执未到时也是 0——不知道要补多少就不许瞎报数字。
+ *
+ * 这个减法只有在 `latestSeq` 是**本订阅**的最新 seq 时才会归零（服务端契约见
+ * ws.ts latestSeqFor）：拿全库 seq 去减一条过滤订阅的游标，差值恒为正。
  */
 export function backfillRemaining(state: TimelineState, id: string): number {
   const sub = state.subscriptions[id];
