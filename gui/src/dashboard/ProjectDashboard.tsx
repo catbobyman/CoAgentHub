@@ -25,6 +25,8 @@ import {
   asAgentState,
   asProjectStatus,
   eventCount,
+  CHANNEL_ACTIVITY_TYPES,
+  channelActivityVersion,
   groupAgentsByTeam,
   isAgentsRefreshEvent,
   isDagRefreshEvent,
@@ -201,8 +203,10 @@ function ProjectCockpit(props: {
   const agentsVersion = eventCount(events, isAgentsRefreshEvent);
   const inboxVersion = eventCount(events, isInboxRefreshEvent);
   const quotaVersion = eventCount(quotaEvents, isQuotaRefreshEvent);
-  // 活动区判据只有这一份：总览的「最近活动」与「活动」标签页共用
+  // 总览「最近活动」= 这个项目最近发生了什么（全部事件）
   const activityVersion = projectActivityVersion(events);
+  // 「活动」标签页 = 团队频道投影（SPEC §12.2），只有频道消息到达才重拉
+  const channelVersion = channelActivityVersion(events);
 
   const detail = useApiGet<ProjectDetailResponse>(
     api,
@@ -409,15 +413,17 @@ function ProjectCockpit(props: {
         </section>
       ) : null}
 
-      {/* ---- 活动（事件按 project_id 投影） ---- */}
+      {/* ---- 活动 = 团队频道按 project_id 投影（SPEC §12.2 原文；2026-08-03 用户
+             拍板收窄：此前打的是全部事件流，人话被 task.status.changed 一类淹没） ---- */}
       {tab === 'activity' ? (
         <ProjectActivityList
           projectId={projectId}
           api={api}
-          version={activityVersion}
+          version={channelVersion}
           limit={ACTIVITY_LIMIT}
           titleKey="dashboard.activity.title"
           emptyKey="dashboard.activity.empty"
+          types={CHANNEL_ACTIVITY_TYPES}
           showSourceNote
         />
       ) : null}
@@ -488,14 +494,17 @@ function ProjectActivityList(props: {
   limit: number;
   titleKey: MessageKey;
   emptyKey: MessageKey;
-  /** 活动标签页显示"事件按 project_id 投影"的来源说明；总览里不占篇幅 */
+  /** 活动标签页显示来源说明；总览里不占篇幅 */
   showSourceNote?: boolean;
+  /** 给了就按类型过滤（活动标签页 = 团队频道投影）；不给是全部事件 */
+  types?: readonly string[];
   wide?: boolean;
 }) {
   const t = useT();
+  const typeFilter = props.types === undefined ? '' : `&types=${encodeURIComponent(props.types.join(','))}`;
   const list = useApiGet<{ projectId: string; events: KernelEvent[]; count: number }>(
     props.api,
-    `/api/projects/${encodeURIComponent(props.projectId)}/events?order=desc&limit=${props.limit}`,
+    `/api/projects/${encodeURIComponent(props.projectId)}/events?order=desc&limit=${props.limit}${typeFilter}`,
     props.version,
   );
   const events = list.data?.events ?? null;

@@ -130,9 +130,9 @@ export const zhDashboard = {
   'dashboard.dag.orphans.item': '{taskId}（原节点 {node}）',
 
   // ---- 活动标签页（团队频道按 project_id 投影） ----
-  'dashboard.activity.title': '项目活动',
-  'dashboard.activity.note': '事件按 project_id 投影，与团队频道/任务线程同源。',
-  'dashboard.activity.empty': '暂无活动',
+  'dashboard.activity.title': '项目频道',
+  'dashboard.activity.note': '团队频道按 project_id 投影：人与 Agent 在这个项目上说过的话。完整事件流见总览的「最近活动」。',
+  'dashboard.activity.empty': '这个项目的团队频道还没有消息',
   'dashboard.activity.limitNote': '仅显示最近 {count} 条',
 
   // ---- Agents 资源库与详情页 ----

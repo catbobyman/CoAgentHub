@@ -96,11 +96,16 @@ test('工作台聚合 → 项目驾驶舱五标签 → plan.md 重写后执行�
   // GUI 订阅 observer.plan.parsed 后重拉 /dag：新节点无刷新出现
   await expect(page.getByText('node-c', { exact: true })).toBeVisible({ timeout: 30_000 });
 
-  // ---- 活动标签 = 事件按 project_id 投影 ----
-  await page.getByRole('tab', { name: '活动' }).click();
-  await expect(page.getByRole('heading', { name: '项目活动' })).toBeVisible();
-  // 建项目一定落了 project.lifecycle.created，投影里应有事件行
+  // ---- 总览的「最近活动」= 全部事件按 project_id 投影：建项目一定落了这条 ----
   await expect(page.getByText('project.lifecycle.created')).toBeVisible();
+
+  // ---- 活动标签 = 团队频道按 project_id 投影（SPEC §12.2）----
+  // 收窄后它只收 team.channel.message：本场景没有频道消息，应当是空态而不是
+  // 满屏事件流水。这条断言正是收窄前后的分水岭（收窄前这里会有一堆内核事件）
+  await page.getByRole('tab', { name: '活动' }).click();
+  await expect(page.getByRole('heading', { name: '项目频道' })).toBeVisible();
+  await expect(page.getByText('这个项目的团队频道还没有消息')).toBeVisible();
+  await expect(page.getByText('project.lifecycle.created')).toBeHidden();
 
   // ---- 全程零刷新 ----
   const marker = await page.evaluate(

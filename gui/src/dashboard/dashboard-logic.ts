@@ -19,6 +19,8 @@ import {
 } from '../../../src/kernel/projects/state-machine.js';
 import { AGENT_STATES, type AgentState } from '../../../src/kernel/agents/types.js';
 import { PLAN_NODE_MARKS, type PlanNodeMark } from '../../../src/kernel/observers/plan.js';
+// teams/events：零 import 的常量表，浏览器安全
+import { TEAM_EVENT_TYPES } from '../../../src/kernel/teams/events.js';
 import { domainOf } from '../store/event-shapes.js';
 import type { TaskStatusTone } from '../store/task-status.js';
 import type { TimelineFilter } from '../store/timeline.js';
@@ -111,6 +113,24 @@ export function isProjectDetailRefreshEvent(type: string): boolean {
  */
 export function projectActivityVersion(events: readonly { type: string }[]): number {
   return events.length;
+}
+
+/**
+ * 「活动」标签页的类型过滤：**团队频道按 project_id 的投影**（SPEC §12.2 原文）。
+ *
+ * 与总览的「最近活动」刻意不同源：那里要的是"这个项目最近发生了什么"（全部
+ * 事件），这里要的是"人和 Agent 在这个项目上说过什么"（频道对话）。把频道消息
+ * 混在几十条 task.status.changed / agent.tool.invoked 里，等于没有频道视图。
+ */
+export const CHANNEL_ACTIVITY_TYPES: readonly string[] = [TEAM_EVENT_TYPES.channelMessage];
+
+export function isChannelActivityEvent(type: string): boolean {
+  return CHANNEL_ACTIVITY_TYPES.includes(type);
+}
+
+/** 「活动」标签页的刷新版本号：只有频道消息到达才重拉。 */
+export function channelActivityVersion(events: readonly { type: string }[]): number {
+  return refreshVersion(events, isChannelActivityEvent);
 }
 
 /** 项目 Agents 区重拉判据（生命周期与进程事件；高频的 message/tool 流不触发）。 */

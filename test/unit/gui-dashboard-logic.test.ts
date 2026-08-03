@@ -25,6 +25,9 @@ import {
   groupAgentsByTeam,
   isAgentsRefreshEvent,
   isDagRefreshEvent,
+  CHANNEL_ACTIVITY_TYPES,
+  channelActivityVersion,
+  isChannelActivityEvent,
   isDecisionNotification,
   isInboxRefreshEvent,
   isLimitReached,
@@ -200,6 +203,32 @@ describe('项目活动区刷新判据', () => {
     }
     // 但它们必须让活动版本号前进（否则活动区陈旧）
     assert.ok(projectActivityVersion(ONLY_ACTIVITY_EVENTS) > 0);
+  });
+
+  it('「活动」标签页只认团队频道消息——它是频道投影，不是事件流水（SPEC §12.2）', () => {
+    assert.deepEqual(CHANNEL_ACTIVITY_TYPES, ['team.channel.message']);
+    assert.equal(isChannelActivityEvent('team.channel.message'), true);
+    for (const type of [
+      'task.status.changed',
+      'agent.tool.invoked',
+      'observer.plan.parsed',
+      'project.lifecycle.created',
+      'team.member.added',
+    ]) {
+      assert.equal(isChannelActivityEvent(type), false, type);
+    }
+  });
+
+  it('两个活动判据分工明确：频道版本号只被频道消息推动，总览版本号被全部事件推动', () => {
+    const mixed = [
+      { type: 'task.status.changed' },
+      { type: 'team.channel.message' },
+      { type: 'observer.plan.parsed' },
+    ];
+    assert.equal(channelActivityVersion(mixed), 1);
+    assert.equal(projectActivityVersion(mixed), 3);
+    // 一条频道消息都没有时，频道区不该被别的事件反复重拉
+    assert.equal(channelActivityVersion(ONLY_ACTIVITY_EVENTS.filter((e) => e.type !== 'team.channel.message')), 0);
   });
 });
 
