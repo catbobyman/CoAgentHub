@@ -1,0 +1,422 @@
+/*
+ * B 形态样式：工作台 / 项目驾驶舱 / DAG / 资源页。
+ * 颜色/圆角/阴影一律引用语义令牌（--cah-*），无裸值（gui-conventions 执法）。
+ */
+
+.page {
+  height: 100%;
+  overflow-y: auto;
+  padding: 18px 22px 28px;
+  color: var(--cah-text);
+  font-size: 13px;
+}
+
+.pageHeader {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.pageTitle {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.pageSubtitle {
+  margin: 0 0 12px;
+  color: var(--cah-text-muted);
+  font-size: 12px;
+}
+
+/* ---- 分区网格 ---- */
+
+.sections {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  align-items: start;
+}
+
+.section {
+  background: var(--cah-surface-raised);
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-lg);
+  padding: 12px 14px;
+}
+
+.sectionWide {
+  grid-column: 1 / -1;
+}
+
+.sectionTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cah-text-muted);
+}
+
+.count {
+  margin-left: auto;
+  color: var(--cah-text-faint);
+  font-weight: 400;
+  font-size: 12px;
+}
+
+.loading {
+  color: var(--cah-text-faint);
+  font-size: 12px;
+  margin: 0;
+}
+
+.empty {
+  color: var(--cah-text-faint);
+  font-size: 12px;
+  margin: 0;
+}
+
+.error {
+  margin: 4px 0;
+  padding: 6px 8px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-danger-soft);
+  color: var(--cah-danger);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.note {
+  margin: 8px 0 0;
+  color: var(--cah-text-faint);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: var(--cah-text-faint);
+  overflow-wrap: anywhere;
+}
+
+/* ---- 徽章与筹码 ---- */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: var(--cah-radius-pill);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text-muted);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.badgeAccent {
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+}
+
+.badgeOk {
+  background: var(--cah-ok-soft);
+  color: var(--cah-ok);
+}
+
+.badgeWarn {
+  background: var(--cah-warn-soft);
+  color: var(--cah-warn);
+}
+
+.badgeDanger {
+  background: var(--cah-danger-soft);
+  color: var(--cah-danger);
+}
+
+.chipRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: var(--cah-radius-pill);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text-muted);
+  font-size: 11px;
+}
+
+.chipCount {
+  font-weight: 650;
+  color: var(--cah-text);
+}
+
+/* ---- 通用列表行 ---- */
+
+.list {
+  display: grid;
+  gap: 6px;
+}
+
+.row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-soft);
+}
+
+.rowButton {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rowButton:hover {
+  background: var(--cah-surface-hover);
+}
+
+.rowMain {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.rowMeta {
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.rowTime {
+  margin-left: auto;
+  color: var(--cah-text-faint);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.rowDetail {
+  width: 100%;
+  margin: 0;
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.rowHint {
+  width: 100%;
+  margin: 0;
+  color: var(--cah-text-faint);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.rowWarn {
+  width: 100%;
+  margin: 0;
+  color: var(--cah-warn);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.rowDanger {
+  width: 100%;
+  margin: 0;
+  color: var(--cah-danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.inlineButton {
+  border: 0;
+  padding: 2px 8px;
+  border-radius: var(--cah-radius-pill);
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.inlineButton:hover {
+  filter: brightness(0.96);
+}
+
+/* ---- 明细 dt/dd ---- */
+
+.detailList {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+}
+
+.detailRow {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.detailRow dt {
+  color: var(--cah-text-muted);
+  flex-shrink: 0;
+}
+
+.detailRow dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* ---- 项目驾驶舱标签页 ---- */
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin: 10px 0 14px;
+  border-bottom: 1px solid var(--cah-line);
+}
+
+.tab {
+  border: 0;
+  background: none;
+  padding: 6px 12px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--cah-text-muted);
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+
+.tab:hover {
+  color: var(--cah-text);
+}
+
+.tabActive {
+  color: var(--cah-text);
+  font-weight: 600;
+  border-bottom-color: var(--cah-emphasis);
+}
+
+.goalText {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-soft);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ---- DAG ---- */
+
+.dagBoard {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  padding-bottom: 6px;
+  align-items: flex-start;
+}
+
+.dagLayer {
+  display: grid;
+  gap: 8px;
+  min-width: 200px;
+  flex-shrink: 0;
+}
+
+.dagNode {
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-soft);
+  padding: 8px 10px;
+  display: grid;
+  gap: 4px;
+}
+
+.dagNodeDrift {
+  border-color: var(--cah-warn);
+}
+
+.dagNodeHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dagNodeId {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-weight: 650;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.dagNodeTitle {
+  margin: 0;
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.dagLine {
+  margin: 0;
+  color: var(--cah-text-faint);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.dagWarn {
+  margin: 0;
+  color: var(--cah-warn);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.dagTaskButton {
+  border: 0;
+  padding: 1px 8px;
+  border-radius: var(--cah-radius-pill);
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+  background: var(--cah-surface-input);
+  color: var(--cah-text);
+}
+
+.dagTaskButton:hover {
+  background: var(--cah-surface-hover);
+}
+
+.dagBlock {
+  margin-top: 10px;
+}
+
+.dagBlockTitle {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cah-warn);
+}

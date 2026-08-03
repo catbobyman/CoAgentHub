@@ -24,7 +24,7 @@ test.afterAll(async () => {
 
 test('CLI 建任务 → 旁听派单执行 → GUI 两步验收，全程无刷新', async ({ page }) => {
   await page.goto(env.loginUrl);
-  await expect(page.getByRole('button', { name: '收件箱' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '收件箱', exact: true })).toBeVisible();
   // 无刷新标记：reload / 导航都会抹掉它（evaluate 在页面里跑，globalThis 即 window）
   await page.evaluate(() => {
     (globalThis as unknown as { __e2eNoReload?: boolean }).__e2eNoReload = true;

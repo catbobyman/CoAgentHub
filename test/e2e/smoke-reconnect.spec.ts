@@ -24,7 +24,7 @@ test.afterAll(async () => {
 
 test('守护停机出横幅，重启后横幅消失、时间流无重复、会话仍有效', async ({ page }) => {
   await page.goto(env.loginUrl);
-  await expect(page.getByRole('button', { name: '收件箱' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '收件箱', exact: true })).toBeVisible();
 
   // 一个静止任务：不指派，重启前后事件集不该变化
   const title = 'E2E 断线观察任务';

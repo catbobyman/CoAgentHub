@@ -24,7 +24,7 @@ test('打开即用：登录 URL 302 进外壳，cookie 常驻，同一 URL 二�
   expect(new URL(page.url()).origin).toBe(env.baseUrl);
 
   // 外壳可见：左树分区（收件箱是树节点按钮；独立工作/资源库是分区标题）
-  await expect(page.getByRole('button', { name: '收件箱' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '收件箱', exact: true })).toBeVisible();
   await expect(page.getByText('独立工作')).toBeVisible();
   await expect(page.getByText('资源库')).toBeVisible();
   // Kernel 状态行（KernelFooter：'Kernel <status>'）
@@ -32,7 +32,7 @@ test('打开即用：登录 URL 302 进外壳，cookie 常驻，同一 URL 二�
 
   // cookie 已在 context：直接 goto 根路径仍进外壳，不是会话失效页
   await page.goto(`${env.baseUrl}/`);
-  await expect(page.getByRole('button', { name: '收件箱' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '收件箱', exact: true })).toBeVisible();
   await expect(page.getByText('会话已失效')).toHaveCount(0);
 
   // 一次性：同一登录 URL 用全新无 cookie 的 context 再核销 → 401
