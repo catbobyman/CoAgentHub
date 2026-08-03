@@ -29,6 +29,7 @@ coagent say <agent:…|task:…|conversation:…|team:…> "<消息>" [--interru
                          [--mention <Agent> | --coordinator]
 coagent watch <agent:…|task:…|conversation:…|project:…|team:…>
 coagent inbox list|show|approve|reject|dismiss
+coagent gui [--no-open]
 
 # 确定性对象控制面
 coagent task list|show|create|assign|reassign|pause|resume|cancel|retry
@@ -59,6 +60,36 @@ coagent task create "整理发布清单" --spec "列出发布前必须完成的�
   --project release-v1 --team core --review auto
 coagent task assign task:tsk_042 --agent api-worker --note "现在可以开工"
 ```
+
+### 图形界面
+
+`coagent gui` 是打开本地 GUI 的唯一正门：它换一张一次性登录票并拉起默认浏览器。
+
+```shell
+coagent gui
+```
+
+凭据链是「一次性 ticket → httpOnly cookie」：CLI 持本地 kernel token 换票，浏览器打开 `/auth?ticket=…` 后内核当场核销并下发会话 cookie，再 302 进界面。票据两分钟内有效且只能核销一次——同一条 URL 再打开会得到 401。登录后 cookie 留在浏览器里，此后直接访问打印出来的地址即可，不必每次都走本命令。
+
+界面是固定三栏（左侧工作树 / 主视图 / 可选检查器），**主视图形态由左树选中的对象自动决定，没有模式开关**：
+
+| 选中 | 主视图 |
+| --- | --- |
+| 工作区 | 工作台：跨项目状态、异常、预算、待审批 |
+| 项目 | 执行驾驶舱：当前目标、正在工作的 Agents、待你处理、任务执行图、最近活动、预算；标签页为 `总览｜任务｜团队｜仓库｜活动`（活动 = 团队频道按项目投影） |
+| 任务 / 会话 / 团队频道 | 时间流：派单、计划、工具调用、审批、提交、验收在同一条时间线上，顶部是任务元信息与 [暂停][改派][取消]，底部是排队式输入框（插话默认排队，可立即打断） |
+| 收件箱 | 分屏：事件列表 + 详情 + 动作条，键盘逐条批处理（`↑/↓` 或 `j/k` 换条，`A` 通过、`R` 打回、`D` 划掉，`Esc` 收起表单） |
+| Agent / 仓库 | 资源详情页（只读） |
+
+任务执行图读的是项目 Leader 那份 `plan.md`：文件改动后内核重新解析并广播，图会自己更新，不需要刷新页面。收件箱里处理过的条目**不会消失**，而是标成「已处理」留在原地，可在「显示已处理」里回溯——收件箱是事件的投影，不是真相源。
+
+在无浏览器的环境里用 `--no-open` 只打印入口地址：
+
+```shell
+coagent gui --no-open --json
+```
+
+GUI 与 CLI 共享同一套 Kernel API 与同一份鉴权，两边看到的状态一致；Agent 自己拿不到这套凭据。
 
 ### 目标引用
 
@@ -170,3 +201,9 @@ npm run test:unit
 ```
 
 完整集成测试会串行启动本地测试依赖，耗时明显长于单元测试；开发时可先运行与改动对应的测试文件。
+
+GUI 的浏览器冒烟单独一档，跑前需要先 `npm run build`（它验的是内核直供的 `dist/gui` 产物，不是开发服务器）：
+
+```shell
+npm run test:gui:e2e
+```
