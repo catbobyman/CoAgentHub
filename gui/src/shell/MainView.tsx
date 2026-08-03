@@ -2,16 +2,26 @@
  * 主视图路由（SPEC §12.2）：视图形态由选中对象自动决定，无模式切换。
  *
  * - Task / Conversation / 团队频道 → A 时间流（../room 的 TimelineRoom，契约
- *   props {target, api, hub}；当前是主脑放的编译存根，房间实现并行在写）；
- * - Workspace → 工作台占位（17 号票）；Project → 驾驶舱占位（17 号票）；
- * - Inbox → 分屏占位（18 号票）；资源入口 / 设置 → 占位；
- * - 例外：Teams 资源页给最小清单（团队频道时间流的唯一可达入口）——
- *   broken 资产必须可见（16-api-surface.md §6 硬约束第 6 条）。
+ *   props {target, api, hub}）；
+ * - Workspace / Project / Agent / Repo → B 形态与资源页（../dashboard，17 号票）；
+ * - Inbox → C 分屏（../inbox，18 号票）；
+ * - 资源库：Teams 最小清单在本文件（团队频道时间流的唯一可达入口，broken 必须
+ *   可见——16-api-surface.md §6 硬约束第 6 条）；Agents / Repos 清单在 ../dashboard
+ *   （Agent/Repo 详情页的入口）；Skills / MCP / 设置 → 占位。
  */
 import { useEffect, useState } from 'react';
 import type { ApiClient, ApiErrorShape, TimelineHub } from '../api/contract.js';
 import { toErrorShape } from '../api/client.js';
 import { TimelineRoom } from '../room/index.js';
+import {
+  AgentDetail,
+  AgentsLibrary,
+  ProjectDashboard,
+  RepoDetail,
+  ReposLibrary,
+  WorkspaceDashboard,
+} from '../dashboard/index.js';
+import { InboxView } from '../inbox/index.js';
 import { useT, type MessageKey } from '../i18n/index.js';
 import type { LibrarySection, SelectedObject } from './routing.js';
 import styles from './shell.module.css';
@@ -125,18 +135,50 @@ export function MainView(props: MainViewProps) {
   const { selected } = props;
   switch (selected.kind) {
     case 'workspace':
-      return (
-        <Placeholder title={t('shell.workspace.title')} bodyKey="shell.main.workspacePlaceholder" />
-      );
+      return <WorkspaceDashboard api={props.api} hub={props.hub} onSelect={props.onSelect} />;
     case 'project':
-      return <Placeholder title={selected.id} bodyKey="shell.main.projectPlaceholder" />;
+      return (
+        <ProjectDashboard
+          key={`project:${selected.id}`}
+          projectRef={selected.id}
+          api={props.api}
+          hub={props.hub}
+          onSelect={props.onSelect}
+        />
+      );
     case 'inbox':
-      return <Placeholder title={t('shell.tree.inbox')} bodyKey="shell.main.inboxPlaceholder" />;
+      return <InboxView api={props.api} hub={props.hub} onSelect={props.onSelect} />;
+    case 'agent':
+      return (
+        <AgentDetail
+          key={`agent:${selected.id}`}
+          agentRef={selected.id}
+          api={props.api}
+          hub={props.hub}
+          onSelect={props.onSelect}
+        />
+      );
+    case 'repo':
+      return (
+        <RepoDetail
+          key={`repo:${selected.name}`}
+          repoName={selected.name}
+          api={props.api}
+          hub={props.hub}
+          onSelect={props.onSelect}
+        />
+      );
     case 'settings':
       return <Placeholder title={t('shell.settings')} bodyKey="shell.main.settingsPlaceholder" />;
     case 'library':
       if (selected.section === 'teams') {
         return <TeamsLibrary api={props.api} onSelect={props.onSelect} />;
+      }
+      if (selected.section === 'agents') {
+        return <AgentsLibrary api={props.api} hub={props.hub} onSelect={props.onSelect} />;
+      }
+      if (selected.section === 'repos') {
+        return <ReposLibrary api={props.api} hub={props.hub} onSelect={props.onSelect} />;
       }
       return (
         <Placeholder

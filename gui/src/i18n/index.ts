@@ -13,11 +13,14 @@ import { zhCN } from './zh-CN.js';
 import { zhShell } from './zh-CN-shell.js';
 import { zhRoom } from './zh-CN-room.js';
 import { zhInspector } from './zh-CN-inspector.js';
+import { zhDashboard } from './zh-CN-dashboard.js';
+import { zhInbox } from './zh-CN-inbox.js';
 
-// 目录分片（base / shell / room / inspector）只为并行开发的文件所有权，键空间是一个整体。
-// 键重名会在这里被静默后者覆盖——所以各片各带前缀（shell. / room. / inspector.），
+// 目录分片（base / shell / room / inspector / dashboard / inbox）只为并行开发的
+// 文件所有权，键空间是一个整体。键重名会在这里被静默后者覆盖——所以各片各带
+// 前缀（shell. / room. / inspector. / dashboard. / inbox.），
 // gui-conventions 若将来要执法前缀，落点也在这几个文件。
-const zhAll = { ...zhCN, ...zhShell, ...zhRoom, ...zhInspector } as const;
+const zhAll = { ...zhCN, ...zhShell, ...zhRoom, ...zhInspector, ...zhDashboard, ...zhInbox } as const;
 
 export type MessageKey = keyof typeof zhAll;
 export type MessageParams = Record<string, string | number>;

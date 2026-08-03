@@ -227,6 +227,8 @@ describe('gui 对象路由 hash 编解码', () => {
       { kind: 'task', id: 'tsk_1' },
       { kind: 'conversation', id: 'conv_1' },
       { kind: 'team', name: 'fullstack-团队' },
+      { kind: 'agent', id: 'agt_worker-1' },
+      { kind: 'repo', name: 'main-repo' },
       { kind: 'library', section: 'repos' },
       { kind: 'settings' },
     ];
@@ -239,6 +241,8 @@ describe('gui 对象路由 hash 编解码', () => {
     assert.equal(decodeHash('#/nonsense'), null);
     assert.equal(decodeHash('#/library/notasection'), null);
     assert.equal(decodeHash('#/task/'), null);
+    assert.equal(decodeHash('#/agent/'), null);
+    assert.equal(decodeHash('#/repo/'), null);
     assert.deepEqual(decodeHash(''), { kind: 'workspace' });
     assert.deepEqual(decodeHash('#/'), { kind: 'workspace' });
   });

@@ -18,6 +18,10 @@ export type SelectedObject =
   | { kind: 'task'; id: string }
   | { kind: 'conversation'; id: string }
   | { kind: 'team'; name: string }
+  /** Agent 资源详情页（17 号票；入口在资源库 Agents 清单） */
+  | { kind: 'agent'; id: string }
+  /** Repository 资源详情页（17 号票；入口在资源库 Repos 清单） */
+  | { kind: 'repo'; name: string }
   | { kind: 'library'; section: LibrarySection }
   | { kind: 'settings' };
 
@@ -36,6 +40,10 @@ export function encodeHash(selected: SelectedObject): string {
       return `#/conversation/${encodeURIComponent(selected.id)}`;
     case 'team':
       return `#/team/${encodeURIComponent(selected.name)}`;
+    case 'agent':
+      return `#/agent/${encodeURIComponent(selected.id)}`;
+    case 'repo':
+      return `#/repo/${encodeURIComponent(selected.name)}`;
     case 'library':
       return `#/library/${selected.section}`;
     case 'settings':
@@ -63,6 +71,10 @@ export function decodeHash(hash: string): SelectedObject | null {
       return rest !== undefined && rest !== '' ? { kind: 'conversation', id: rest } : null;
     case 'team':
       return rest !== undefined && rest !== '' ? { kind: 'team', name: rest } : null;
+    case 'agent':
+      return rest !== undefined && rest !== '' ? { kind: 'agent', id: rest } : null;
+    case 'repo':
+      return rest !== undefined && rest !== '' ? { kind: 'repo', name: rest } : null;
     case 'library':
       return (LIBRARY_SECTIONS as readonly string[]).includes(rest ?? '')
         ? { kind: 'library', section: rest as LibrarySection }
