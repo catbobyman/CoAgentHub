@@ -6,6 +6,13 @@ import {
   type InboxSeverity,
 } from '../../../src/kernel/inbox/projection.js';
 import { OBSERVER_NOTIFICATION_PREFIX } from '../../../src/kernel/observers/events.js';
+import { isInboxRefreshEvent, refreshVersion } from '../store/event-refresh.js';
+import {
+  APPROVAL_NOTIFICATION_PREFIX,
+  isApprovalNotification,
+  severityTone,
+  type SeverityTone,
+} from '../store/notification-kinds.js';
 import type { ApiRequestPlan } from '../room/room-logic.js';
 import type { SelectedObject } from '../shell/routing.js';
 import type { MessageKey } from '../i18n/index.js';
@@ -41,18 +48,14 @@ export function inboxOpenInput(): { id: string; since: null } {
   return { id: INBOX_SUBSCRIPTION_ID, since: null };
 }
 
-/** 只有 notification.* 事件（含 item.resolved 处理标记）需要触发列表重拉。 */
-export function isInboxRefreshEvent(type: string): boolean {
-  return type.startsWith(NOTIFICATION_TYPE_PREFIX);
-}
+// 「只有 notification.*（含 item.resolved 处理标记）才触发列表重拉」这条判据与
+// 版本计数都已上移共享：store/event-refresh.ts（收口前驾驶舱另有一份硬编码
+// 'notification.' 的副本，计数函数更是同体三份）。这里只留调用点。
+export { isInboxRefreshEvent };
 
 /** 订阅事件流 → 刷新版本号：每来一条 notification.* 加一，组件以它为重拉依据。 */
 export function inboxRefreshVersion(events: readonly KernelEvent[]): number {
-  let version = 0;
-  for (const event of events) {
-    if (isInboxRefreshEvent(event.type)) version += 1;
-  }
-  return version;
+  return refreshVersion(events, isInboxRefreshEvent);
 }
 
 // ---------------------------------------------------------------------------
@@ -144,6 +147,29 @@ export type KeyIntent = MoveIntent | ActionIntent;
  * 按键 → 意图。↑/↓ 与 j/k 换条，Home/End 跳两端，A/R/D 触发动作
  * （Esc 收表单由表单自己处理）。认不出的键返回 null，交还浏览器默认行为。
  */
+export interface KeyStroke {
+  key: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+}
+
+/**
+ * 按键事件 → 意图（组件层唯一该调的那个）。
+ *
+ * **带 Ctrl / Meta / Alt 的组合键一律交还浏览器与系统，绝不吞。** 收口前
+ * 判据只看 `event.key`、命中即无条件 preventDefault：焦点在收件箱列表上按
+ * Ctrl+R 想刷新页面会变成弹出「打回理由」表单，Ctrl+A 想全选会弹出验收表单——
+ * 用户按的是浏览器快捷键，收到的是一个待填的动作表单。
+ *
+ * **Shift 必须保留**：A/R/D/J/K 的大写形态就是靠它敲出来的（keyIntent 认大写）。
+ */
+export function keyIntentOf(stroke: KeyStroke): KeyIntent | null {
+  if (stroke.ctrlKey === true || stroke.metaKey === true || stroke.altKey === true) return null;
+  return keyIntent(stroke.key);
+}
+
 export function keyIntent(key: string): KeyIntent | null {
   switch (key) {
     case 'ArrowUp':
@@ -212,6 +238,10 @@ export function retainSelection(ids: readonly string[], selectedId: string | nul
 /** 逐操作审批请求的事件类型（与 room-logic.cardVariant 的判别串一致）。 */
 export const APPROVAL_REQUESTED_TYPE = 'notification.approval.requested';
 
+// 「这条是不是逐操作审批」的判据已上移共享：store/notification-kinds.ts，
+// 且从**全等**改成**前缀**（驾驶舱的 decisions 分流用的是同一个函数）。
+export { APPROVAL_NOTIFICATION_PREFIX, isApprovalNotification };
+
 /** 阻塞告警：reject 在内核侧的语义是"解除阻塞重新派单"（service.rejectInboxItem）。 */
 export const TASK_BLOCKED_TYPE = 'notification.task.blocked';
 
@@ -240,12 +270,20 @@ export interface InboxActionSpec {
  * 3. 其余任务挂靠条目走验收双投影（approve/reject 的合法性由内核状态机
  *    最终裁决，GUI 不抄迁移表——非法迁移的错误体如实展示）；
  * 4. 都不是（quota 冻结/解冻等）→ 无收件箱内动作。
+ *
+ * **本函数只是"要不要画按钮"的前置猜测，不是分流判据。** 真正的分流在内核：
+ * approve/reject 端点先问审批服务，响应体的 `kind` 字段（'approval' 与否）才是
+ * 说了算的那一个（task-routes.ts:414-419 的注释点名警告过在 GUI 侧照类型字符串
+ * 再判一次的形态）。所以第 2 步按**前缀**匹配：将来加第二种审批类型时，若它
+ * 照既有约定不挂顶层 taskId，全等判法会让它落进第 4 步 flavor:'none'——
+ * 一条正等着人放行的审批在 GUI 里连按钮都没有。猜宽的代价只是多画一对按钮
+ * 并由内核如实报错。
  */
 export function actionSpecOf(item: Pick<InboxItem, 'type' | 'taskId'>): InboxActionSpec {
   if (item.type.startsWith(OBSERVER_NOTIFICATION_PREFIX)) {
     return { flavor: 'observer', canApprove: false, canReject: false, canDismiss: true };
   }
-  if (item.type === APPROVAL_REQUESTED_TYPE) {
+  if (isApprovalNotification(item.type)) {
     return { flavor: 'approval', canApprove: true, canReject: true, canDismiss: false };
   }
   if (item.taskId !== null) {
@@ -273,20 +311,14 @@ export function inboxDismissRequest(itemRef: string, note?: string): ApiRequestP
 // 展示辅助（severity 色调 / 类型标签 / 跳转锚点）
 // ---------------------------------------------------------------------------
 
-/** 语义色调名（颜色绑定在 css module 视图层，同 store/task-status 的约定）。 */
-export type InboxTone = 'neutral' | 'warn' | 'danger';
+// severity → 色调已上移共享：store/notification-kinds.ts（收口前驾驶舱另有一份，
+// 色调枚举与判法都不同）。InboxTone 保留为本视图的别名，组件侧零改动。
+export type InboxTone = SeverityTone;
+export { severityTone };
 
-export function severityTone(severity: InboxSeverity): InboxTone {
-  switch (severity) {
-    case 'info':
-      return 'neutral';
-    case 'warn':
-      return 'warn';
-    case 'error':
-      return 'danger';
-  }
-}
-
+// 文案键**不**上移：i18n 分片有所有权（inbox.* 归本片，dashboard.* 归那片），
+// 跨分片共用键会让两片互相踩。InboxSeverity 是内核导出的封闭三元组，
+// 这里不存在"认不出"的分支——键的完整性由类型系统保证。
 export function severityMessageKey(severity: InboxSeverity): MessageKey {
   return `inbox.severity.${severity}`;
 }

@@ -56,6 +56,12 @@ export function SectionStatus(props: {
   );
 }
 
+/** severity → 展示文本：认得出走文案键，认不出原样直显线上值。 */
+function severityLabel(translate: (key: MessageKey) => string, severity: string): string {
+  const key = severityMessageKey(severity);
+  return key !== null ? translate(key) : severity;
+}
+
 /**
  * 收件箱条目行：severity 徽章 + 标题 + 详情 + hint（内核文本按原样展示）。
  * 点击：有 taskId 进任务房间，否则进收件箱（C 分屏，18 号票）。
@@ -76,7 +82,8 @@ export function InboxItemRows(props: {
             props.onSelect(item.taskId !== null ? { kind: 'task', id: item.taskId } : { kind: 'inbox' })
           }
         >
-          <ToneBadge tone={severityTone(item.severity)} label={t(severityMessageKey(item.severity))} />
+          {/* severity 认不出就原样直显（不猜成「提示」）——同 asTaskStatus 一族的纪律 */}
+          <ToneBadge tone={severityTone(item.severity)} label={severityLabel(t, item.severity)} />
           <span className={styles.rowMain}>{item.title}</span>
           <span className={styles.rowTime}>{formatDateTime(new Date(item.ts))}</span>
           {item.detail !== '' ? <span className={styles.rowDetail}>{item.detail}</span> : null}

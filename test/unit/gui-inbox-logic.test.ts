@@ -12,8 +12,10 @@ import {
   inboxListPath,
   inboxOpenInput,
   inboxRefreshVersion,
+  isApprovalNotification,
   isInboxRefreshEvent,
   keyIntent,
+  keyIntentOf,
   moveSelection,
   retainSelection,
   severityTone,
@@ -137,6 +139,47 @@ describe('GUI Inbox 纯逻辑（判决表）', () => {
     }
   });
 
+  it('修饰键判决表:Ctrl/Meta/Alt 组合一律交还浏览器,Shift 保留', () => {
+    /**
+     * 收口前 onListKeyDown 对任何命中意图无条件 preventDefault,而判据只看
+     * event.key:焦点在列表上按 Ctrl+R 想刷新页面会变成弹「打回理由」表单,
+     * Ctrl+A 想全选会变成弹验收表单。Shift 不能一起挡掉——A/R/D/J/K 的
+     * 大写形态就是靠它敲出来的。
+     */
+    const CASES: Array<{ stroke: Parameters<typeof keyIntentOf>[0]; intent: KeyIntent | null }> = [
+      // 裸键:与 keyIntent 同答案
+      { stroke: { key: 'a' }, intent: 'approve' },
+      { stroke: { key: 'r' }, intent: 'reject' },
+      { stroke: { key: 'd' }, intent: 'dismiss' },
+      { stroke: { key: 'ArrowDown' }, intent: 'down' },
+      // Ctrl:浏览器/系统快捷键,一条都不许吞
+      { stroke: { key: 'r', ctrlKey: true }, intent: null },
+      { stroke: { key: 'a', ctrlKey: true }, intent: null },
+      { stroke: { key: 'd', ctrlKey: true }, intent: null },
+      { stroke: { key: 'j', ctrlKey: true }, intent: null },
+      { stroke: { key: 'ArrowDown', ctrlKey: true }, intent: null },
+      { stroke: { key: 'Home', ctrlKey: true }, intent: null },
+      // Meta(macOS Cmd+R / Cmd+A)同理
+      { stroke: { key: 'r', metaKey: true }, intent: null },
+      { stroke: { key: 'a', metaKey: true }, intent: null },
+      // Alt(Alt+← 后退一类)同理
+      { stroke: { key: 'ArrowUp', altKey: true }, intent: null },
+      { stroke: { key: 'd', altKey: true }, intent: null },
+      // Shift **必须**保留:大写就是 Shift 打出来的
+      { stroke: { key: 'A', shiftKey: true }, intent: 'approve' },
+      { stroke: { key: 'R', shiftKey: true }, intent: 'reject' },
+      { stroke: { key: 'D', shiftKey: true }, intent: 'dismiss' },
+      { stroke: { key: 'J', shiftKey: true }, intent: 'down' },
+      { stroke: { key: 'K', shiftKey: true }, intent: 'up' },
+      // 组合里只要有 Ctrl/Meta/Alt 就交还,即便同时按着 Shift
+      { stroke: { key: 'A', ctrlKey: true, shiftKey: true }, intent: null },
+    ];
+    for (const { stroke, intent } of CASES) {
+      const label = `${stroke.ctrlKey === true ? 'Ctrl+' : ''}${stroke.metaKey === true ? 'Meta+' : ''}${stroke.altKey === true ? 'Alt+' : ''}${stroke.shiftKey === true ? 'Shift+' : ''}${stroke.key}`;
+      assert.equal(keyIntentOf(stroke), intent, label);
+    }
+  });
+
   it('选中移动:空列表恒 null;未选中落到端点;两端截停不回绕', () => {
     const ids = ['evt_3', 'evt_2', 'evt_1'];
     // 空列表
@@ -194,6 +237,13 @@ describe('GUI Inbox 纯逻辑（判决表）', () => {
       { type: 'notification.agent.human_requested', taskId: null, expected: spec('none', false, false, false) },
       // 逐操作审批:刻意不挂顶层 taskId(16-api-surface.md §2.6),仍是 approval
       { type: APPROVAL_REQUESTED_TYPE, taskId: null, expected: spec('approval', true, true, false) },
+      // **第二种审批类型**(前缀匹配):照既有约定不挂顶层 taskId。全等硬判会让它
+      // 落进 flavor:'none'——一条等着人放行的审批在 GUI 里连按钮都没有
+      {
+        type: 'notification.approval.batch_requested',
+        taskId: null,
+        expected: spec('approval', true, true, false),
+      },
       // quota 族没有收件箱内动作(解冻走厂商池端点,条目 hint 已写明)
       { type: 'notification.quota.frozen', taskId: null, expected: spec('none', false, false, false) },
       { type: 'notification.quota.unfrozen', taskId: null, expected: spec('none', false, false, false) },
@@ -212,6 +262,15 @@ describe('GUI Inbox 纯逻辑（判决表）', () => {
       assert.deepEqual(actionSpecOf({ type, taskId }), expected, `${type} taskId=${String(taskId)}`);
     }
     assert.equal(TASK_BLOCKED_TYPE, 'notification.task.blocked');
+  });
+
+  it('审批判据是前缀不是全等（真正的分流在内核响应的 kind 字段，这里只是画不画按钮）', () => {
+    assert.equal(isApprovalNotification(APPROVAL_REQUESTED_TYPE), true);
+    assert.equal(isApprovalNotification('notification.approval.batch_requested'), true);
+    assert.equal(isApprovalNotification('notification.task.review_required'), false);
+    // 前缀必须带点:approvalx 不是这一族;也不认非 notification 域的审批事件
+    assert.equal(isApprovalNotification('notification.approvalx.requested'), false);
+    assert.equal(isApprovalNotification('approval.request.decided'), false);
   });
 
   it('dismiss 端点映射:strictObject 下空白 note 不上行,ref 编码路径段', () => {

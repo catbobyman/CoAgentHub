@@ -8,7 +8,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  DECISION_ITEM_TYPES,
   WORKSPACE_OPEN_INPUT,
   agentOpenInput,
   agentStateMessageKey,
@@ -21,15 +20,22 @@ import {
   dagMarkTone,
   eventCount,
   eventSummaryText,
+  exceptionsAreaEmpty,
+  firstErrorMessage,
   groupAgentsByTeam,
   isAgentsRefreshEvent,
   isDagRefreshEvent,
+  isDecisionNotification,
   isInboxRefreshEvent,
+  isLimitReached,
   isProjectDetailRefreshEvent,
   isQuotaRefreshEvent,
+  isWindowTruncated,
   isWorkspaceStatusRefreshEvent,
+  projectActivityVersion,
   projectInboxItems,
   projectOpenInput,
+  projectQuotaOpenInput,
   projectStatusMessageKey,
   projectStatusTone,
   severityMessageKey,
@@ -38,6 +44,9 @@ import {
   sortProjectsForWorkspace,
   splitInboxItems,
 } from '../../gui/src/dashboard/dashboard-logic.js';
+import { QUOTA_EVENT_TYPES } from '../../gui/src/store/event-refresh.js';
+import { isQuotaRefreshEvent as inspectorIsQuotaRefreshEvent } from '../../gui/src/inspector/inspector-logic.js';
+import { isInboxRefreshEvent as inboxIsInboxRefreshEvent } from '../../gui/src/inbox/inbox-logic.js';
 import { t } from '../../gui/src/i18n/index.js';
 import { PROJECT_STATUSES } from '../../src/kernel/projects/state-machine.js';
 import { AGENT_STATES } from '../../src/kernel/agents/types.js';
@@ -68,6 +77,21 @@ describe('订阅装配', () => {
       filter: { agentId: 'agt_9' },
       since: null,
     });
+  });
+
+  it('厂商池订阅与项目订阅分开：不带 projectId 过滤，只按 types 白名单', () => {
+    const quota = projectQuotaOpenInput('prj_1');
+    // quota 事件在内核里不挂 projectId（pool.ts 的 append 只给 type/actor/payload）：
+    // 一旦这条订阅被加上 projectId 过滤，厂商池就永远刷不新——面板会一直显示「正常」
+    assert.equal('projectId' in quota.filter, false);
+    assert.deepEqual(quota.filter, { types: [...QUOTA_EVENT_TYPES] });
+    assert.equal(quota.since, null);
+  });
+
+  it('厂商池订阅 id 与项目订阅 id 不撞车（hub.open 撞 id 会抛）', () => {
+    const projectId = 'prj_1';
+    assert.notEqual(projectQuotaOpenInput(projectId).id, projectOpenInput(projectId).id);
+    assert.notEqual(projectQuotaOpenInput('prj_1').id, projectQuotaOpenInput('prj_2').id);
   });
 });
 
@@ -125,6 +149,57 @@ describe('刷新判据', () => {
     ];
     assert.equal(eventCount(events, isDagRefreshEvent), 2);
     assert.equal(eventCount([], isDagRefreshEvent), 0);
+  });
+
+  it('判据只有一份：驾驶舱 / 检查器 / 收件箱三处导出的是同一个函数', () => {
+    // 收口前 isQuotaRefreshEvent 两份且判据已分叉（一处前缀、一处白名单），
+    // isInboxRefreshEvent 两份（一处硬编码字符串、一处用内核常量）。
+    // 这条断言守的不是写法而是"同一条事件三处必然同答案"。
+    assert.equal(isQuotaRefreshEvent, inspectorIsQuotaRefreshEvent);
+    assert.equal(isInboxRefreshEvent, inboxIsInboxRefreshEvent);
+  });
+
+  it('厂商池判据是白名单不是前缀：quota 族新增类型不会被误当成冻结/解冻', () => {
+    assert.equal(isQuotaRefreshEvent('notification.quota.frozen'), true);
+    assert.equal(isQuotaRefreshEvent('notification.quota.unfrozen'), true);
+    assert.equal(isQuotaRefreshEvent('notification.quota.future_kind'), false);
+  });
+
+  it('收件箱判据认开放前缀：将来新增的通知类型零成本触发重拉', () => {
+    assert.equal(isInboxRefreshEvent('notification.future.whatever'), true);
+    assert.equal(isInboxRefreshEvent('notificationx.task.blocked'), false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 活动区刷新判据（总览「最近活动」与「活动」标签页必须同一个说法）
+// ---------------------------------------------------------------------------
+
+describe('项目活动区刷新判据', () => {
+  /**
+   * 主脑实机坐实过的缺陷：总览「最近活动」跟着 isProjectDetailRefreshEvent 刷新，
+   * 于是 observer.plan.parsed 到达时不刷（内核已有 4 条项目事件，面板仍显示 3 条），
+   * 而「活动」标签页用 events.length 刷得正常。判据必须是同一个。
+   */
+  const ONLY_ACTIVITY_EVENTS = [
+    { type: 'observer.plan.parsed' },
+    { type: 'space.member.added' },
+    { type: 'team.channel.message' },
+    { type: 'approval.request.decided' },
+    { type: 'notification.approval.requested' },
+  ];
+
+  it('订阅已按 projectId 过滤：落进来的每一条都算活动', () => {
+    assert.equal(projectActivityVersion(ONLY_ACTIVITY_EVENTS), ONLY_ACTIVITY_EVENTS.length);
+    assert.equal(projectActivityVersion([]), 0);
+  });
+
+  it('这几族事件项目详情判据一条都不认——所以活动区不能跟着详情判据走', () => {
+    for (const event of ONLY_ACTIVITY_EVENTS) {
+      assert.equal(isProjectDetailRefreshEvent(event.type), false, event.type);
+    }
+    // 但它们必须让活动版本号前进（否则活动区陈旧）
+    assert.ok(projectActivityVersion(ONLY_ACTIVITY_EVENTS) > 0);
   });
 });
 
@@ -243,11 +318,23 @@ describe('收件箱条目分流', () => {
     assert.equal(split.rest.length, 1);
   });
 
-  it('DECISION_ITEM_TYPES 恰好是审批与验收两类', () => {
-    assert.deepEqual(
-      [...DECISION_ITEM_TYPES].sort(),
-      ['notification.approval.requested', 'notification.task.review_required'],
-    );
+  it('拍板判据按审批**前缀** + 验收全等（加第二种审批类型不需要改这里）', () => {
+    assert.equal(isDecisionNotification('notification.approval.requested'), true);
+    // 将来的第二种审批：全等硬判会把它漏掉，前缀匹配认得出
+    assert.equal(isDecisionNotification('notification.approval.batch_requested'), true);
+    assert.equal(isDecisionNotification('notification.task.review_required'), true);
+    assert.equal(isDecisionNotification('notification.task.blocked'), false);
+    assert.equal(isDecisionNotification('notification.quota.frozen'), false);
+    assert.equal(isDecisionNotification('approval.request.decided'), false);
+  });
+
+  it('第二种审批类型照样进 decisions（不会掉进 exceptions/rest）', () => {
+    const split = splitInboxItems<FakeItem>([
+      { type: 'notification.approval.batch_requested', severity: 'warn' },
+    ]);
+    assert.equal(split.decisions.length, 1);
+    assert.equal(split.exceptions.length, 0);
+    assert.equal(split.rest.length, 0);
   });
 
   it('projectInboxItems 只认 projectId 严格相等（null 不冒充任何项目）', () => {
@@ -259,16 +346,80 @@ describe('收件箱条目分流', () => {
     assert.deepEqual(projectInboxItems(items, 'prj_1'), [{ projectId: 'prj_1' }]);
   });
 
-  it('severity 映射：error→danger，warn→warn，其余 neutral；键可解析', () => {
+  it('severity 映射：error→danger，warn→warn，认不出只是不加色（neutral）', () => {
     assert.equal(severityTone('error'), 'danger');
     assert.equal(severityTone('warn'), 'warn');
     assert.equal(severityTone('info'), 'neutral');
     assert.equal(severityTone('whatever'), 'neutral');
-    for (const severity of ['info', 'warn', 'error', 'unknown']) {
-      const text = t(severityMessageKey(severity));
+  });
+
+  it('severity 文案键：三档各有键；**认不出返回 null**（调用侧原样直显，不猜成「提示」）', () => {
+    for (const severity of ['info', 'warn', 'error']) {
+      const key = severityMessageKey(severity);
+      assert.notEqual(key, null, `${severity} 应有文案键`);
+      const text = t(key!);
       assert.equal(typeof text, 'string');
       assert.ok(text.length > 0);
     }
+    // 与同文件 asTaskStatus/asAgentState/asProjectStatus/asDagMark 同一条纪律：
+    // 内核将来加一档 severity（比如 fatal），这里绝不能把它显示成最轻的「提示」
+    assert.equal(severityMessageKey('fatal'), null);
+    assert.equal(severityMessageKey('unknown'), null);
+    assert.equal(severityMessageKey(''), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 取数失败与截断：不许把"没拿到"显示成"一切正常"，不许把窗口冒充全集
+// ---------------------------------------------------------------------------
+
+describe('异常区空态判定', () => {
+  const ALL_ZERO = {
+    inboxExceptions: 0,
+    errorAgents: 0,
+    frozenPools: 0,
+    blockedTasks: 0,
+  };
+
+  it('四路全部到齐且全为 0 才算"一切正常"', () => {
+    assert.equal(exceptionsAreaEmpty(ALL_ZERO), true);
+  });
+
+  it('任一路还没拿到（加载中**或拉失败**）就不许说"一切正常"', () => {
+    for (const lane of ['inboxExceptions', 'errorAgents', 'frozenPools', 'blockedTasks'] as const) {
+      assert.equal(exceptionsAreaEmpty({ ...ALL_ZERO, [lane]: null }), false, lane);
+    }
+  });
+
+  it('任一路有内容就不是空态', () => {
+    for (const lane of ['inboxExceptions', 'errorAgents', 'frozenPools', 'blockedTasks'] as const) {
+      assert.equal(exceptionsAreaEmpty({ ...ALL_ZERO, [lane]: 1 }), false, lane);
+    }
+  });
+});
+
+describe('多来源错误合并', () => {
+  it('第一条非空即展示；全空返回 null（null/undefined/空串都算没有）', () => {
+    assert.equal(firstErrorMessage([null, undefined, 'inbox 炸了', '池子也炸了']), 'inbox 炸了');
+    assert.equal(firstErrorMessage([null, undefined, '']), null);
+    assert.equal(firstErrorMessage([]), null);
+    // 收口前异常区只透传 errorAgents.error，inbox/pools/status 的错误全被吞
+    assert.equal(firstErrorMessage([undefined, undefined, undefined, 'status 炸了']), 'status 炸了');
+  });
+});
+
+describe('清单"没列全"的判定', () => {
+  it('响应带投影总数时：窗口条数 < 总数即没列全', () => {
+    assert.equal(isWindowTruncated(100, 137), true);
+    assert.equal(isWindowTruncated(137, 137), false);
+    assert.equal(isWindowTruncated(0, 0), false);
+  });
+
+  it('响应不带总数时：拿到的条数顶到 limit 即可能没列全', () => {
+    // /api/projects 的 count 是 projects.length（截断**之后**），拿它当总数就是说谎
+    assert.equal(isLimitReached(200, 200), true);
+    assert.equal(isLimitReached(199, 200), false);
+    assert.equal(isLimitReached(0, 200), false);
   });
 });
 

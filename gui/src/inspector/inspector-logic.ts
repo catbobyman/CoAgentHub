@@ -7,6 +7,13 @@
  * 所以这里的判据独立成文并独立测试。
  */
 
+import {
+  QUOTA_EVENT_TYPES,
+  isQuotaRefreshEvent,
+  quotaOpenInput,
+  refreshVersion,
+} from '../store/event-refresh.js';
+
 /** 任务检查器的订阅 id（与房间的 `room:task:<id>` 并存，同一条 WS 连接多路复用）。 */
 export function inspectorSubscriptionId(taskId: string): string {
   return `inspector:task:${taskId}`;
@@ -15,19 +22,15 @@ export function inspectorSubscriptionId(taskId: string): string {
 /** 厂商池刷新订阅的 id。整个检查器同刻只挂一个，固定 id 即可。 */
 export const QUOTA_SUBSCRIPTION_ID = 'inspector:quota';
 
-/**
- * 厂商池快照需要重拉的事件类型（16-api-surface.md §2.2 notification 族）。
- * 这两类事件**不挂 taskId**（额度是厂商账号级事实），所以要单开一条
- * types 过滤的订阅，而不是指望任务订阅里能看到它们。
- */
-export const QUOTA_EVENT_TYPES: readonly string[] = [
-  'notification.quota.frozen',
-  'notification.quota.unfrozen',
-];
-
-export function isQuotaRefreshEvent(type: string): boolean {
-  return QUOTA_EVENT_TYPES.includes(type);
+/** 检查器那条厂商池订阅的完整装配（过滤条件与判据同源，见 store/event-refresh）。 */
+export function inspectorQuotaOpenInput(): ReturnType<typeof quotaOpenInput> {
+  return quotaOpenInput(QUOTA_SUBSCRIPTION_ID);
 }
+
+// 厂商池刷新判据与订阅常量已上移共享：store/event-refresh.ts。
+// 那两类事件**不挂 taskId 也不挂 projectId**（额度是厂商账号级事实），必须单开
+// 一条 types 过滤的订阅——驾驶舱后来在同一个坑上摔过一次，所以判据只留一份。
+export { QUOTA_EVENT_TYPES, isQuotaRefreshEvent };
 
 // 状态区的任务详情刷新判据与 TaskMetaBar 同义，已上移共享：
 // store/task-refresh.ts 的 isTaskDetailRefreshEvent，这里不再持有副本。
@@ -76,18 +79,7 @@ export function memberSource(addedBy: string): MemberSource {
 // 展示用错误文本与房间同义，已合并到共享 helper：api/error-text.ts 的
 // errorText（apiErrorShape 还原、details 保留），这里不再持有副本。
 
-/**
- * 事件流 → 刷新版本号：符合判据的事件计数。版本号变了组件才重新 GET——
- * 与 TimelineRoom 的 statusVersion 同构（事件只存一份，前缀引用不变，
- * 计数在 useMemo 里是便宜的）。
- */
-export function refreshVersion(
-  events: readonly { type: string }[],
-  predicate: (type: string) => boolean,
-): number {
-  let version = 0;
-  for (const event of events) {
-    if (predicate(event.type)) version += 1;
-  }
-  return version;
-}
+// 事件流 → 刷新版本号的实现已上移共享：store/event-refresh.ts 的 refreshVersion
+// （此前驾驶舱 eventCount / 收件箱 inboxRefreshVersion 与它同体三份）。
+// 检查器的既有调用点与测试仍从本模块取，行为不变。
+export { refreshVersion };

@@ -30,8 +30,8 @@ import {
   type TaskStatusTone,
 } from '../store/task-status.js';
 import {
-  QUOTA_EVENT_TYPES,
   QUOTA_SUBSCRIPTION_ID,
+  inspectorQuotaOpenInput,
   inspectorSubscriptionId,
   isMembersRefreshEvent,
   isQuotaRefreshEvent,
@@ -137,7 +137,7 @@ export function TaskInspector(props: { taskId: string; api: ApiClient; hub: Time
 
   // 厂商池刷新订阅：quota 事件不挂 taskId，单开 types 过滤；只要新事件
   useEffect(() => {
-    hub.open({ id: QUOTA_SUBSCRIPTION_ID, filter: { types: [...QUOTA_EVENT_TYPES] }, since: null });
+    hub.open(inspectorQuotaOpenInput());
     return () => hub.close(QUOTA_SUBSCRIPTION_ID);
   }, [hub]);
 

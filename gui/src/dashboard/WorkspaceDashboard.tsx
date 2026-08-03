@@ -19,9 +19,13 @@ import {
   WORKSPACE_OPEN_INPUT,
   asProjectStatus,
   eventCount,
+  exceptionsAreaEmpty,
+  firstErrorMessage,
   isAgentsRefreshEvent,
   isInboxRefreshEvent,
+  isLimitReached,
   isQuotaRefreshEvent,
+  isWindowTruncated,
   isWorkspaceStatusRefreshEvent,
   projectStatusMessageKey,
   projectStatusTone,
@@ -58,6 +62,9 @@ interface ErrorAgentRow {
   lastError: string | null;
 }
 
+/** 项目清单的展示窗口。顶到它就说明可能没列全（响应的 count 是截断后的条数）。 */
+const PROJECTS_LIMIT = 200;
+
 /** byStatus 聚合 → 筹码行（认得出的状态走标签映射，认不出原样直显）。 */
 function CountChips(props: {
   byStatus: Record<string, number>;
@@ -91,12 +98,14 @@ export function WorkspaceDashboard(props: DashboardMountProps) {
   const status = useApiGet<StatusResponse>(api, '/api/status', statusVersion);
   const projects = useApiGet<{ projects: ProjectRow[]; count: number }>(
     api,
-    '/api/projects?limit=200',
+    `/api/projects?limit=${PROJECTS_LIMIT}`,
     statusVersion,
   );
+  // limit 省略 = 全部可达（task-routes.ts:378-385）。带 limit 的话 items 是切窗后的，
+  // decisions/exceptions 的分流与计数就都只是"窗口里的"，第 101 条起静默消失
   const inbox = useApiGet<{ items: InboxItemLite[]; count: number }>(
     api,
-    '/api/inbox?limit=100',
+    '/api/inbox',
     inboxVersion,
   );
   const errorAgents = useApiGet<{ agents: ErrorAgentRow[]; count: number }>(
@@ -108,13 +117,24 @@ export function WorkspaceDashboard(props: DashboardMountProps) {
 
   const split = inbox.data !== null ? splitInboxItems(inbox.data.items) : null;
   const projectRows = projects.data !== null ? sortProjectsForWorkspace(projects.data.projects) : null;
-  const blockedCount = status.data?.tasks?.byStatus['blocked'] ?? 0;
-  const frozenPools = pools.data !== null ? pools.data.pools.filter((pool) => pool.frozen) : [];
-  const exceptionsEmpty =
-    (split === null || split.exceptions.length === 0) &&
-    (errorAgents.data === null || errorAgents.data.agents.length === 0) &&
-    frozenPools.length === 0 &&
-    blockedCount === 0;
+  const frozenPools = pools.data !== null ? pools.data.pools.filter((pool) => pool.frozen) : null;
+
+  // 异常区汇四路数据：null = 还没拿到（加载中**或拉失败**）。四路全部到齐且
+  // 全为 0 才敢说"一切正常"；任一路的错误都要冒出来，不能只透传 errorAgents
+  const exceptionsError = firstErrorMessage([
+    inbox.error?.message,
+    errorAgents.error?.message,
+    pools.error?.message,
+    status.error?.message,
+  ]);
+  // 快照没到 = null；到了但没有 tasks 段（没挂任务域）= 0 个阻塞，不是"不知道"
+  const blockedCount = status.data === null ? null : (status.data.tasks?.byStatus['blocked'] ?? 0);
+  const exceptionsEmpty = exceptionsAreaEmpty({
+    inboxExceptions: split?.exceptions.length ?? null,
+    errorAgents: errorAgents.data?.agents.length ?? null,
+    frozenPools: frozenPools?.length ?? null,
+    blockedTasks: blockedCount,
+  });
 
   const taskLabel = (value: string): string => {
     const known = asTaskStatus(value);
@@ -159,6 +179,14 @@ export function WorkspaceDashboard(props: DashboardMountProps) {
             empty={projectRows !== null && projectRows.length === 0}
             emptyKey="dashboard.workspace.projects.empty"
           />
+          {/* /api/projects 的 count 是 projects.length（project-routes.ts:84）——
+              **截断之后**的条数，不是总数。顶到 limit 就得如实说没列全，
+              写法同 TasksTab 对 nextCursor 的处理 */}
+          {projectRows !== null && isLimitReached(projectRows.length, PROJECTS_LIMIT) ? (
+            <p className={styles.note}>
+              {t('dashboard.workspace.projects.more', { count: PROJECTS_LIMIT })}
+            </p>
+          ) : null}
           {projectRows !== null && projectRows.length > 0 ? (
             <div className={styles.list}>
               {projectRows.map((project) => {
@@ -206,12 +234,22 @@ export function WorkspaceDashboard(props: DashboardMountProps) {
           {split !== null && split.decisions.length > 0 ? (
             <InboxItemRows items={split.decisions} onSelect={props.onSelect} />
           ) : null}
+          {/* count 是投影总数（截窗口**前**）：省了 limit 之后两者必然相等，
+              这条提示是"窗口回来了就立刻说话"的守门人，不是装饰 */}
+          {inbox.data !== null && isWindowTruncated(inbox.data.items.length, inbox.data.count) ? (
+            <p className={styles.note}>
+              {t('dashboard.workspace.inbox.more', {
+                shown: formatNumber(inbox.data.items.length),
+                total: formatNumber(inbox.data.count),
+              })}
+            </p>
+          ) : null}
         </section>
 
         {/* ---- 异常 ---- */}
         <section className={styles.section} aria-label={t('dashboard.workspace.exceptions.title')}>
           <h3 className={styles.sectionTitle}>{t('dashboard.workspace.exceptions.title')}</h3>
-          {blockedCount > 0 ? (
+          {blockedCount !== null && blockedCount > 0 ? (
             <div className={styles.chipRow}>
               <span className={`${styles.badge} ${styles.badgeDanger}`}>
                 {t('dashboard.workspace.blockedTasks', { count: formatNumber(blockedCount) })}
@@ -219,8 +257,8 @@ export function WorkspaceDashboard(props: DashboardMountProps) {
             </div>
           ) : null}
           <SectionStatus
-            loading={inbox.loading || errorAgents.loading || pools.loading}
-            errorMessage={errorAgents.error?.message ?? null}
+            loading={inbox.loading || errorAgents.loading || pools.loading || status.loading}
+            errorMessage={exceptionsError}
             empty={exceptionsEmpty}
             emptyKey="dashboard.workspace.exceptions.empty"
           />
@@ -243,7 +281,7 @@ export function WorkspaceDashboard(props: DashboardMountProps) {
               ))}
             </div>
           ) : null}
-          {frozenPools.length > 0 ? (
+          {frozenPools !== null && frozenPools.length > 0 ? (
             <div className={`${styles.chipRow} ${styles.dagBlock}`}>
               {frozenPools.map((pool) => (
                 <span key={pool.vendor} className={`${styles.badge} ${styles.badgeDanger}`}>

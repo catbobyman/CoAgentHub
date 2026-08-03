@@ -35,7 +35,7 @@ import {
   retainSelection,
   severityTone,
   typeMessageKey,
-  keyIntent,
+  keyIntentOf,
   type InboxItem,
   type InboxRow,
   type InboxTone,
@@ -155,7 +155,9 @@ export function InboxView(props: InboxMountProps) {
   }
 
   function onListKeyDown(event: ReactKeyboardEvent): void {
-    const intent = keyIntent(event.key);
+    // 判据在 inbox-logic.keyIntentOf：Ctrl/Meta/Alt 组合交还浏览器（Ctrl+R 刷新、
+    // Ctrl+A 全选不能被吞），Shift 保留（A/R/D/J/K 的大写靠它）
+    const intent = keyIntentOf(event);
     if (intent === null) return;
     event.preventDefault();
     if (intent === 'up' || intent === 'down' || intent === 'home' || intent === 'end') {

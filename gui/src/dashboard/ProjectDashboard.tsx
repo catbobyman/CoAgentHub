@@ -29,10 +29,13 @@ import {
   isAgentsRefreshEvent,
   isDagRefreshEvent,
   isInboxRefreshEvent,
+  isLimitReached,
   isProjectDetailRefreshEvent,
   isQuotaRefreshEvent,
+  projectActivityVersion,
   projectInboxItems,
   projectOpenInput,
+  projectQuotaOpenInput,
   projectStatusMessageKey,
   projectStatusTone,
   sortAgentsForWork,
@@ -68,7 +71,8 @@ interface ProjectDetailResponse {
   tasks: TaskItem[];
   taskCountByStatus: Record<string, number>;
   conversationIds: string[];
-  activity: KernelEvent[];
+  // 响应里还有 activity[]，但本页不消费：活动区独立走 /api/projects/:ref/events
+  // （详情快照跟着窄判据刷新，活动跟着"任何本项目事件"刷新，两者节奏不同）
 }
 
 interface TaskItem {
@@ -102,6 +106,13 @@ const TAB_LABEL_KEY: Record<TabId, MessageKey> = {
 
 const TASKS_LIMIT = 200;
 const ACTIVITY_LIMIT = 100;
+/** 总览「最近活动」的窗口（活动标签页看全量窗口，总览只要最近几条）。 */
+const OVERVIEW_ACTIVITY_LIMIT = 20;
+/**
+ * 详情快照里的 activity 字段本页不再消费（活动区独立取数，见 ProjectActivityList）。
+ * activityLimit 的合法区间是 1-200（schemas.ts:555），所以取最小值 1 少搬点数据。
+ */
+const DETAIL_ACTIVITY_LIMIT = 1;
 
 function ProjectStatusBadge(props: { status: string }) {
   const t = useT();
@@ -181,17 +192,21 @@ function ProjectCockpit(props: {
   const [tab, setTab] = useState<TabId>('overview');
 
   const events = useLiveEvents(props.hub, projectOpenInput(projectId));
+  // quota 事件不挂 projectId（内核只给 type/actor/payload），上面那条 {projectId}
+  // 过滤的订阅永远收不到它们——厂商池必须从自己这条 types 过滤的订阅上数
+  const quotaEvents = useLiveEvents(props.hub, projectQuotaOpenInput(projectId));
+
   const detailVersion = eventCount(events, isProjectDetailRefreshEvent);
   const dagVersion = eventCount(events, isDagRefreshEvent);
   const agentsVersion = eventCount(events, isAgentsRefreshEvent);
   const inboxVersion = eventCount(events, isInboxRefreshEvent);
-  const quotaVersion = eventCount(events, isQuotaRefreshEvent);
-  // 活动清单本身就是事件投影：任何项目事件都算数
-  const activityVersion = events.length;
+  const quotaVersion = eventCount(quotaEvents, isQuotaRefreshEvent);
+  // 活动区判据只有这一份：总览的「最近活动」与「活动」标签页共用
+  const activityVersion = projectActivityVersion(events);
 
   const detail = useApiGet<ProjectDetailResponse>(
     api,
-    `/api/projects/${encodeURIComponent(projectId)}?activityLimit=20`,
+    `/api/projects/${encodeURIComponent(projectId)}?activityLimit=${DETAIL_ACTIVITY_LIMIT}`,
     detailVersion,
   );
   const agents = useApiGet<{ agents: AgentItem[] }>(
@@ -199,9 +214,11 @@ function ProjectCockpit(props: {
     `/api/agents?projectId=${encodeURIComponent(projectId)}`,
     agentsVersion,
   );
+  // limit 省略 = 全部可达（task-routes.ts:378-385）。带 limit 的话切窗是**跨全部项目**
+  // 先切再按 projectId 过滤：本项目的待办排在第 110 位时就会被显示成"暂无待处理事项"
   const inbox = useApiGet<{ items: InboxItemLite[]; count: number }>(
     api,
-    '/api/inbox?limit=100',
+    '/api/inbox',
     inboxVersion,
   );
   const pools = useApiGet<{ pools: QuotaPool[] }>(api, '/api/quota/pools', quotaVersion);
@@ -335,18 +352,18 @@ function ProjectCockpit(props: {
             onSelect={props.onSelect}
           />
 
-          <section
-            className={`${styles.section} ${styles.sectionWide}`}
-            aria-label={t('dashboard.project.activity.title')}
-          >
-            <h3 className={styles.sectionTitle}>{t('dashboard.project.activity.title')}</h3>
-            {project !== null && project.activity.length === 0 ? (
-              <p className={styles.empty}>{t('dashboard.project.activity.empty')}</p>
-            ) : null}
-            {project !== null && project.activity.length > 0 ? (
-              <EventRows events={project.activity} />
-            ) : null}
-          </section>
+          {/* 最近活动：与「活动」标签页同一条数据路径（/api/projects/:ref/events）
+              和同一个刷新判据（activityVersion）。此前它随项目详情一起拉、跟着
+              窄判据刷新，于是 observer.plan.parsed 一类事件到达时它就陈旧 */}
+          <ProjectActivityList
+            projectId={projectId}
+            api={api}
+            version={activityVersion}
+            limit={OVERVIEW_ACTIVITY_LIMIT}
+            titleKey="dashboard.project.activity.title"
+            emptyKey="dashboard.project.activity.empty"
+            wide
+          />
         </div>
       ) : null}
 
@@ -394,7 +411,15 @@ function ProjectCockpit(props: {
 
       {/* ---- 活动（事件按 project_id 投影） ---- */}
       {tab === 'activity' ? (
-        <ActivityTab projectId={projectId} api={api} version={activityVersion} />
+        <ProjectActivityList
+          projectId={projectId}
+          api={api}
+          version={activityVersion}
+          limit={ACTIVITY_LIMIT}
+          titleKey="dashboard.activity.title"
+          emptyKey="dashboard.activity.empty"
+          showSourceNote
+        />
       ) : null}
     </div>
   );
@@ -449,33 +474,58 @@ function TasksTab(props: {
   );
 }
 
-function ActivityTab(props: { projectId: string; api: DashboardMountProps['api']; version: number }) {
+/**
+ * 项目活动区：总览的「最近活动」与「活动」标签页共用这一个组件。
+ *
+ * 两处同一条数据路径（GET /api/projects/:ref/events = 事件按 project_id 的投影）、
+ * 同一个刷新判据（projectActivityVersion）、同一套"没列全"提示。让两处对
+ * "什么算活动、什么时候该刷"有两种说法，正是主脑实机撞到的那条缺陷。
+ */
+function ProjectActivityList(props: {
+  projectId: string;
+  api: DashboardMountProps['api'];
+  version: number;
+  limit: number;
+  titleKey: MessageKey;
+  emptyKey: MessageKey;
+  /** 活动标签页显示"事件按 project_id 投影"的来源说明；总览里不占篇幅 */
+  showSourceNote?: boolean;
+  wide?: boolean;
+}) {
   const t = useT();
   const list = useApiGet<{ projectId: string; events: KernelEvent[]; count: number }>(
     props.api,
-    `/api/projects/${encodeURIComponent(props.projectId)}/events?order=desc&limit=${ACTIVITY_LIMIT}`,
+    `/api/projects/${encodeURIComponent(props.projectId)}/events?order=desc&limit=${props.limit}`,
     props.version,
   );
+  const events = list.data?.events ?? null;
   return (
-    <section className={styles.section} aria-label={t('dashboard.activity.title')}>
+    <section
+      className={props.wide === true ? `${styles.section} ${styles.sectionWide}` : styles.section}
+      aria-label={t(props.titleKey)}
+    >
       <h3 className={styles.sectionTitle}>
-        {t('dashboard.activity.title')}
+        {t(props.titleKey)}
         {list.data !== null ? (
           <span className={styles.count}>{formatNumber(list.data.count)}</span>
         ) : null}
       </h3>
-      <p className={styles.note}>{t('dashboard.activity.note')}</p>
+      {props.showSourceNote === true ? (
+        <p className={styles.note}>{t('dashboard.activity.note')}</p>
+      ) : null}
       <SectionStatus
         loading={list.loading}
         errorMessage={list.error?.message ?? null}
-        empty={list.data !== null && list.data.events.length === 0}
-        emptyKey="dashboard.activity.empty"
+        empty={events !== null && events.length === 0}
+        emptyKey={props.emptyKey}
       />
-      {list.data !== null && list.data.events.length > 0 ? (
+      {events !== null && events.length > 0 ? (
         <>
-          <EventRows events={list.data.events} />
-          {list.data.events.length >= ACTIVITY_LIMIT ? (
-            <p className={styles.note}>{t('dashboard.activity.limitNote', { count: ACTIVITY_LIMIT })}</p>
+          <EventRows events={events} />
+          {isLimitReached(events.length, props.limit) ? (
+            <p className={styles.note}>
+              {t('dashboard.activity.limitNote', { count: props.limit })}
+            </p>
           ) : null}
         </>
       ) : null}
@@ -487,7 +537,7 @@ function ActivityTab(props: { projectId: string; api: DashboardMountProps['api']
 export function ProjectDashboard(props: DashboardMountProps & { projectRef: string }) {
   const resolve = useApiGet<ProjectDetailResponse>(
     props.api,
-    `/api/projects/${encodeURIComponent(props.projectRef)}?activityLimit=1`,
+    `/api/projects/${encodeURIComponent(props.projectRef)}?activityLimit=${DETAIL_ACTIVITY_LIMIT}`,
   );
   if (resolve.data === null) {
     return (

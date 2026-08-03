@@ -38,9 +38,12 @@ export const zhDashboard = {
   'dashboard.workspace.subtitle': '跨项目聚合：状态 · 异常 · 预算 · 待审批',
   'dashboard.workspace.projects.title': '跨项目状态',
   'dashboard.workspace.projects.empty': '暂无项目',
+  // 清单顶到窗口上限就得如实说没列全——响应的 count 是截断后的条数，不是总数
+  'dashboard.workspace.projects.more': '仅显示 {count} 个项目，其余未列出',
   'dashboard.workspace.tasksSummary': '任务概况',
   'dashboard.workspace.decisions.title': '待审批 / 待验收',
   'dashboard.workspace.decisions.empty': '暂无待你拍板的事项',
+  'dashboard.workspace.inbox.more': '仅显示 {shown} 条，收件箱共 {total} 条',
   'dashboard.workspace.exceptions.title': '异常',
   'dashboard.workspace.exceptions.empty': '一切正常，暂无异常',
   'dashboard.workspace.blockedTasks': '阻塞任务 {count} 个',

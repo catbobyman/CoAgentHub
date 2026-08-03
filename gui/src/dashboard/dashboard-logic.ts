@@ -22,6 +22,18 @@ import { PLAN_NODE_MARKS, type PlanNodeMark } from '../../../src/kernel/observer
 import { domainOf } from '../store/event-shapes.js';
 import type { TaskStatusTone } from '../store/task-status.js';
 import type { TimelineFilter } from '../store/timeline.js';
+import {
+  QUOTA_EVENT_TYPES,
+  isInboxRefreshEvent,
+  isQuotaRefreshEvent,
+  quotaOpenInput,
+  refreshVersion,
+} from '../store/event-refresh.js';
+import {
+  isDecisionNotification,
+  severityTone,
+  type SeverityTone,
+} from '../store/notification-kinds.js';
 import type { MessageKey } from '../i18n/index.js';
 
 // ---------------------------------------------------------------------------
@@ -38,6 +50,17 @@ export interface OpenInput {
 /** 项目驾驶舱订阅：按 projectId 过滤（task.* 事件带 projectId 关联，看得到）。 */
 export function projectOpenInput(projectId: string): OpenInput {
   return { id: `dashboard:project:${projectId}`, filter: { projectId }, since: null };
+}
+
+/**
+ * 驾驶舱的厂商池订阅。**必须与 projectOpenInput 分开**：quota 事件在内核里
+ * 不挂 projectId（quota/pool.ts 的 eventLog.append 只给 type/actor/payload），
+ * 从 {projectId} 过滤的那条订阅里数它们永远数出 0——人盯着驾驶舱时厂商池
+ * 被冻结，面板会一直显示「正常」。判据与过滤条件在 store/event-refresh 同源，
+ * 检查器（inspector:quota）用的是同一份。
+ */
+export function projectQuotaOpenInput(projectId: string): OpenInput {
+  return quotaOpenInput(`dashboard:project:${projectId}:quota`);
 }
 
 /** 工作台订阅：无过滤 tail（与外壳的 shell:tail 并存，同一条 WS 多路复用）。 */
@@ -65,9 +88,29 @@ export function isDagRefreshEvent(type: string): boolean {
   );
 }
 
-/** 项目详情（目标/状态/任务计数/最近活动）重拉判据。 */
+/**
+ * 项目详情（目标 / 状态 / 任务计数）重拉判据。
+ *
+ * **刻意窄**：项目详情是聚合快照，没必要被高频的 agent.message/tool 流拉着重取。
+ * 「最近活动」曾经跟着这条判据走（活动随详情一起拉），于是 observer.* / space.* /
+ * team.channel.message / approval.* / notification.* 到达时活动区陈旧——主脑实机
+ * 坐实过：内核已有 4 条项目事件，总览仍显示 3 条。现在活动区独立取数、
+ * 走 projectActivityVersion，详情这条判据保持窄。
+ */
 export function isProjectDetailRefreshEvent(type: string): boolean {
   return type.startsWith('project.') || type.startsWith('task.') || type.startsWith('conversation.');
+}
+
+/**
+ * 项目活动区的刷新版本号。
+ *
+ * 活动清单本身就是「事件按 project_id 的投影」（GET /api/projects/:ref/events），
+ * 而驾驶舱订阅已按 projectId 过滤——**落进来的每一条都属本项目，因此每一条都算活动**。
+ * 总览的「最近活动」与「活动」标签页共用这一个判据：两处对"什么算活动"只能有
+ * 一个说法，否则同一份数据在两个位置显示出不同的新旧程度。
+ */
+export function projectActivityVersion(events: readonly { type: string }[]): number {
+  return events.length;
 }
 
 /** 项目 Agents 区重拉判据（生命周期与进程事件；高频的 message/tool 流不触发）。 */
@@ -75,15 +118,15 @@ export function isAgentsRefreshEvent(type: string): boolean {
   return type.startsWith('agent.lifecycle.') || type.startsWith('agent.process.');
 }
 
-/** 收件箱投影重拉判据（Inbox 的唯一来源是 notification.*）。 */
-export function isInboxRefreshEvent(type: string): boolean {
-  return type.startsWith('notification.');
-}
-
-/** 厂商池重拉判据（quota 事件不挂 taskId/projectId，靠无过滤订阅看到）。 */
-export function isQuotaRefreshEvent(type: string): boolean {
-  return type.startsWith('notification.quota.');
-}
+// 收件箱与厂商池的刷新判据已上移共享：store/event-refresh.ts。
+// 收口前这里的 isInboxRefreshEvent 硬编码 'notification.'（inbox-logic 用的是
+// 内核导出的 NOTIFICATION_TYPE_PREFIX），isQuotaRefreshEvent 按前缀而检查器按
+// 两元素白名单——同一条事件两个面给不同答案。现在各留调用点，规则一份。
+export {
+  QUOTA_EVENT_TYPES,
+  isInboxRefreshEvent,
+  isQuotaRefreshEvent,
+};
 
 /** 工作台跨项目状态（/api/status 与项目列表）重拉判据。 */
 const WORKSPACE_STATUS_DOMAINS = new Set(['task', 'project', 'emergency', 'kernel']);
@@ -92,19 +135,10 @@ export function isWorkspaceStatusRefreshEvent(type: string): boolean {
 }
 
 /**
- * 事件流 → 刷新版本号：符合判据的事件计数（inspector-logic.refreshVersion 的
- * 同构副本；两个并行面各持己份，与 room/inspector 的既有分界一致）。
+ * 事件流 → 刷新版本号。实现已上移共享（store/event-refresh.ts 的 refreshVersion）；
+ * 驾驶舱这边的既有调用点与测试仍用 eventCount 这个名字，行为不变。
  */
-export function eventCount(
-  events: readonly { type: string }[],
-  predicate: (type: string) => boolean,
-): number {
-  let version = 0;
-  for (const event of events) {
-    if (predicate(event.type)) version += 1;
-  }
-  return version;
-}
+export const eventCount = refreshVersion;
 
 // ---------------------------------------------------------------------------
 // DAG 视图（GET /api/projects/:ref/dag 的结构投影 + 分层布局）
@@ -288,11 +322,10 @@ export interface InboxItemLite {
   projectId: string | null;
 }
 
-/** 要人拍板的两类：审批请求与验收请求（api-surface §2.2 notification 族）。 */
-export const DECISION_ITEM_TYPES: readonly string[] = [
-  'notification.approval.requested',
-  'notification.task.review_required',
-];
+// 「要人拍板」的判据已上移共享：store/notification-kinds.ts 的 isDecisionNotification
+// （审批走**前缀**匹配，验收走全等）。收口前这里抄了一份类型字符串数组、
+// inbox-logic 又全等硬判一次——内核作者在 task-routes.ts:414-419 点名警告过这形态。
+export { isDecisionNotification };
 
 export interface InboxSplit<T> {
   /** 待你拍板（审批/验收） */
@@ -311,7 +344,7 @@ export function splitInboxItems<T extends { type: string; severity: string }>(
   const exceptions: T[] = [];
   const rest: T[] = [];
   for (const item of items) {
-    if (DECISION_ITEM_TYPES.includes(item.type)) decisions.push(item);
+    if (isDecisionNotification(item.type)) decisions.push(item);
     else if (item.severity === 'warn' || item.severity === 'error') exceptions.push(item);
     else rest.push(item);
   }
@@ -331,16 +364,81 @@ export function projectInboxItems<T extends { projectId: string | null }>(
   return items.filter((item) => item.projectId === projectId);
 }
 
-export function severityTone(severity: string): TaskStatusTone {
-  if (severity === 'error') return 'danger';
-  if (severity === 'warn') return 'warn';
-  return 'neutral';
+// severity → 色调已上移共享（store/notification-kinds.ts）；SeverityTone 是
+// TaskStatusTone 的子集，ToneBadge 直接吃得下。文案键**不**上移：i18n 分片有
+// 所有权（dashboard.* 与 inbox.* 各自登记），跨分片共用键会让两片互相踩。
+export { severityTone };
+export type { SeverityTone };
+
+const SEVERITY_MESSAGE_KEY: Record<string, MessageKey> = {
+  info: 'dashboard.severity.info',
+  warn: 'dashboard.severity.warn',
+  error: 'dashboard.severity.error',
+};
+
+/**
+ * severity → 文案键；**认不出返回 null，调用侧原样直显**。
+ *
+ * 与同文件 asTaskStatus/asAgentState/asProjectStatus/asDagMark 同一条纪律：
+ * 收口前这里认不出就落回「提示」——把一个内核新加的 severity（比如 fatal）
+ * 显示成最轻的那一档，是猜错了还装作没猜。
+ */
+export function severityMessageKey(severity: string): MessageKey | null {
+  return SEVERITY_MESSAGE_KEY[severity] ?? null;
 }
 
-export function severityMessageKey(severity: string): MessageKey {
-  if (severity === 'error') return 'dashboard.severity.error';
-  if (severity === 'warn') return 'dashboard.severity.warn';
-  return 'dashboard.severity.info';
+// ---------------------------------------------------------------------------
+// 「取数失败」与「没列全」的判定（把沉默的谎话变成显式的话）
+// ---------------------------------------------------------------------------
+
+/** 多个取数来源的错误合并：第一条非空即展示（一条都没有返回 null）。 */
+export function firstErrorMessage(
+  errors: readonly (string | null | undefined)[],
+): string | null {
+  for (const message of errors) {
+    if (message !== null && message !== undefined && message !== '') return message;
+  }
+  return null;
+}
+
+/**
+ * 工作台「异常」区的空态判定。
+ *
+ * 每一路的入参语义是 **null = 还没拿到（加载中或拉失败）**、数字 = 已拿到的条数。
+ * 只有四路**全部**拿到且全部为 0，才敢说"一切正常"。收口前的写法把
+ * `split === null` 同时当成"加载中"和"拉失败"，于是 /api/inbox 返回 500 时
+ * 这一区会打出「一切正常，暂无异常」——取数失败显示成一切正常是本仓明令要抓
+ * 的一类缺陷，比报错难看得多。
+ */
+export function exceptionsAreaEmpty(counts: {
+  inboxExceptions: number | null;
+  errorAgents: number | null;
+  frozenPools: number | null;
+  blockedTasks: number | null;
+}): boolean {
+  const lanes = [
+    counts.inboxExceptions,
+    counts.errorAgents,
+    counts.frozenPools,
+    counts.blockedTasks,
+  ];
+  return lanes.every((lane) => lane === 0);
+}
+
+/**
+ * 「这个清单没列全」的判定。
+ *
+ * 两种线上形态各一条：
+ * - 响应带投影总数（/api/inbox 的 count 是**截窗口前**的总数）→ 窗口条数 < 总数即没列全；
+ * - 响应不带总数、只有 limit（/api/projects 的 count 是 projects.length，即
+ *   **截断之后**的条数，拿它当总数就是在说谎）→ 拿到的条数顶到 limit 即可能没列全。
+ */
+export function isWindowTruncated(shown: number, total: number): boolean {
+  return shown < total;
+}
+
+export function isLimitReached(shown: number, limit: number): boolean {
+  return shown >= limit;
 }
 
 // ---------------------------------------------------------------------------
