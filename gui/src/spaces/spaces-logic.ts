@@ -246,7 +246,12 @@ export function reachabilityPath(from: SpaceMemberRef, to: SpaceMemberRef): stri
 export interface SpaceWriteRequest {
   method: 'POST' | 'DELETE';
   path: string;
-  body: Record<string, string>;
+  /**
+   * 请求体。值类型是 unknown 而不是 string：建空间的 `members` 是字符串数组
+   * （3B），把它硬塞进 Record<string,string> 只能靠 JSON 预串一次，那等于在
+   * GUI 里再造一层序列化。
+   */
+  body: Record<string, unknown>;
 }
 
 /** 加成员：`POST /api/spaces/:ref/members`，actor 由服务端默认成 human。 */
@@ -297,6 +302,67 @@ export function transitionRequest(
     path: `/api/spaces/${encodeURIComponent(spaceRef)}/${trigger}`,
     body: trimmed === '' ? {} : { note: trimmed },
   };
+}
+
+// ---------------------------------------------------------------------------
+// 建空间（28 号票三档 3B）：人的编排入口，POST /api/spaces
+// ---------------------------------------------------------------------------
+
+/** createSpaceSchema 的 title 上限（z.string().min(1).max(200)）。 */
+export const SPACE_TITLE_MAX = 200;
+
+/** createSpaceSchema 的 members 条数上限（z.array(memberRef).max(200)）。 */
+export const SPACE_MEMBERS_MAX = 200;
+
+/**
+ * 建空间的请求体。
+ *
+ * **只有 title / actor / members / idempotencyKey 四个键**（createSpaceSchema，
+ * schemas.ts:626-640）。`kind` / `status` / `origin` 一个都不能传——不是"传了没用"
+ * 而是 strictObject 直接 400：人建的空间恒为会话空间，状态只能经状态机迁移。
+ * actor 也不传：REST 的默认 actor 就是 human，显式传一遍等于在 GUI 里多留一处
+ * 会漂移的默认值。
+ */
+export type CreateSpacePayload = { title: string; members?: string[] };
+
+/**
+ * 装配建空间的请求体。
+ *
+ * - title 先 trim 再截到 200（超一个字就被 max(200) 拒）；
+ * - members **为空时不带这个键**：`members: []` 与不传在内核里同义（创建者恒被
+ *   加入，service.ts:1617-1633），但空数组是往 strictObject 里塞的一个纯噪音键；
+ * - 成员一律经 {@link memberKey}（= 内核的 formatMemberRef）成串，`human` 是裸串
+ *   ——写成 `human:` 会被 parseMemberRef 的 `sep === length-1` 分支判成 400。
+ */
+export function buildCreateSpacePayload(input: {
+  title: string;
+  members: readonly SpaceMemberRef[];
+}): CreateSpacePayload {
+  const title = input.title.trim().slice(0, SPACE_TITLE_MAX);
+  const members = input.members.slice(0, SPACE_MEMBERS_MAX).map(memberKey);
+  return { title, ...(members.length === 0 ? {} : { members }) };
+}
+
+/** 建空间：`POST /api/spaces`，与增删成员/冻结同走 runSpaceWrite 这一条通道。 */
+export function createSpaceRequest(input: {
+  title: string;
+  members: readonly SpaceMemberRef[];
+}): SpaceWriteRequest {
+  return { method: 'POST', path: '/api/spaces', body: buildCreateSpacePayload(input) };
+}
+
+/** title 必填且 ≤200（trim 后判定，与发出去的值同源）。 */
+export function spaceTitleValid(title: string): boolean {
+  const trimmed = title.trim();
+  return trimmed !== '' && trimmed.length <= SPACE_TITLE_MAX;
+}
+
+/**
+ * `POST /api/spaces` 的响应：SpaceDetail 摊平 + 一条 conversation
+ * （space-routes.ts:81-83；201）。空间与它的会话线程是一起诞生的。
+ */
+export interface SpaceCreatedResponse extends SpaceDetailResponse {
+  conversation: { id: string };
 }
 
 // ---------------------------------------------------------------------------

@@ -39,6 +39,8 @@ export const zhSpaces = {
   // 内核只有 freeze 没有删除，建之前说清楚
   'spaces.create.irreversibleNote': '空间建好后只能冻结、不能删除。',
   'spaces.create.pending': '正在创建…',
+  // 建空间的 400 会把「哪个 memberRef 解析不出来」放进 details，只显示 message 看不见它
+  'spaces.create.errorTitle': '空间没能建出来',
 
   // ---- 过滤器 ----
   'spaces.filter.kind': '类型',

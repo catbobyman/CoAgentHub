@@ -392,3 +392,32 @@
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
+
+/* ---- 28 号票三档 3B：建空间入口（只增不改） ---- */
+
+/* 页头的动作按钮，形态照 dashboard.module.css 的 .headerAction */
+.headerAction {
+  border: 1px solid var(--cah-line);
+  padding: 4px 12px;
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.headerAction:hover {
+  filter: brightness(0.96);
+}
+
+/* 对话框内部（承载在 shell/Dialog 面板里）：不再套 .form 的边框与底色 */
+.dialogForm {
+  display: grid;
+  gap: 10px;
+}
+
+.dialogField {
+  display: grid;
+  gap: 6px;
+}

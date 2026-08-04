@@ -13,6 +13,23 @@ import {
   quotaOpenInput,
   refreshVersion,
 } from '../store/event-refresh.js';
+import { TASK_STATUSES } from '../../../src/kernel/tasks/state-machine.js';
+import { SPACE_STATUSES, type SpaceStatus } from '../../../src/kernel/spaces/state-machine.js';
+import { spaceStatusMessageKey, spaceStatusTone } from '../spaces/spaces-logic.js';
+import {
+  agentStateMessageKey,
+  agentStateTone,
+  asAgentState,
+  asProjectStatus,
+  projectStatusMessageKey,
+  projectStatusTone,
+} from '../dashboard/dashboard-logic.js';
+import {
+  taskStatusMessageKey,
+  taskStatusTone,
+  type TaskStatusTone,
+} from '../store/task-status.js';
+import type { SelectedObject } from '../shell/routing.js';
 import type { MessageKey } from '../i18n/index.js';
 
 /** 任务检查器的订阅 id（与房间的 `room:task:<id>` 并存，同一条 WS 连接多路复用）。 */
@@ -381,4 +398,354 @@ export function fileRows(entries: readonly TaskFileEntry[]): FileRowModel[] {
           : [],
     };
   });
+}
+
+// ===========================================================================
+// 3B（28 号票三档）：会话 / 频道（团队）/ 项目 三个检查器的纯规则
+//
+// 三个检查器与上面的任务七区并列，各自开一条订阅、各自拉各自的 REST。判据、
+// 端点路径、行模型全在这里，组件只画——与 3A 同一条纪律。
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 展示映射的三个"认不出就原样直显"投影
+//
+// 色调与标签键**一律引现成的**（项目状态在 dashboard-logic、任务状态在
+// store/task-status、空间状态在 spaces-logic）：同一个枚举在两处各有一份映射，
+// 内核加一档时必然漏改其一，症状是同一个状态在两个面显示成不同的东西。
+// 这里只补一层"线上字符串认不出怎么办"的归一——三个 as* 都返回 null，
+// 调用侧原样直显内核文本，不猜标签。
+// ---------------------------------------------------------------------------
+
+/** 一个枚举值的展示投影：认得出给标签键，认不出给原文（labelKey 为 null）。 */
+export interface EnumBadgeView {
+  labelKey: MessageKey | null;
+  /** 内核原文（labelKey 为 null 时视图直显它） */
+  raw: string;
+  tone: TaskStatusTone;
+}
+
+export function asSpaceStatus(value: string): SpaceStatus | null {
+  return (SPACE_STATUSES as readonly string[]).includes(value) ? (value as SpaceStatus) : null;
+}
+
+/** 协作空间 status → 徽章投影（active/frozen；键与色调复用 spaces-logic）。 */
+export function spaceStatusView(status: string): EnumBadgeView {
+  const known = asSpaceStatus(status);
+  if (known === null) return { labelKey: null, raw: status, tone: 'neutral' };
+  return { labelKey: spaceStatusMessageKey(known), raw: status, tone: spaceStatusTone(known) };
+}
+
+/** 项目 status → 徽章投影（键与色调复用 dashboard-logic，驾驶舱与检查器同色）。 */
+export function projectStatusView(status: string): EnumBadgeView {
+  const known = asProjectStatus(status);
+  if (known === null) return { labelKey: null, raw: status, tone: 'neutral' };
+  return { labelKey: projectStatusMessageKey(known), raw: status, tone: projectStatusTone(known) };
+}
+
+/** Agent state → 徽章投影（键与色调复用 dashboard-logic）。 */
+export function agentStateView(state: string): EnumBadgeView {
+  const known = asAgentState(state);
+  if (known === null) return { labelKey: null, raw: state, tone: 'neutral' };
+  return { labelKey: agentStateMessageKey(known), raw: state, tone: agentStateTone(known) };
+}
+
+// ---------------------------------------------------------------------------
+// Agent 画像 join（内核不做这个 join：空间成员行、项目 leader 都只给 id）
+// ---------------------------------------------------------------------------
+
+/** `GET /api/agents` 清单里检查器用得着的那部分。 */
+export interface AgentProfile {
+  id: string;
+  name: string;
+  state: string;
+}
+
+/** join 结果。found=false 时 name 落回 id、state 为 null——绝不编一个名字出来。 */
+export interface AgentJoin {
+  id: string;
+  name: string;
+  state: string | null;
+  found: boolean;
+}
+
+/**
+ * agentId → 画像。
+ *
+ * `agents` 为 null = 清单还没到（或拉失败）：与"清单到了但这个 id 不在里面"
+ * 同样落回 id 展示。两种情形都不是错误——Agent 可能已被删除，而一条成员/leader
+ * 记录仍指着它，那正是要如实显示 id 的时候。
+ */
+export function joinAgent(
+  agents: ReadonlyMap<string, AgentProfile> | null,
+  agentId: string,
+): AgentJoin {
+  const found = agents?.get(agentId);
+  if (found === undefined) return { id: agentId, name: agentId, state: null, found: false };
+  return { id: agentId, name: found.name, state: found.state, found: true };
+}
+
+// ---------------------------------------------------------------------------
+// 会话检查器
+// ---------------------------------------------------------------------------
+
+/** 会话检查器的订阅 id（与房间的会话订阅并存，同一条 WS 多路复用）。 */
+export function conversationSubscriptionId(conversationId: string): string {
+  return `inspector:conversation:${conversationId}`;
+}
+
+export function conversationDetailPath(conversationId: string): string {
+  return `/api/conversations/${encodeURIComponent(conversationId)}`;
+}
+
+/**
+ * 会话 → 它的协作空间详情端点。
+ *
+ * `/api/spaces/:ref` 的 ref 显式接受 `conversation:cnv_…` 形态（space-routes.ts
+ * 的 `:ref` 注释 + spaces/service.ts resolve），响应带 `space.status` 与
+ * 自带 addedBy/addedAt 的 members——**会话的成员权威在这里**，不是
+ * `conversation.participants`（后者没有审计字段，看不出是谁拉进来的）。
+ */
+export function conversationSpaceDetailPath(conversationId: string): string {
+  return `/api/spaces/${encodeURIComponent(`conversation:${conversationId}`)}`;
+}
+
+/**
+ * 会话检查器重拉判据。
+ *
+ * 两个前缀都要：`conversation.*` 管本体（改标题、物化任务、派单失败都会动
+ * updatedAt 与 links），`space.*` 管线程状态与成员——会话主体空间的事件带
+ * conversationId 关联（spaces/service.ts 的 correlationOf：subjectType=conversation
+ * → conversationId），所以按 conversationId 过滤的这条订阅看得到它们。
+ */
+export function isConversationRefreshEvent(type: string): boolean {
+  return type.startsWith('conversation.') || type.startsWith('space.');
+}
+
+/** `GET /api/conversations/:id` 响应里的一条关联（targetType 是内核枚举）。 */
+export interface ConversationLinkLike {
+  targetType: string;
+  targetId: string;
+}
+
+const LINK_LABEL_KEYS: Record<string, MessageKey> = {
+  project: 'inspector.conversation.link.project',
+  task: 'inspector.conversation.link.task',
+  team: 'inspector.conversation.link.team',
+  agent: 'inspector.conversation.link.agent',
+};
+
+/**
+ * 关联条目 → 导航目标。
+ *
+ * 注意 team 走 `name` 而不是 `id`：团队的寻址键就是目录名（AgentRecord.teamId
+ * 存的也是它）。认不出的 targetType 返回 null——条目照样显示（内核有关联这件事
+ * 不能瞒），只是不可点，而不是跳去一个猜出来的地址。
+ */
+export function conversationLinkTarget(link: ConversationLinkLike): SelectedObject | null {
+  switch (link.targetType) {
+    case 'project':
+      return { kind: 'project', id: link.targetId };
+    case 'task':
+      return { kind: 'task', id: link.targetId };
+    case 'team':
+      return { kind: 'team', name: link.targetId };
+    case 'agent':
+      return { kind: 'agent', id: link.targetId };
+    default:
+      return null;
+  }
+}
+
+/** 关联区一行：类型标签（认不出为 null，视图直显 targetType）+ 导航目标。 */
+export interface ConversationLinkRow {
+  targetType: string;
+  targetId: string;
+  labelKey: MessageKey | null;
+  target: SelectedObject | null;
+}
+
+export function conversationLinkRows(
+  links: readonly ConversationLinkLike[],
+): ConversationLinkRow[] {
+  return links.map((link) => ({
+    targetType: link.targetType,
+    targetId: link.targetId,
+    labelKey: LINK_LABEL_KEYS[link.targetType] ?? null,
+    target: conversationLinkTarget(link),
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// 频道（团队）检查器
+// ---------------------------------------------------------------------------
+
+export function teamSubscriptionId(teamName: string): string {
+  return `inspector:team:${teamName}`;
+}
+
+/**
+ * 团队详情端点。**一个查询参数都不许带**：内核那条路由的 query schema 是
+ * `z.strictObject({})`（team-routes.ts），带任何参数直接 400。
+ */
+export function teamDetailPath(teamName: string): string {
+  return `/api/teams/${encodeURIComponent(teamName)}`;
+}
+
+/**
+ * 团队检查器重拉判据。
+ *
+ * `team.*` 管编制本身（建团队/加人/去人/实例化）；`agent.lifecycle.*` 管实例——
+ * 一个成员位有没有活人，是 Agent 的生死决定的，不是团队资产文件决定的。
+ * 订阅按 `teamId` 过滤，两类事件都带得上（AgentRecord.teamId 存的就是团队名，
+ * agents/events.ts 把它挂进关联字段；teams/service.ts 各处 append 同样带 teamId）。
+ */
+export function isTeamRefreshEvent(type: string): boolean {
+  return type.startsWith('team.') || type.startsWith('agent.lifecycle.');
+}
+
+/** teamView.members[].instances[] 的投影（team-routes.ts 的 agentView 子集）。 */
+export interface TeamInstanceLike {
+  id: string;
+  name: string;
+  state: string;
+}
+
+/** teamView.members[] 的投影（memberView 里编制区用得着的那部分）。 */
+export interface TeamMemberLike {
+  name: string;
+  role: string;
+  vendor: string;
+  instances?: TeamInstanceLike[];
+}
+
+/** 编制区一行：一个**成员位**（槽），instances 才是活人。 */
+export interface TeamSlotRow {
+  name: string;
+  role: string;
+  vendor: string;
+  instances: TeamInstanceLike[];
+  instanceCount: number;
+  /** 有没有活实例。false = 这个位只是模板，此刻没人在岗 */
+  instantiated: boolean;
+}
+
+/**
+ * 成员位 → 编制行。
+ *
+ * 成员位是槽、`instances[]` 才是活人（room-logic.ts mentionOptionsOf 的同款判据：
+ * 成员位 `dev` 实例化出来的 Agent 叫 `frontend-dev`，两个命名空间）。把"有 3 个
+ * 成员位"说成"有 3 个 Agent 在干活"是这一区最容易犯的谎。
+ */
+export function teamSlotRows(members: readonly TeamMemberLike[]): TeamSlotRow[] {
+  return members.map((member) => {
+    const instances = member.instances ?? [];
+    return {
+      name: member.name,
+      role: member.role,
+      vendor: member.vendor,
+      instances,
+      instanceCount: instances.length,
+      instantiated: instances.length > 0,
+    };
+  });
+}
+
+/** teamView.repos[] 的投影（exists 是内核现算的"路径此刻在不在"）。 */
+export interface TeamRepoLike {
+  name: string;
+  path: string;
+  description?: string | null;
+  exists: boolean;
+}
+
+/** 管辖范围一行。statusKey 必渲染——路径没了却不说，等于让人对着空目录派单。 */
+export interface TeamRepoRow {
+  name: string;
+  path: string;
+  exists: boolean;
+  statusKey: MessageKey;
+  tone: TaskStatusTone;
+}
+
+export function teamRepoRows(repos: readonly TeamRepoLike[]): TeamRepoRow[] {
+  return repos.map((repo) => ({
+    name: repo.name,
+    path: repo.path,
+    exists: repo.exists,
+    statusKey: repo.exists ? 'inspector.team.repoExists' : 'inspector.team.repoMissing',
+    tone: repo.exists ? 'ok' : 'danger',
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// 项目检查器
+// ---------------------------------------------------------------------------
+
+export function projectSubscriptionId(projectRef: string): string {
+  return `inspector:project:${projectRef}`;
+}
+
+/**
+ * 项目详情端点。query 只认 `activityLimit`（1..200），检查器不显示活动流，
+ * 因此一个参数都不带——默认 20 条活动随响应回来，读了不用即可。
+ */
+export function projectDetailPath(projectRef: string): string {
+  return `/api/projects/${encodeURIComponent(projectRef)}`;
+}
+
+/**
+ * 项目检查器重拉判据：`project.*`（状态迁移、leader 换人、属性改写）与
+ * `task.status.changed`（任务概况的计数直接跟着它变）。
+ *
+ * 刻意不含 `task.*` 全前缀：任务的高频事件（工具、消息）不改变这一区显示的任何
+ * 一格，跟着它们重拉只是白烧请求（与 dashboard-logic 那条"刻意窄"同款考量）。
+ */
+export function isProjectRefreshEvent(type: string): boolean {
+  return type.startsWith('project.') || type === 'task.status.changed';
+}
+
+/** 任务概况一行：状态 + 计数（labelKey 为 null = 内核给了个不认识的状态，直显原文）。 */
+export interface TaskCountRow {
+  status: string;
+  labelKey: MessageKey | null;
+  tone: TaskStatusTone;
+  count: number;
+}
+
+/**
+ * `taskCountByStatus` → 逐状态行。
+ *
+ * 它是 SQL 聚合的真数，但**是 Record 不是全键对象**：某状态一个任务都没有时那个
+ * 键根本不存在，读它必须 `?? 0`（直接读会拿到 undefined，渲染成 "NaN" 或空白）。
+ * 行序按状态机的 TASK_STATUSES；内核将来加态而目录没跟上时，taskStatusMessageKey
+ * 那侧编译期就红。认不出的键（老数据/新态）追加在后面，如实显示原文，不丢。
+ */
+export function taskCountRows(counts: Readonly<Record<string, number>>): TaskCountRow[] {
+  const rows: TaskCountRow[] = TASK_STATUSES.map((status) => ({
+    status,
+    labelKey: taskStatusMessageKey(status),
+    tone: taskStatusTone(status),
+    count: counts[status] ?? 0,
+  }));
+  for (const [status, count] of Object.entries(counts)) {
+    if ((TASK_STATUSES as readonly string[]).includes(status)) continue;
+    rows.push({ status, labelKey: null, tone: 'neutral', count: count ?? 0 });
+  }
+  return rows;
+}
+
+/**
+ * 项目任务总数 = `taskCountByStatus` 各值之和。
+ *
+ * **不能拿 `tasks.length` 当总数**：那个数组内核硬编码 limit 500，项目超过 500 单
+ * 时它会停在 500，而聚合计数是全量真数。认不出的状态键同样计入——总数少算一个
+ * 任务，比显示一个不认识的状态名糟糕得多。
+ */
+export function taskCountTotal(counts: Readonly<Record<string, number>>): number {
+  let total = 0;
+  for (const count of Object.values(counts)) {
+    if (typeof count === 'number' && Number.isFinite(count)) total += count;
+  }
+  return total;
 }

@@ -68,8 +68,10 @@ test('工作台聚合 → 项目驾驶舱五标签 → plan.md 重写后执行�
   for (const tab of ['总览', '任务', '团队', '仓库', '活动']) {
     await expect(page.getByRole('tab', { name: tab })).toBeVisible();
   }
-  await expect(page.getByText('当前目标')).toBeVisible();
-  await expect(page.getByText('验证驾驶舱要素齐备')).toBeVisible();
+  // 限定 main：3B 的项目检查器也会显示同一个目标，不限定范围会撞 strict mode
+  const cockpit = page.getByRole('main');
+  await expect(cockpit.getByText('当前目标')).toBeVisible();
+  await expect(cockpit.getByText('验证驾驶舱要素齐备')).toBeVisible();
   await expect(page.getByText('任务执行图')).toBeVisible();
   // exact：节点 id 徽标的元素文本恰为 id 本身；node-b 的"依赖：node-a"行不受 exact 命中
   await expect(page.getByText('node-a', { exact: true })).toBeVisible();

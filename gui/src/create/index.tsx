@@ -22,6 +22,11 @@
  * 纯规则（标题推导 / payload 构造 / 可提交性判定）在 create-logic.ts，
  * node:test 直测见 test/unit/gui-create-logic.test.ts。
  */
-export type { NewWorkPageProps, ProjectCreateDialogProps } from './types.js';
+export type {
+  NewWorkPageProps,
+  ProjectCreateDialogProps,
+  ManagerInitDialogProps,
+} from './types.js';
 export { NewWorkPage } from './NewWorkPage.js';
 export { ProjectCreateDialog } from './ProjectCreateDialog.js';
+export { ManagerInitDialog } from './ManagerInitDialog.js';

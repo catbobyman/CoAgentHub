@@ -18,6 +18,7 @@ import { useT, formatDateTime, formatNumber } from '../i18n/index.js';
 import { errorText } from '../api/error-text.js';
 import { useLiveEvents } from '../dashboard/hooks.js';
 import { FilterChips, SectionStatus, ToneBadge, TruncationNotice } from './bits.js';
+import { SpaceCreateDialog } from './SpaceCreateDialog.js';
 import {
   SPACES_PAGE_LIMIT,
   SPACE_KIND_OPTIONS,
@@ -55,6 +56,7 @@ export function SpacesLibrary(props: SpacesMountProps) {
   const [kind, setKind] = useState<SpaceKind | null>(null);
   const [status, setStatus] = useState<SpaceStatus | null>(null);
 
+  const [createOpen, setCreateOpen] = useState(false);
   const [spaces, setSpaces] = useState<SpaceView[] | null>(null);
   /** 最近一页的条数——判断"这一页装满没有"用它，不能用累计条数 */
   const [lastPageCount, setLastPageCount] = useState(0);
@@ -123,7 +125,17 @@ export function SpacesLibrary(props: SpacesMountProps) {
             {t('spaces.list.windowCount', { count: formatNumber(rows.length) })}
           </span>
         ) : null}
+        <button type="button" className={styles.headerAction} onClick={() => setCreateOpen(true)}>
+          {t('spaces.create.button')}
+        </button>
       </header>
+      {/* 建完直接进新空间的详情页；清单由 space.* 事件驱动重拉，这里不做乐观更新 */}
+      <SpaceCreateDialog
+        api={api}
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        onSelect={props.onSelect}
+      />
       <p className={styles.pageSubtitle}>{t('spaces.list.hint')}</p>
 
       <section className={styles.section} aria-label={t('shell.library.spaces')}>

@@ -1,0 +1,381 @@
+/*
+ * 团队资源面样式（28 号票三档 3B）。
+ * 颜色/圆角一律引用语义令牌（--cah-*），无裸值、无裸圆角阴影（gui-conventions 执法）。
+ * 形态照 spaces.module.css 的资源页（page / section / list / row / badge），
+ * 只补本面独有的三块：页头动作按钮、编制行的实例清单、弹窗里的编制表格。
+ */
+
+.page {
+  height: 100%;
+  overflow-y: auto;
+  padding: 18px 22px 28px;
+  color: var(--cah-text);
+  font-size: 13px;
+}
+
+.pageHeader {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.pageTitle {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.pageSubtitle {
+  margin: 0 0 12px;
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.count {
+  color: var(--cah-text-faint);
+  font-weight: 400;
+  font-size: 12px;
+}
+
+/* 页头右侧的动作区：把「新建团队」「打开频道」推到行尾 */
+.headerActions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.section {
+  background: var(--cah-surface-raised);
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-lg);
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+
+.sectionTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cah-text-muted);
+}
+
+.sectionCount {
+  margin-left: auto;
+  color: var(--cah-text-faint);
+  font-weight: 400;
+  font-size: 12px;
+}
+
+.loading,
+.empty {
+  color: var(--cah-text-faint);
+  font-size: 12px;
+  margin: 0;
+}
+
+.error {
+  margin: 4px 0;
+  padding: 6px 8px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-danger-soft);
+  color: var(--cah-danger);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.note {
+  margin: 8px 0 0;
+  color: var(--cah-text-faint);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+/*
+ * 不可逆提示与「你看到的不是全部」同档：用 warn 底色而不是脚注灰。
+ * 建团队没有撤销键（内核没有删团队端点），这句话必须先于按钮被看见。
+ */
+.warnNote {
+  margin: 8px 0 0;
+  padding: 6px 8px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-warn-soft);
+  color: var(--cah-warn);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.noticeLine {
+  margin: 6px 0 0;
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: var(--cah-text-faint);
+  overflow-wrap: anywhere;
+}
+
+/* ---- 徽章 ---- */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: var(--cah-radius-pill);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text-muted);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.badgeAccent {
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+}
+
+.badgeOk {
+  background: var(--cah-ok-soft);
+  color: var(--cah-ok);
+}
+
+.badgeWarn {
+  background: var(--cah-warn-soft);
+  color: var(--cah-warn);
+}
+
+.badgeDanger {
+  background: var(--cah-danger-soft);
+  color: var(--cah-danger);
+}
+
+/* ---- 列表 ---- */
+
+.list {
+  display: grid;
+  gap: 6px;
+}
+
+.row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-soft);
+}
+
+.rowButton {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rowButton:hover {
+  background: var(--cah-surface-hover);
+}
+
+.rowMain {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.rowMeta {
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* 编制行的实例清单：独占一行，永远看得见（藏起来的症状是"团队里三个 Agent
+   在烧额度，页面只看到两个"） */
+.rowInstances {
+  width: 100%;
+  margin: 2px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rowActions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.inlineButton {
+  border: 0;
+  padding: 2px 8px;
+  border-radius: var(--cah-radius-pill);
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.inlineButton:hover {
+  filter: brightness(0.96);
+}
+
+/* ---- 明细 dt/dd ---- */
+
+.detailList {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+}
+
+.detailRow {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.detailRow dt {
+  color: var(--cah-text-muted);
+  flex-shrink: 0;
+}
+
+.detailRow dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* ---- 按钮与动作条 ---- */
+
+.actionRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.button {
+  border: 1px solid var(--cah-line-input);
+  padding: 4px 12px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-input);
+  color: var(--cah-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.button:hover:enabled {
+  background: var(--cah-surface-hover);
+}
+
+.button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.buttonPrimary {
+  background: var(--cah-emphasis);
+  border-color: var(--cah-emphasis);
+  color: var(--cah-on-emphasis);
+}
+
+.buttonDanger {
+  background: var(--cah-danger-soft);
+  border-color: var(--cah-danger-soft);
+  color: var(--cah-danger);
+}
+
+/* ---- 表单（弹窗内） ---- */
+
+.formGrid {
+  display: grid;
+  gap: 10px;
+  min-width: 360px;
+  max-width: 560px;
+}
+
+.formField {
+  display: grid;
+  gap: 4px;
+}
+
+.formLabel {
+  font-size: 12px;
+  color: var(--cah-text-muted);
+}
+
+.formHint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--cah-text-faint);
+  line-height: 1.5;
+}
+
+.formInput {
+  font: inherit;
+  font-size: 13px;
+  color: var(--cah-text);
+  background: var(--cah-surface-input);
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-sm);
+  padding: 6px 8px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.formCheckboxRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--cah-text);
+  cursor: pointer;
+}
+
+.formActions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 2px;
+}
+
+/* 编制表：成员位名 / 角色 / 厂商 / 删这一行，四列对齐 */
+.memberDraftRow {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1.4fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.memberDraftList {
+  display: grid;
+  gap: 6px;
+}

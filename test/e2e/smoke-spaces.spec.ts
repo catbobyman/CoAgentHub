@@ -116,7 +116,9 @@ test('CLI 建空间加成员 → GUI 清单可见 → 详情看成员与 addedBy
   // ---- 进会话空间详情：字段齐备 + 成员逐行显示 addedBy / addedAt ----
   await spaceRow.click();
   await expect(page.getByRole('heading', { name: spaceTitle })).toBeVisible();
-  await expect(page.getByText(detail.space.id)).toBeVisible();
+  // 限定 main：3B 给顶栏补了 space/agent/repo 的标题（此前落空的既有账），
+  // 顶栏与详情页会同时出现这个 id
+  await expect(page.getByRole('main').getByText(detail.space.id, { exact: true })).toBeVisible();
   await expect(page.getByText('创建者', { exact: true })).toBeVisible();
   // exact：字段名同时出现在下方「空间自己没有消息流…点上面的锚定对象进时间流」说明里
   await expect(page.getByText('锚定对象', { exact: true })).toBeVisible();

@@ -7,7 +7,7 @@
  */
 export const zhInspector = {
   // ---- 仍无检查器的对象（资源详情页与设置——那些页面本身就是全部信息） ----
-  'inspector.placeholder.workspace': '选中一个任务后，这里显示它的状态、参与者与执行现场。',
+  'inspector.placeholder.workspace': '选中一个任务、会话、频道或项目后，这里显示它的细节。',
   'inspector.placeholder.other': '这个对象的信息在主视图里已经全部展开，右栏不再重复一份。',
 
   // ---- 状态区 -------------------------------------------------------------

@@ -35,6 +35,7 @@ import {
   type StartWorkResponse,
 } from './create-logic.js';
 import { ErrorShapeBox } from './bits.js';
+import { ManagerInitDialog } from './ManagerInitDialog.js';
 import type { NewWorkPageProps } from './types.js';
 import styles from './create.module.css';
 
@@ -62,7 +63,9 @@ export function NewWorkPage(props: NewWorkPageProps) {
   const t = useT();
   const { api, onSelect } = props;
 
-  const status = useApiGet<StatusProjection>(api, '/api/status');
+  /** Manager 建完后 +1 → useApiGet 重拉 /api/status（不做乐观更新，3B） */
+  const [statusVersion, setStatusVersion] = useState(0);
+  const status = useApiGet<StatusProjection>(api, '/api/status', statusVersion);
   const agentList = useApiGet<{ agents: AgentListItem[]; count: number }>(api, '/api/agents');
 
   const [request, setRequest] = useState('');
@@ -75,6 +78,9 @@ export function NewWorkPage(props: NewWorkPageProps) {
   const [busy, setBusy] = useState(false);
   const [kernelError, setKernelError] = useState<ApiErrorShape | null>(null);
   const [noTask, setNoTask] = useState(false);
+  const [managerDialogOpen, setManagerDialogOpen] = useState(false);
+  /** 初始化的结果提示：true = 新建成功，false = 幂等命中（本来就在位） */
+  const [managerCreated, setManagerCreated] = useState<boolean | null>(null);
 
   const managerAvailable = status.data?.manager?.present === true;
   const mode: NewWorkMode = modeChoice ?? defaultMode(managerAvailable);
@@ -155,8 +161,36 @@ export function NewWorkPage(props: NewWorkPageProps) {
           </p>
         ) : null}
         {!status.loading && status.error === null && !managerAvailable ? (
-          <p className={styles.managerMissing}>{t('create.mode.managerMissing')}</p>
+          <div className={styles.actionRow}>
+            <p className={styles.managerMissing}>{t('create.mode.managerMissing')}</p>
+            {/* 一键盲建刻意不做：vendor/cwd 定了改不了，弹窗里让人确认一眼 */}
+            <button
+              type="button"
+              className={styles.button}
+              onClick={() => {
+                setManagerCreated(null);
+                setManagerDialogOpen(true);
+              }}
+            >
+              {t('create.manager.initButton')}
+            </button>
+          </div>
         ) : null}
+        {managerCreated !== null ? (
+          <p className={styles.modeNote}>
+            {managerCreated ? t('create.manager.done') : t('create.manager.existed')}
+          </p>
+        ) : null}
+        <ManagerInitDialog
+          api={api}
+          open={managerDialogOpen}
+          onClose={() => setManagerDialogOpen(false)}
+          onDone={(created) => {
+            setManagerCreated(created);
+            // 重拉 /api/status：Manager 模式按钮的解禁由内核的答案决定
+            setStatusVersion((previous) => previous + 1);
+          }}
+        />
 
         <p className={styles.modeNote}>
           {mode === 'manager' ? t('create.mode.managerNote') : t('create.mode.directNote')}

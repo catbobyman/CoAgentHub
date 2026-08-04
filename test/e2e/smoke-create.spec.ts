@@ -53,12 +53,15 @@ test('新建工作直派 → 物化卡与空间入口 → 新建项目 → 派�
   expect(createdAgent.code, createdAgent.stderr).toBe(0);
   const agent = cliJson<{ id: string }>(createdAgent);
 
-  // ---- 新建工作页：Manager 不在位 → 模式禁用 + 理由可见（裁决 2）----
+  // ---- 新建工作页：Manager 不在位 → 模式禁用 + 出口可见（一档裁决 2 / 3B 裁决 3）----
+  // 3B 之前这里断言的是「先在终端运行 coagent manager init」那句文案；初始化按钮
+  // 进 GUI 后那句已改口，验收点随之变成「禁用理由 + 一个能就地解决它的入口」
   await page.getByRole('button', { name: '新建工作', exact: true }).click();
   await expect(page.getByRole('heading', { name: '你想完成什么？' })).toBeVisible();
   const managerMode = page.getByRole('button', { name: '先由 Manager 规划' });
   await expect(managerMode).toBeDisabled();
-  await expect(page.getByText(/coagent manager init/)).toBeVisible();
+  await expect(page.getByText(/还没有 Manager/)).toBeVisible();
+  await expect(page.getByRole('button', { name: '初始化 Manager', exact: true })).toBeVisible();
 
   // ---- 直接模式派活：填需求 → 选执行者 → 提交 → 直落任务房间 ----
   const requestTitle = '冒烟创建链路任务';

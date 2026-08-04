@@ -116,13 +116,27 @@ test('真 worktree 变更 → 检查器三区 → diff 子模式 → 文件预�
   expect(subTaskId).not.toBe('');
 
   // ---- 从台账端点拿现场路径，扮演 Agent 写变更 -----------------------------
-  const worktreePath = await page.evaluate(async (taskId) => {
-    const response = await fetch(`/api/tasks/${taskId}/worktrees`, { credentials: 'include' });
-    const body = (await response.json()) as {
-      worktrees: Array<{ state: string; worktreePath: string }>;
-    };
-    return body.worktrees.find((row) => row.state === 'active')?.worktreePath ?? '';
-  }, subTaskId);
+  // 必须 poll：内核建任务的顺序是「任务行 → 任务目录 → worktree」（tasks/service.ts
+  // 的 2)/2.5) 两步），任务一出现在列表里时台账可能还没写完，一次性查会撞竞态
+  let worktreePath = '';
+  await expect
+    .poll(
+      async () => {
+        worktreePath = await page.evaluate(async (taskId) => {
+          const response = await fetch(`/api/tasks/${taskId}/worktrees`, {
+            credentials: 'include',
+          });
+          if (!response.ok) return '';
+          const body = (await response.json()) as {
+            worktrees: Array<{ state: string; worktreePath: string }>;
+          };
+          return body.worktrees.find((row) => row.state === 'active')?.worktreePath ?? '';
+        }, subTaskId);
+        return worktreePath;
+      },
+      { timeout: 60_000, intervals: [1_000] },
+    )
+    .not.toBe('');
   expect(worktreePath, '子任务应有 active worktree').not.toBe('');
 
   // 改已跟踪文件（未提交即进 diff）+ 新增文件走 commit（git diff 不含未跟踪）

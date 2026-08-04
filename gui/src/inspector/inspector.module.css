@@ -379,6 +379,169 @@ button.fileRow:hover .fileName {
   display: grid;
 }
 
+/* ---- 3B：导航按钮（检查器零控制按钮；这些只跳转，不写内核） ---- */
+
+.navButton {
+  margin-top: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text-muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.navButton:hover {
+  color: var(--cah-accent);
+  border-color: var(--cah-accent);
+}
+
+.inlineNavButton {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.inlineNavButton:hover {
+  color: var(--cah-accent);
+  text-decoration: underline;
+}
+
+/* ---- 3B：会话关联对象 ---- */
+
+.linkList {
+  display: grid;
+  gap: 2px;
+}
+
+.linkRow {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+}
+
+.linkRowButton {
+  cursor: pointer;
+}
+
+.linkRowButton:hover {
+  color: var(--cah-accent);
+}
+
+/* ---- 3B：团队编制（成员位盒 + 实例行） ---- */
+
+.slotList {
+  display: grid;
+  gap: 8px;
+}
+
+.slotBox {
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-soft);
+  padding: 8px 10px;
+  display: grid;
+  gap: 4px;
+}
+
+.slotHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.slotName {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.slotIdle {
+  margin-left: auto;
+  color: var(--cah-text-faint);
+}
+
+.instanceRow {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.instanceRow:hover .instanceName {
+  text-decoration: underline;
+}
+
+.instanceName {
+  overflow-wrap: anywhere;
+}
+
+/* ---- 3B：团队管辖范围 ---- */
+
+.repoList {
+  display: grid;
+  gap: 6px;
+}
+
+.repoRow {
+  display: grid;
+  gap: 2px;
+}
+
+.repoHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ---- 3B：项目任务概况 ---- */
+
+.countList {
+  display: grid;
+  gap: 4px;
+}
+
+.countRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.countValue {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
 /* ---- 厂商池行 ---- */
 
 .poolList {

@@ -17,6 +17,7 @@ import {
   SPACE_ORIGINS,
   SPACE_STATUSES,
   SPACE_SUBJECT_TYPES,
+  parseMemberRef,
 } from '../../src/kernel/spaces/state-machine.js';
 import { SPACE_EVENT_TYPES } from '../../src/kernel/spaces/events.js';
 import {
@@ -25,7 +26,12 @@ import {
   SPACES_LIST_SUBSCRIPTION_ID,
   SPACES_PAGE_LIMIT,
   SPACE_EVENT_TYPE_LIST,
+  SPACE_MEMBERS_MAX,
+  SPACE_TITLE_MAX,
   addMemberRequest,
+  buildCreateSpacePayload,
+  createSpaceRequest,
+  spaceTitleValid,
   appendMemberPage,
   appendSpacePage,
   isMemberWindowTruncated,
@@ -417,5 +423,74 @@ describe('展示映射对内核枚举全集齐备', () => {
     assert.equal(spaceOriginTone('human'), 'accent');
     assert.equal(spaceOriginTone('kernel'), 'neutral');
     assert.equal(spaceOriginTone('agent'), 'neutral');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 建空间（28 号票三档 3B）
+// ---------------------------------------------------------------------------
+
+describe('buildCreateSpacePayload / createSpaceRequest：建空间的键全集', () => {
+  it('members 为空时**不带这个键**（strictObject 下空数组只是噪音）', () => {
+    assert.deepEqual(buildCreateSpacePayload({ title: '  周会  ', members: [] }), {
+      title: '周会',
+    });
+  });
+
+  it('成员三形态：human 是裸串（写成 human: 会被 parseMemberRef 判 400）', () => {
+    const payload = buildCreateSpacePayload({
+      title: 't',
+      members: [
+        { type: 'human', id: 'human' },
+        { type: 'agent', id: 'agt_1' },
+        { type: 'team', id: '编码小队' },
+      ],
+    });
+    assert.deepEqual(payload.members, ['human', 'agent:agt_1', 'team:编码小队']);
+    for (const ref of payload.members ?? []) {
+      // 解析回去必须还原成同一个成员——GUI 与内核对同一串的理解不许分叉
+      assert.equal(memberKey(parseMemberRef(ref)), ref);
+    }
+  });
+
+  it('键的全集只有 title / members —— kind / status / origin 一个都不许出现', () => {
+    const keys = Object.keys(
+      buildCreateSpacePayload({ title: 't', members: [{ type: 'agent', id: 'agt_1' }] }),
+    ).sort();
+    assert.deepEqual(keys, ['members', 'title']);
+  });
+
+  it('title 先 trim 再截到 200（超一个字就被 max(200) 拒）', () => {
+    const long = '长'.repeat(300);
+    assert.equal(buildCreateSpacePayload({ title: long, members: [] }).title.length, SPACE_TITLE_MAX);
+  });
+
+  it('成员条数封顶 200（schema 的 array().max(200)）', () => {
+    const many = Array.from({ length: SPACE_MEMBERS_MAX + 5 }, (_unused, index) => ({
+      type: 'agent' as const,
+      id: `agt_${String(index)}`,
+    }));
+    assert.equal(buildCreateSpacePayload({ title: 't', members: many }).members?.length, SPACE_MEMBERS_MAX);
+  });
+
+  it('请求走 POST /api/spaces，与增删成员同一条 runSpaceWrite 通道', () => {
+    assert.deepEqual(createSpaceRequest({ title: '周会', members: [] }), {
+      method: 'POST',
+      path: '/api/spaces',
+      body: { title: '周会' },
+    });
+  });
+});
+
+describe('spaceTitleValid：title 必填且 ≤200（trim 后判定）', () => {
+  it('空 / 纯空白不可提交', () => {
+    assert.equal(spaceTitleValid(''), false);
+    assert.equal(spaceTitleValid('   \n '), false);
+  });
+
+  it('200 字合法，201 字不合法；两侧空白不计入长度', () => {
+    assert.equal(spaceTitleValid('t'.repeat(SPACE_TITLE_MAX)), true);
+    assert.equal(spaceTitleValid('t'.repeat(SPACE_TITLE_MAX + 1)), false);
+    assert.equal(spaceTitleValid(`  ${'t'.repeat(SPACE_TITLE_MAX)}  `), true);
   });
 });
