@@ -133,7 +133,7 @@ export function Sidebar(props: SidebarProps) {
                 title={t('shell.projects.create')}
                 onClick={props.onCreateProject}
               >
-                ＋
+                +
               </button>
             ) : null}
           </span>

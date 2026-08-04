@@ -338,7 +338,7 @@ Agent 操作平台的唯一状态通道。三层分权：
 
 项目详情页标签：`总览｜任务｜团队｜仓库｜活动`（活动 = 团队频道按 project_id 投影）。
 
-原型资产：`wayfinder/prototypes/coagenthub-gui-prototype.fragment.html`（当前基准，2026-08-01 按评审裁决更新；生成的预览页为同名 .html）；`gui-ia-prototype.html` 为早期 IA 基线，仅存设计史。
+原型资产：`wayfinder/prototypes/coagenthub-gui-prototype.fragment.html`（**设计史，2026-08-03 冻结**——v1 落地后以实现为基准，实现 ↔ 原型完整对照见 `.scratch/v1/issues/28-gui-prototype-gaps.md`；尚未建成的面仍以原型为交互设计依据，见 prototypes/README.md 冻结声明）；`gui-ia-prototype.html` 为早期 IA 基线，仅存设计史。
 
 ---
 
