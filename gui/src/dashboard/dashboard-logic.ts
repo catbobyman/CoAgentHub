@@ -162,6 +162,31 @@ export function isWorkspaceStatusRefreshEvent(type: string): boolean {
  */
 export const eventCount = refreshVersion;
 
+/**
+ * useApiGet 上一轮排过的这一发是冲着哪个 (path, version) 去的。
+ * 记的是"排程"而非"已发出"：突发里被 cleanup 取消的那几发也记，
+ * 这样窗口内每次 version 跳都判定为重拉、继续压窗口（尾沿去抖不被破坏）。
+ */
+export interface FetchKey {
+  path: string;
+  version: number;
+}
+
+/**
+ * 该不该压去抖窗口：只有"同一路径、version 真的跳了"才压。
+ *
+ * - `version === 0` 或 `prev === null`：首挂，立刻发；
+ * - `prev.path !== path`：换了对象，用户在等新页面，立刻发；
+ * - `prev.version === version`：同一 (path, version) 重入。这是 StrictMode 的
+ *   mount→cleanup→mount（version 单调递增，正常重拉不会撞出相同值），不是
+ *   事件突发，不该白等一个窗口；
+ * - 其余（同 path、version 跳了）＝事件驱动重拉，压窗口合并突发。
+ */
+export function shouldDebounceFetch(prev: FetchKey | null, path: string, version: number): boolean {
+  if (version === 0 || prev === null) return false;
+  return prev.path === path && prev.version !== version;
+}
+
 // ---------------------------------------------------------------------------
 // DAG 视图（GET /api/projects/:ref/dag 的结构投影 + 分层布局）
 // ---------------------------------------------------------------------------

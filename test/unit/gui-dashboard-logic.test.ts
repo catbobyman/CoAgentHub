@@ -51,6 +51,7 @@ import {
   projectStatusTone,
   severityMessageKey,
   severityTone,
+  shouldDebounceFetch,
   sortAgentsForWork,
   sortProjectsForWorkspace,
   splitInboxItems,
@@ -180,6 +181,39 @@ describe('刷新判据', () => {
   it('收件箱判据认开放前缀：将来新增的通知类型零成本触发重拉', () => {
     assert.equal(isInboxRefreshEvent('notification.future.whatever'), true);
     assert.equal(isInboxRefreshEvent('notificationx.task.blocked'), false);
+  });
+});
+
+/**
+ * useApiGet 的去抖判据（hooks.ts 只负责按它排 setTimeout）。
+ *
+ * 这条判据的存在理由是"换对象"与"同一对象重拉"要走两条路：后者压窗口合并
+ * 事件突发，前者一秒都不能等——用户点了新对象正盯着白屏。收口前只按
+ * `version === 0` 分叉，于是换了 path 但 version 非 0 时白等 400ms。
+ */
+describe('useApiGet 去抖判据', () => {
+  const path = '/api/tasks/t1';
+
+  it('首挂立刻发：prev 为空 / version 为 0 都不压窗口', () => {
+    assert.equal(shouldDebounceFetch(null, path, 0), false);
+    assert.equal(shouldDebounceFetch(null, path, 7), false);
+    assert.equal(shouldDebounceFetch({ path, version: 3 }, path, 0), false);
+  });
+
+  it('换了对象立刻发——即便 version 非 0（收口前就是在这里白等一个窗口）', () => {
+    assert.equal(shouldDebounceFetch({ path: '/api/tasks/t0', version: 5 }, path, 5), false);
+    assert.equal(shouldDebounceFetch({ path: '/api/tasks/t0', version: 5 }, path, 6), false);
+  });
+
+  it('同一路径、version 跳了＝事件驱动重拉，压窗口合并突发', () => {
+    assert.equal(shouldDebounceFetch({ path, version: 1 }, path, 2), true);
+    // 突发里每一跳都判定为重拉，窗口才会被持续顶到最后一跳（尾沿去抖）
+    assert.equal(shouldDebounceFetch({ path, version: 2 }, path, 3), true);
+  });
+
+  it('同一 (path, version) 重入不压窗口——那是 StrictMode 的双挂，不是突发', () => {
+    // version 单调递增，正常重拉撞不出相同值；撞上了只可能是 mount→cleanup→mount
+    assert.equal(shouldDebounceFetch({ path, version: 4 }, path, 4), false);
   });
 });
 
