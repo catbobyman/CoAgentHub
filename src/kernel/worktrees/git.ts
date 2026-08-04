@@ -10,7 +10,8 @@ import { execCli, resolveExecutable } from '../adapters/spawn.js';
  *
  *   1. `git worktree add`      —— 开现场（连带创建 coagent/task/<taskId> 分支）；
  *   2. `git worktree remove|prune` —— 收现场；
- *   3. worktree 内的只读状态查询（status --porcelain / rev-parse / worktree list）。
+ *   3. worktree 内的只读状态查询（status --porcelain / rev-parse / worktree list /
+ *      diff 对基线，28 号票三档的检查器只读面走的就是最后这条）。
  *
  * 此外一律只读。**绝不 --force**，绝不动用户的 HEAD / 当前分支 / stash / config /
  * 远端，绝不替用户合并或提交（v1 合并留在人的手上，裁决点 9）。
@@ -278,6 +279,12 @@ export interface WorktreeCleanliness {
   clean: boolean;
   /** 脏的时候是人可读的原因（交给事件与降级记录原样引用） */
   detail: string;
+  /**
+   * true = 这次**没能得出结论**（目录不在 / git status 跑不动），clean 只是按保守
+   * 取了 false。清理链路把两者同样当"不许删"，但检查器 API（28 号票三档）必须
+   * 区分——"脏"与"查不了"指向完全不同的下一步动作，混报会让人去找不存在的改动。
+   */
+  indeterminate: boolean;
 }
 
 /**
@@ -291,7 +298,7 @@ export async function checkWorktreeCleanliness(
   options: GitOptions = {},
 ): Promise<WorktreeCleanliness> {
   if (!fs.existsSync(worktreePath)) {
-    return { clean: false, detail: `worktree 目录不存在：${worktreePath}` };
+    return { clean: false, detail: `worktree 目录不存在：${worktreePath}`, indeterminate: true };
   }
   const result = await execCli({
     command: options.command ?? 'git',
@@ -302,14 +309,110 @@ export async function checkWorktreeCleanliness(
     return {
       clean: false,
       detail: `无法读取 worktree 状态（git status 退出码 ${result.code}）：${result.stderr.trim()}`,
+      indeterminate: true,
     };
   }
-  if (result.stdout.trim() === '') return { clean: true, detail: '' };
+  if (result.stdout.trim() === '') return { clean: true, detail: '', indeterminate: false };
   const lines = result.stdout.trim().split('\n');
   return {
     clean: false,
     detail: `工作区有 ${lines.length} 处未提交改动（含未跟踪文件），例如：${lines.slice(0, 3).join('；')}`,
+    indeterminate: false,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 检查器只读面：worktree 对基线的差异（28 号票三档）
+// ---------------------------------------------------------------------------
+
+/** 差异清单里的一个文件。'A'/'M'/'D' 之外的字母（如类型变更 T）折进 'M'。 */
+export interface WorktreeDiffFileChange {
+  path: string;
+  status: 'A' | 'M' | 'D';
+  /** 二进制文件 numstat 给不出行数 → null */
+  additions: number | null;
+  deletions: number | null;
+}
+
+export interface WorktreeDiffSummary {
+  files: WorktreeDiffFileChange[];
+  totalAdditions: number;
+  totalDeletions: number;
+}
+
+/**
+ * 差异统一取**工作树对基线**（`git diff <baseCommit>`，不带 --cached / 两点提交区间）：
+ * 含未提交变更——检查器回答的是"Agent 此刻改了什么"，而 Worker 干到一半时改动
+ * 就躺在工作区里，只看提交等于对人谎报"还没动"。
+ *
+ * `--no-renames`：改名拆成 D+A 两行，status 集合收敛在 'A'|'M'|'D' 三个值上，
+ * GUI 不必解析 `R087\t旧\t新` 这种三列形态。`core.quotepath=false`：中文文件名
+ * 原样输出，不转成 `"\346\226\207"` 八进制转义。两者都是只读开关。
+ */
+export async function diffWorktreeSummary(
+  worktreePath: string,
+  baseCommit: string,
+  options: GitOptions = {},
+): Promise<WorktreeDiffSummary> {
+  const common = ['-c', 'core.quotepath=false', '-C', worktreePath, 'diff', '--no-renames'];
+  const action = '读取 worktree 差异清单';
+  // numstat（行数）与 name-status（A/M/D）各跑一次再按路径合并：git 没有一个
+  // 单次输出两者的 porcelain 格式。两次之间工作区可能被 Worker 改动，合并时
+  // 以 numstat 的文件集为准，status 缺席的按 'M' 兜底（只可能是竞态窗口里的新变化）。
+  const [numstat, nameStatus] = [
+    await runGit([...common, '--numstat', baseCommit], { ...options, action }),
+    await runGit([...common, '--name-status', baseCommit], { ...options, action }),
+  ];
+
+  const statusByPath = new Map<string, 'A' | 'M' | 'D'>();
+  for (const line of nameStatus.split('\n')) {
+    if (line.trim() === '') continue;
+    const tab = line.indexOf('\t');
+    if (tab === -1) continue;
+    const letter = line.slice(0, tab).trim().charAt(0);
+    const filePath = line.slice(tab + 1).trim();
+    statusByPath.set(filePath, letter === 'A' || letter === 'D' ? letter : 'M');
+  }
+
+  const files: WorktreeDiffFileChange[] = [];
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+  for (const line of numstat.split('\n')) {
+    if (line.trim() === '') continue;
+    const [added, deleted, ...rest] = line.split('\t');
+    const filePath = rest.join('\t').trim();
+    if (filePath === '' || added === undefined || deleted === undefined) continue;
+    const additions = added.trim() === '-' ? null : Number(added);
+    const deletions = deleted.trim() === '-' ? null : Number(deleted);
+    if (additions !== null) totalAdditions += additions;
+    if (deletions !== null) totalDeletions += deletions;
+    files.push({
+      path: filePath,
+      status: statusByPath.get(filePath) ?? 'M',
+      additions,
+      deletions,
+    });
+  }
+  return { files, totalAdditions, totalDeletions };
+}
+
+/**
+ * 单文件 patch（同上：工作树对基线、不解释改名）。
+ *
+ * file 原样跟在 `--` 之后——git 在 `--` 后不再解释任何参数，路径逃逸在这里
+ * 不成立（顶多 diff 出空结果）；"以 - 开头"的参数注入由 API 边界的 schema 拦，
+ * 见 api/schemas.ts 的 worktreeDiffQuerySchema。
+ */
+export async function diffWorktreeFile(
+  worktreePath: string,
+  baseCommit: string,
+  file: string,
+  options: GitOptions = {},
+): Promise<string> {
+  return runGit(
+    ['-c', 'core.quotepath=false', '-C', worktreePath, 'diff', '--no-renames', baseCommit, '--', file],
+    { ...options, action: `读取文件 ${file} 的差异` },
+  );
 }
 
 /**

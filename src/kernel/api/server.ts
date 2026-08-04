@@ -34,6 +34,7 @@ import type { ProjectService } from '../projects/service.js';
 import type { RepoRegistryService } from '../repos/service.js';
 import type { CollaborationSpaceService } from '../spaces/service.js';
 import type { TaskService } from '../tasks/service.js';
+import type { WorktreeService } from '../worktrees/service.js';
 import type { TeamAssetService } from '../teams/service.js';
 import type { ApprovalGate } from '../approvals/gate.js';
 import type { ApprovalService } from '../approvals/service.js';
@@ -67,6 +68,12 @@ export interface ApiServerOptions {
   managerService?: ManagerService;
   /** 任务领域服务；给了就挂上 /api/work、/api/tasks、/api/conversations、/api/inbox（03 号票） */
   taskService?: TaskService;
+  /**
+   * worktree 台账/差异只读服务（28 号票三档，任务检查器）。
+   * 与 taskService 一起给才会挂 /api/tasks/:id/worktrees 那一组端点——
+   * 检查器是任务详情的一部分，没有任务域就没有它的挂点。
+   */
+  worktreeService?: WorktreeService;
   /** 项目领域服务；给了就挂上 /api/projects 那一组端点（08 号票） */
   projectService?: ProjectService;
   /** 项目 DAG 观察者（09 号票）；与 projectService 一起给才会挂 /api/projects/:ref/dag */
@@ -387,6 +394,7 @@ export function createApiServer(options: ApiServerOptions): ApiServer {
       taskService: options.taskService,
       eventLog,
       ...(options.approvalService !== undefined ? { approvals: options.approvalService } : {}),
+      ...(options.worktreeService !== undefined ? { worktrees: options.worktreeService } : {}),
       wrap,
     });
     // MCP 端点要齐六样才挂：任务域、项目域、协作空间域、团队域、Agent 记录、Agent 生命周期。

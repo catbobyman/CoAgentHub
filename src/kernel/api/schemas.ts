@@ -430,6 +430,31 @@ export const ensureManagerSchema = z.strictObject({
 /** 任务线程：投影维度由路径上的任务 id 决定，故只留时间窗口那部分。 */
 export const taskEventsQuerySchema = z.strictObject(eventWindowShape);
 
+// ---------------------------------------------------------------------------
+// 任务检查器只读面（28 号票三档）
+// ---------------------------------------------------------------------------
+
+/**
+ * worktree 差异查询：file 省略 = 变更清单，给了 = 单文件 patch。
+ *
+ * "以 - 开头"在这里就地拒绝：file 会跟在 `git diff … -- <file>` 的 `--` 之后，
+ * git 在 `--` 后不解释参数，但这条防线不该只有一道——schema 拦下之后，
+ * 未来有人把 file 挪到别的 git 调用里也不会顺手打开参数注入的门。
+ */
+export const worktreeDiffQuerySchema = z.strictObject({
+  file: z
+    .string()
+    .min(1)
+    .max(4096)
+    .refine((value) => !value.startsWith('-'), 'file 不能以 "-" 开头（它会作为 git 的路径参数）')
+    .optional(),
+});
+
+/** 任务目录内单文件读取。路径的逃逸判定在 tasks/directory.ts 的读函数里，只有一份。 */
+export const taskFileContentQuerySchema = z.strictObject({
+  path: z.string().min(1).max(4096),
+});
+
 export const listConversationsQuerySchema = z.strictObject({
   limit: numericParam('limit')
     .refine((n) => n >= 1 && n <= 1000, 'limit 需在 1-1000 之间')

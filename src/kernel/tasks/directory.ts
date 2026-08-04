@@ -294,3 +294,154 @@ export function readResultDocument(dir: string): ParsedResultDocument {
 export function removeTaskDirectory(dir: string): void {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
+
+// ---------------------------------------------------------------------------
+// 任务检查器只读面（28 号票三档）：骨架投影与限界文件读取
+// ---------------------------------------------------------------------------
+
+/** 八项协议条目各自的形态。键集合就是 {@link TASK_DIR_ENTRIES}，typecheck 强制两处同步。 */
+const TASK_DIR_ENTRY_KINDS: Record<(typeof TASK_DIR_ENTRIES)[number], 'file' | 'dir'> = {
+  'spec.md': 'file',
+  input: 'dir',
+  'plan.md': 'file',
+  progress: 'dir',
+  'result.md': 'file',
+  deliverables: 'dir',
+  workspace: 'dir',
+  'worktree.md': 'file',
+};
+
+/** 目录条目 childNames 的上限：GUI 看的是"里面大概有什么"，不是文件管理器。 */
+const CHILD_NAMES_LIMIT = 200;
+
+export interface TaskDirEntryInfo {
+  name: (typeof TASK_DIR_ENTRIES)[number];
+  kind: 'file' | 'dir';
+  /** 盘上存在**且形态与协议一致**才算在。骨架一次建全，缺席本身就是要报的事实。 */
+  present: boolean;
+  /** 仅文件给；缺席为 null */
+  size: number | null;
+  /** 仅目录给：一层内的文件名（不含子目录），字典序，上限 {@link CHILD_NAMES_LIMIT} */
+  childNames: string[] | null;
+}
+
+/**
+ * 按协议顺序投影八项骨架条目的现状（28 号票三档，检查器的文件面）。
+ *
+ * 顺序就是 {@link TASK_DIR_ENTRIES} 的顺序——GUI 按协议顺序排版，不自己排序；
+ * 内容读取走 {@link readTaskFileContent}，这里只报形态。
+ */
+export function statTaskDirEntries(dir: string): TaskDirEntryInfo[] {
+  return TASK_DIR_ENTRIES.map((name) => {
+    const kind = TASK_DIR_ENTRY_KINDS[name];
+    let stats: fs.Stats | null = null;
+    try {
+      stats = fs.statSync(path.join(dir, name));
+    } catch {
+      stats = null;
+    }
+    if (stats === null || !(kind === 'file' ? stats.isFile() : stats.isDirectory())) {
+      return { name, kind, present: false, size: null, childNames: null };
+    }
+    if (kind === 'file') {
+      return { name, kind, present: true, size: stats.size, childNames: null };
+    }
+    let childNames: string[] = [];
+    try {
+      childNames = fs
+        .readdirSync(path.join(dir, name), { withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => entry.name)
+        .sort()
+        .slice(0, CHILD_NAMES_LIMIT);
+    } catch {
+      childNames = [];
+    }
+    return { name, kind, present: true, size: null, childNames };
+  });
+}
+
+/** 单文件内容读取的上限（28 号票三档钉的契约）：超了截断并如实标 truncated。 */
+export const TASK_FILE_CONTENT_MAX_BYTES = 256 * 1024;
+
+/** `path.relative` 之后判"child 是否落在 parent 内"。win32 的 relative 本身忽略大小写。 */
+function isContainedIn(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+/**
+ * 读任务目录内的一个文件（28 号票三档，检查器的内容面）。
+ *
+ * ## 逃逸判定是两道，缺一不可
+ *
+ * 1. **词法**：反斜杠一律当分隔符归一（POSIX 上它是合法文件名字符，但接受它就
+ *    意味着 `..\\..\\x` 在 Windows 语义下是逃逸、在 POSIX 语义下是文件名——两套
+ *    语义只能选更严的那套），拒绝绝对路径与盘符，resolve 后必须还在 dir 内。
+ *    这道在文件存在与否之前判：`../../etc/passwd` 该得到的是 400，不是
+ *    "404 顺便证实了外面没这个文件"。
+ * 2. **realpath**：目标存在时再按真实路径判一次——词法关不掉符号链接，
+ *    任务目录里一个指向外面的链接能让第一道形同虚设。
+ */
+export function readTaskFileContent(
+  dir: string,
+  relativePath: string,
+): { size: number; truncated: boolean; content: string } {
+  const reject = (why: string): never => {
+    throw new CoagentError(
+      'invalid_request',
+      `任务文件路径不合法：${why}（收到 ${JSON.stringify(relativePath)}）。` +
+        'path 必须是任务目录内的相对路径，如 spec.md 或 progress/notes.md。',
+      { details: { path: relativePath, reason: why } },
+    );
+  };
+
+  const normalized = relativePath.replace(/\\/g, '/').trim();
+  if (normalized === '') reject('空路径');
+  if (path.isAbsolute(normalized) || /^[A-Za-z]:/.test(normalized) || normalized.startsWith('//')) {
+    reject('不接受绝对路径或盘符');
+  }
+  // `..` 一律拒绝，含"绕出去再绕回来"的写法（../<任务目录名>/spec.md 归一后又落回
+  // 目录内）：检查器没有任何正当理由用 ..，白名单一个都不放比逐例分辨安全。
+  if (normalized.split('/').includes('..')) reject('路径段不许有 ..');
+  const root = path.resolve(dir);
+  const resolved = path.resolve(root, normalized);
+  if (!isContainedIn(root, resolved)) reject('解析结果逃出了任务目录');
+
+  let stats: fs.Stats;
+  try {
+    stats = fs.statSync(resolved);
+  } catch (error) {
+    throw new CoagentError('not_found', `任务目录里没有这个文件：${normalized}`, {
+      details: { path: relativePath },
+      cause: error,
+    });
+  }
+
+  // 符号链接兜底：按真实路径再判一次。realpath 失败按不可读处理（悬空链接等）。
+  let realTarget: string;
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(root);
+    realTarget = fs.realpathSync(resolved);
+  } catch (error) {
+    throw new CoagentError('not_found', `任务目录里没有这个文件：${normalized}`, {
+      details: { path: relativePath },
+      cause: error,
+    });
+  }
+  if (!isContainedIn(realRoot, realTarget)) reject('目标经符号链接指向了任务目录之外');
+
+  if (stats.isDirectory()) reject('目标是目录，不是文件；目录内容请看 files 端点的 childNames');
+
+  const truncated = stats.size > TASK_FILE_CONTENT_MAX_BYTES;
+  const length = Math.min(stats.size, TASK_FILE_CONTENT_MAX_BYTES);
+  const buffer = Buffer.alloc(length);
+  const fd = fs.openSync(realTarget, 'r');
+  try {
+    fs.readSync(fd, buffer, 0, length, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { size: stats.size, truncated, content: buffer.toString('utf8') };
+}

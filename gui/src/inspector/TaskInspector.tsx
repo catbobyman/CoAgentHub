@@ -1,8 +1,10 @@
 /**
- * TaskInspector：选中对象是 task 时的检查器右栏内容（16 号票）。
+ * TaskInspector：选中对象是 task / task-diff / task-file 时的检查器右栏内容
+ * （16 号票四区 + 28 号票三档 3A 三区）。
  *
- * 四个区，**全只读、零控制按钮**（2026-08-01 裁决：检查器可被顶栏开关隐藏，
- * 介入原语是安全入口，不得依赖可隐藏面板——控制全在 TaskMetaBar）：
+ * 七个区，**全只读、零控制按钮**（2026-08-01 裁决：检查器可被顶栏开关隐藏，
+ * 介入原语是安全入口，不得依赖可隐藏面板——控制全在 TaskMetaBar。
+ * Changes/Files 的条目是导航按钮，导航不算控制，见 Inspector.tsx 头注释）：
  *
  * 1. 状态区：GET /api/tasks/:id（与 MetaBar 各拉各的，不共享缓存——票面允许）；
  *    task.status.changed / lifecycle / result.submitted 事件到达即重拉，不做乐观更新。
@@ -10,7 +12,13 @@
  *    spaces/service.ts:160-184）；每行名字 + 角色 + addedBy 来源；derived 只读说明。
  * 3. 执行现场区（Worktrees）：从任务订阅的 task.worktree.* 事件纯函数还原台账
  *    （worktree-ledger.ts）；列表设计不写死单仓。
- * 4. 厂商池区：GET /api/quota/pools 快照；notification.quota.* 事件（不挂 taskId，
+ * 4. Context 区（3A）：任务规格/执行计划/验收方式/结果文档的在场与状态——
+ *    复用详情请求 + 任务目录清单请求（与 Files 区共用一份），ContextSection.tsx。
+ * 5. Changes 区（3A）：各 active 现场的变更文件清单，点击进 task-diff 子模式，
+ *    ChangesSection.tsx 自拉 /worktrees + /diff，isChangesRefreshEvent 当刷新铃。
+ * 6. Files 区（3A）：任务目录八项协议投影，present 文件与目录一层子行可点进
+ *    task-file 预览，FilesSection.tsx；清单本组件拉（isFilesRefreshEvent 当刷新铃）。
+ * 7. 厂商池区：GET /api/quota/pools 快照；notification.quota.* 事件（不挂 taskId，
  *    单开 types 过滤订阅）到达即重拉；frozen 醒目。
  *
  * 订阅：任务事件订阅 inspector:task:<id>（与房间的 room:task:<id> 并存，
@@ -33,13 +41,22 @@ import {
   QUOTA_SUBSCRIPTION_ID,
   inspectorQuotaOpenInput,
   inspectorSubscriptionId,
+  isChangesRefreshEvent,
+  isFilesRefreshEvent,
   isMembersRefreshEvent,
   isQuotaRefreshEvent,
+  inspectorToolsOpenInput,
+  inspectorToolsSubscriptionId,
   memberSource,
   refreshVersion,
+  taskFilesPath,
   taskSpaceDetailPath,
+  type TaskFileEntry,
 } from './inspector-logic.js';
 import { worktreeLedger, type WorktreeLedgerRow } from './worktree-ledger.js';
+import { ContextSection } from './ContextSection.js';
+import { ChangesSection } from './ChangesSection.js';
+import { FilesSection } from './FilesSection.js';
 import styles from './inspector.module.css';
 
 const NO_EVENTS: readonly KernelEvent[] = [];
@@ -57,6 +74,14 @@ interface TaskDetail {
   lastNote: string | null;
   createdAt: string;
   updatedAt: string;
+  /** SPEC §5：关单前是否必须人放行（Context 区"验收方式"行，tasks/types.ts:32） */
+  requiresHumanAcceptance: boolean;
+  /** 执行者（改派会换人）：工具事件刷新铃按它开订阅（工具事件不挂 taskId） */
+  assigneeAgentId: string | null;
+  /** spec.md 正文（磁盘文件随详情读出，task-routes.ts:150）；读不到为 null */
+  spec: string | null;
+  /** result.md 的结构化投影（status 是内核文本原样）；未提交为 null */
+  result: { status: string; summary: string } | null;
 }
 
 interface SpaceMemberItem {
@@ -156,6 +181,8 @@ export function TaskInspector(props: {
   const detailVersion = useMemo(() => refreshVersion(events, isTaskDetailRefreshEvent), [events]);
   const membersVersion = useMemo(() => refreshVersion(events, isMembersRefreshEvent), [events]);
   const quotaVersion = useMemo(() => refreshVersion(quotaEvents, isQuotaRefreshEvent), [quotaEvents]);
+  const taskChangesVersion = useMemo(() => refreshVersion(events, isChangesRefreshEvent), [events]);
+  const taskFilesVersion = useMemo(() => refreshVersion(events, isFilesRefreshEvent), [events]);
   const ledger = useMemo(() => worktreeLedger(events), [events]);
 
   // ---- 状态区：任务详情 ----------------------------------------------------
@@ -178,6 +205,24 @@ export function TaskInspector(props: {
       cancelled = true;
     };
   }, [api, taskId, detailVersion]);
+
+  // ---- 执行者工具事件订阅（Changes/Files 的合并刷新铃，主脑复核修正） --------
+  // 工具事件不挂 taskId（agents/events.ts:toKernelEventInput 只挂 agentId 等），
+  // 主订阅收不到 agent.tool.result；改派换人时 assignee 变化，effect 先关再开
+  const assignee = detail?.assigneeAgentId ?? null;
+  useEffect(() => {
+    if (assignee === null) return;
+    hub.open(inspectorToolsOpenInput(taskId, assignee));
+    return () => hub.close(inspectorToolsSubscriptionId(taskId));
+  }, [hub, taskId, assignee]);
+
+  const toolEvents = state.subscriptions[inspectorToolsSubscriptionId(taskId)]?.events ?? NO_EVENTS;
+  const toolsVersion = useMemo(
+    () => refreshVersion(toolEvents, isChangesRefreshEvent),
+    [toolEvents],
+  );
+  const changesVersion = taskChangesVersion + toolsVersion;
+  const filesVersion = taskFilesVersion + toolsVersion;
 
   // ---- 参与者区：线程空间成员 + Agent 画像（名字/角色） ---------------------
   const [members, setMembers] = useState<SpaceDetailResponse | null>(null);
@@ -217,6 +262,27 @@ export function TaskInspector(props: {
       cancelled = true;
     };
   }, [api, taskId, membersVersion]);
+
+  // ---- 任务目录清单（3A）：Context 与 Files 两区共用同一份请求 -------------
+  const [filesEntries, setFilesEntries] = useState<TaskFileEntry[] | null>(null);
+  const [filesError, setFilesError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .get<{ taskId: string; entries: TaskFileEntry[] }>(taskFilesPath(taskId))
+      .then((response) => {
+        if (cancelled) return;
+        setFilesEntries(response.entries);
+        setFilesError(null);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setFilesError(errorText(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, taskId, filesVersion]);
 
   // ---- 厂商池区 -----------------------------------------------------------
   const [pools, setPools] = useState<QuotaPool[] | null>(null);
@@ -429,6 +495,32 @@ export function TaskInspector(props: {
         )}
         <p className={styles.note}>{t('inspector.worktrees.derivedNote')}</p>
       </section>
+
+      {/* ---- Context 区（3A：四行只读键值，数据复用详情 + 目录清单请求） ---- */}
+      <ContextSection
+        detail={detail}
+        detailError={detailError}
+        files={filesEntries}
+        filesError={filesError}
+      />
+
+      {/* ---- Changes 区（3A：diff 清单即 diff 视图的文件切换器，条目可点） ---- */}
+      <ChangesSection
+        taskId={taskId}
+        api={api}
+        version={changesVersion}
+        selected={props.selected}
+        onSelect={props.onSelect}
+      />
+
+      {/* ---- Files 区（3A：任务目录八项协议，文件可点进 task-file 预览） ---- */}
+      <FilesSection
+        taskId={taskId}
+        files={filesEntries}
+        filesError={filesError}
+        selected={props.selected}
+        onSelect={props.onSelect}
+      />
 
       {/* ---- 厂商池区（frozen 醒目；解冻入口在 CLI，检查器零控制按钮） ---- */}
       <section className={styles.section} aria-label={t('inspector.quota.title')}>

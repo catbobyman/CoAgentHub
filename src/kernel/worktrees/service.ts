@@ -6,6 +6,8 @@ import { execCli } from '../adapters/spawn.js';
 import {
   checkWorktreeCleanliness,
   checkWorktreeHealth,
+  diffWorktreeFile,
+  diffWorktreeSummary,
   isWorktreeRegistered,
   preflightRepoForWorktree,
   requireGit,
@@ -13,6 +15,7 @@ import {
   runGit,
   type GitOptions,
   type WorktreeCleanliness,
+  type WorktreeDiffSummary,
 } from './git.js';
 import { TaskWorktreeStore } from './store.js';
 import {
@@ -46,6 +49,13 @@ import {
 // 干净度检查单独导出（submit_task 阶段要用：检查、如实记、影响清理档、但不阻断提交）
 export { checkWorktreeCleanliness } from './git.js';
 export type { WorktreeCleanliness } from './git.js';
+export type { WorktreeDiffFileChange, WorktreeDiffSummary } from './git.js';
+
+/**
+ * 单文件 patch 的上限（28 号票三档，主脑钉的契约）：超了截断并如实标 truncated。
+ * 检查器是给人看的面，1MB 之后的内容人不会读，但整份传输会把 GUI 卡死。
+ */
+export const DIFF_PATCH_MAX_BYTES = 1024 * 1024;
 
 /**
  * taskId / repoName 都会拼进路径与分支名，先掐死一切能跑出数据根的写法
@@ -505,6 +515,45 @@ export class WorktreeService {
    */
   async checkCleanliness(worktreePath: string): Promise<WorktreeCleanliness> {
     return checkWorktreeCleanliness(worktreePath, this.git);
+  }
+
+  /**
+   * 一个任务的全部 worktree 台账记录（28 号票三档：任务检查器只读面）。
+   *
+   * 只是把内部台账透出去——REST 层要按它答"这个任务有哪些现场"，
+   * 而 store 是本服务的私有构件，不该让 API 层自己 new 一个第二实例。
+   */
+  async listByTask(taskId: string): Promise<TaskWorktreeRecord[]> {
+    return this.store.listByTask(taskId);
+  }
+
+  /**
+   * 差异清单（28 号票三档）。与 {@link WorktreeService.checkCleanliness} 同款形状：
+   * 收 worktreePath/baseCommit 而不是自查台账——查台账、判 state 的责任在调用方
+   * （API 层要按查询结果给 404/409 各自的话），这里只负责用**注入的 git**现算。
+   */
+  async diffSummary(input: { worktreePath: string; baseCommit: string }): Promise<WorktreeDiffSummary> {
+    await requireGit(this.git);
+    return diffWorktreeSummary(input.worktreePath, input.baseCommit, this.git);
+  }
+
+  /** 单文件 patch（28 号票三档）。超 {@link DIFF_PATCH_MAX_BYTES} 截断并如实标注。 */
+  async diffPatch(input: {
+    worktreePath: string;
+    baseCommit: string;
+    file: string;
+  }): Promise<{ patch: string; truncated: boolean }> {
+    await requireGit(this.git);
+    const patch = await diffWorktreeFile(input.worktreePath, input.baseCommit, input.file, this.git);
+    if (Buffer.byteLength(patch, 'utf8') <= DIFF_PATCH_MAX_BYTES) {
+      return { patch, truncated: false };
+    }
+    // 按字节截：截点可能切在多字节字符中间，尾部出一个替换符——truncated:true
+    // 本来就是"给你看个头"的语义，完整内容请到现场用 git 看。
+    return {
+      patch: Buffer.from(patch, 'utf8').subarray(0, DIFF_PATCH_MAX_BYTES).toString('utf8'),
+      truncated: true,
+    };
   }
 
   /**

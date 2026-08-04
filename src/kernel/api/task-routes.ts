@@ -4,7 +4,12 @@ import { ACTOR_HUMAN } from '../events/types.js';
 import type { EventLog } from '../events/event-log.js';
 import type { TaskService } from '../tasks/service.js';
 import type { ApprovalService } from '../approvals/service.js';
-import { readResultDocument } from '../tasks/directory.js';
+import type { WorktreeService } from '../worktrees/service.js';
+import {
+  readResultDocument,
+  readTaskFileContent,
+  statTaskDirEntries,
+} from '../tasks/directory.js';
 import {
   assignTaskSchema,
   cancelTaskSchema,
@@ -22,8 +27,10 @@ import {
   reassignTaskSchema,
   startWorkSchema,
   taskEventsQuerySchema,
+  taskFileContentQuerySchema,
   taskMessageSchema,
   taskTransitionSchema,
+  worktreeDiffQuerySchema,
 } from './schemas.js';
 
 /**
@@ -45,6 +52,14 @@ export interface TaskRoutesOptions {
    * 所以"忘了注入 → 审批条目批不掉"这种半截状态在结构上不存在。
    */
   approvals?: Pick<ApprovalService, 'decideByInboxRef'>;
+  /**
+   * worktree 台账与差异的只读查询（28 号票三档，任务检查器）。
+   *
+   * 可选注入，照 server.ts 的按服务条件挂载风格：不给就不挂
+   * /api/tasks/:id/worktrees 那一组端点——挂上一组永远 500 的路由比 404 更糟，
+   * 404 至少如实说了"这套装配里没有这个能力"。
+   */
+  worktrees?: Pick<WorktreeService, 'listByTask' | 'checkCleanliness' | 'diffSummary' | 'diffPatch'>;
   wrap: (handler: (req: Request, res: Response) => Promise<void> | void) => any;
 }
 
@@ -293,6 +308,146 @@ export function registerTaskRoutes(app: Express, options: TaskRoutesOptions): vo
       res.json({ taskId: task.id, events, count: events.length });
     }),
   );
+
+  // -------------------------------------------------------------------------
+  // 任务检查器只读面（28 号票三档）。全部 GET、全部现算、不落任何状态——
+  // 响应形状是钉死的契约，GUI 侧按它编码，字段名不改。
+  // -------------------------------------------------------------------------
+
+  /** 任务目录八项骨架的现状投影（协议顺序，见 tasks/directory.ts TASK_DIR_ENTRIES）。 */
+  app.get(
+    '/api/tasks/:id/files',
+    wrap(async (req: Request, res: Response) => {
+      const task = await taskService.get(String(req.params.id));
+      res.json({ taskId: task.id, entries: statTaskDirEntries(task.dir) });
+    }),
+  );
+
+  /** 任务目录内单文件内容。路径逃逸判定在读函数里（词法 + realpath 两道）。 */
+  app.get(
+    '/api/tasks/:id/files/content',
+    wrap(async (req: Request, res: Response) => {
+      const task = await taskService.get(String(req.params.id));
+      const query = parseOrThrow(taskFileContentQuerySchema, req.query, '任务文件查询');
+      const file = readTaskFileContent(task.dir, query.path);
+      res.json({
+        taskId: task.id,
+        path: query.path,
+        size: file.size,
+        truncated: file.truncated,
+        content: file.content,
+      });
+    }),
+  );
+
+  const worktrees = options.worktrees;
+  if (worktrees !== undefined) {
+    /**
+     * worktree 台账 + active 现场的干净度现算。
+     *
+     * clean 三态：true/false 是对 active 现场的现算结论；null 有两种情形且都如实——
+     * 非 active（现场已收，无从现算）与检查本身失败（原因在 cleanDetail）。
+     * 台账字段原样透出（台账是真相源，检查器不改写任何一列）。
+     */
+    app.get(
+      '/api/tasks/:id/worktrees',
+      wrap(async (req: Request, res: Response) => {
+        const task = await taskService.get(String(req.params.id));
+        const records = await worktrees.listByTask(task.id);
+        const items = [];
+        for (const record of records) {
+          if (record.state !== 'active') {
+            items.push({ ...record, clean: null, cleanDetail: null });
+            continue;
+          }
+          const cleanliness = await worktrees.checkCleanliness(record.worktreePath);
+          items.push(
+            cleanliness.indeterminate
+              ? { ...record, clean: null, cleanDetail: cleanliness.detail }
+              : {
+                  ...record,
+                  clean: cleanliness.clean,
+                  cleanDetail: cleanliness.clean ? null : cleanliness.detail,
+                },
+          );
+        }
+        res.json({ taskId: task.id, worktrees: items });
+      }),
+    );
+
+    /**
+     * worktree 对基线的差异：无 file = 变更清单（工作树对 baseCommit，
+     * **含未提交变更**——检查器答的是"Agent 此刻改了什么"），带 file = 单文件 patch。
+     *
+     * 404 与 409 是两句不同的话：台账里根本没这个仓库（派单没带它）是 404；
+     * 台账有、但现场已按清理档收掉（state 非 active）是 409——后者 GUI 要按
+     * details.reason === 'worktree_unavailable' 判别并引导人去看台账留痕。
+     */
+    app.get(
+      '/api/tasks/:id/worktrees/:repo/diff',
+      wrap(async (req: Request, res: Response) => {
+        const task = await taskService.get(String(req.params.id));
+        const query = parseOrThrow(worktreeDiffQuerySchema, req.query, 'worktree 差异查询');
+        const repoName = String(req.params.repo);
+        const record = (await worktrees.listByTask(task.id)).find(
+          (row) => row.repoName === repoName,
+        );
+        if (record === undefined) {
+          throw new CoagentError(
+            'not_found',
+            `任务 ${task.id} 在仓库 "${repoName}" 没有 worktree 台账记录。` +
+              `这个任务开过哪些现场，看 GET /api/tasks/${task.id}/worktrees。`,
+            { details: { taskId: task.id, repoName } },
+          );
+        }
+        if (record.state !== 'active') {
+          throw new CoagentError(
+            'conflict',
+            `任务 ${task.id} 在仓库 "${repoName}" 的 worktree 现场已不在盘上` +
+              `（state=${record.state}），差异无从现算。` +
+              '分支若还留在源仓库里（清理不删分支），可在那里直接 git diff；' +
+              '台账与清理留痕看 worktrees 端点。',
+            {
+              details: {
+                reason: 'worktree_unavailable',
+                taskId: task.id,
+                repoName,
+                state: record.state,
+              },
+            },
+          );
+        }
+        if (query.file === undefined) {
+          const summary = await worktrees.diffSummary({
+            worktreePath: record.worktreePath,
+            baseCommit: record.baseCommit,
+          });
+          res.json({
+            taskId: task.id,
+            repoName,
+            base: record.baseCommit,
+            files: summary.files,
+            totalAdditions: summary.totalAdditions,
+            totalDeletions: summary.totalDeletions,
+          });
+          return;
+        }
+        const { patch, truncated } = await worktrees.diffPatch({
+          worktreePath: record.worktreePath,
+          baseCommit: record.baseCommit,
+          file: query.file,
+        });
+        res.json({
+          taskId: task.id,
+          repoName,
+          base: record.baseCommit,
+          file: query.file,
+          patch,
+          truncated,
+        });
+      }),
+    );
+  }
 
   // -------------------------------------------------------------------------
   // 会话（SPEC §4：一等线程对象）

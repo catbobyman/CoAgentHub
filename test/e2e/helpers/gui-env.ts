@@ -43,7 +43,16 @@ export interface GuiEnv {
   stop: () => Promise<void>;
 }
 
-export async function startGuiEnv(name: string): Promise<GuiEnv> {
+export interface GuiEnvOptions {
+  /**
+   * COAGENT_FAKE_BEHAVIOR 覆盖（28 号票三档冒烟：leader 拆带 repos 的子任务）。
+   * 守护进程从首次 CLI 调用继承此环境变量，之后改不了——要换行为档就换环境。
+   * 缺省保持既有各冒烟的 `{ worker: {} }`。
+   */
+  behavior?: Record<string, unknown>;
+}
+
+export async function startGuiEnv(name: string, options: GuiEnvOptions = {}): Promise<GuiEnv> {
   const pgServer: FakePgServer = await startFakePgServer();
   const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), `coagent-e2e-${name}-`));
   const extraDirs: string[] = [];
@@ -66,7 +75,7 @@ export async function startGuiEnv(name: string): Promise<GuiEnv> {
               COAGENTHUB_CLAUDE_COMMAND: process.execPath,
               COAGENTHUB_CLAUDE_COMMAND_ARGS: JSON.stringify([FAKE_CLI]),
               // worker 键必须在：假 CLI 靠它认领 Worker 流程，缺了任务会 blocked
-              COAGENT_FAKE_BEHAVIOR: JSON.stringify({ worker: {} }),
+              COAGENT_FAKE_BEHAVIOR: JSON.stringify(options.behavior ?? { worker: {} }),
               ...extraEnv,
             },
           }),

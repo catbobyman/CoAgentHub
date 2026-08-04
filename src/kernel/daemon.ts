@@ -525,6 +525,10 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       teamsRoot: config.paths.teams,
     });
 
+    // 一个实例两处用（28 号票三档与 07 号票同源）：TaskService 拿它建/清现场，
+    // REST 面拿它答检查器的台账与差异。台账真相在 DB，共享实例不存在过期问题。
+    const worktreeService = new WorktreeService({ worktreesRoot: config.paths.worktrees, db });
+
     const taskService = new TaskService({
       db,
       eventLog,
@@ -534,7 +538,7 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       teams: teamService,
       // 07 号票：编码任务的 worktree 现场与"仓库名 → 路径"解析。必填依赖——
       // 缺了的话 delegate 带 repos 会在内核里炸，而不是静默不建现场。
-      worktrees: new WorktreeService({ worktreesRoot: config.paths.worktrees, db }),
+      worktrees: worktreeService,
       repos: repoService,
       // 同一个池实例喂两路（11 号票）：supervisor 管"回合能不能起"，taskService
       // 管"单能不能派"——判据同源，才不会出现"派单被拦、回合照跑"的分叉。
@@ -688,6 +692,8 @@ export async function startKernel(options: StartKernelOptions): Promise<RunningK
       auth: { token: kernelToken.token, tokenFile: kernelToken.file },
       supervisor,
       taskService,
+      // 28 号票三档：任务检查器的 worktree 台账/差异只读端点
+      worktreeService,
       projectService,
       // 09 号票：GET /api/projects/:ref/dag（SPEC §8.5 第 1 件感知事）
       dagObserver,
