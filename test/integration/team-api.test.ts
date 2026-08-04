@@ -379,6 +379,67 @@ describe('按模板实例化（人这一侧）', () => {
     assert.equal((await env.agentStore.list({ role: 'leader' })).length, 2);
   });
 
+  /**
+   * cwd 是这个实例的会话锚点：它在 supervisor 的 `path.resolve(input.cwd)` 处定型后落库，
+   * 而 Agent 的 cwd **没有更新通道**。放行一个要借守护进程状态才解析得出的路径，
+   * 症状不是这次调用失败，是这个 Agent 此后每次 resume 都回错目录、且一路不报错。
+   *
+   * 所以判据取 `isFullyQualifiedAbsolutePath`（与团队域其余路径字段、GUI 前置校验同档），
+   * 而不是 `path.isAbsolute`——后者在 Windows 上会放过 `\repo` 这类仍继承当前驱动器的写法。
+   */
+  describe('cwd 必须是完整绝对路径', () => {
+    const rejected: Array<[string, string]> = [
+      ['repos/site', '裸相对路径：按守护进程的目录解析，与调用者毫无关系'],
+      ['./site', '显式当前目录相对'],
+      ['../site', '往上跳的相对路径'],
+      [
+        '\\site',
+        // Windows：path.isAbsolute 判 true，但它仍继承守护进程的当前驱动器，
+        // 正是弱档判据漏掉的那一半。POSIX：根本不是绝对路径。两边都必须 400。
+        '根相对（Windows 下继承当前驱动器）',
+      ],
+    ];
+
+    for (const [cwd, why] of rejected) {
+      it(`${JSON.stringify(cwd)} → 400 —— ${why}`, async () => {
+        const bad = await call('POST', '/api/teams/research/instantiate', {
+          member: 'digger',
+          cwd,
+        });
+        assert.equal(bad.status, 400, JSON.stringify(bad.body));
+        assert.equal(bad.body.error.code, 'invalid_request');
+        // 说得出是哪个字段、以及要改成什么形状——否则 curl 直调的人只能靠猜
+        assert.match(bad.body.error.message, /cwd/);
+        assert.match(bad.body.error.message, /绝对路径/);
+        assert.deepEqual(
+          bad.body.error.details.issues.map((i: { field: string }) => i.field),
+          ['cwd'],
+        );
+      });
+    }
+
+    it('被拒时一个 Agent 都没建出来——校验挡在落库之前，不是建完再回滚', async () => {
+      const bad = await call('POST', '/api/teams/research/instantiate', {
+        member: 'digger',
+        cwd: 'repos/site',
+      });
+      assert.equal(bad.status, 400);
+      assert.equal((await env.agentStore.list()).length, 0);
+      // 团队详情里那个成员位也仍然是空的
+      const detail = await call('GET', '/api/teams/research');
+      const digger = detail.body.members.find((m: { name: string }) => m.name === 'digger');
+      assert.equal(digger.instances.length, 0);
+    });
+
+    it('完整绝对路径照常放行——这道闸是挡漂移的，不是把 cwd 锁死', async () => {
+      const ok = await call('POST', '/api/teams/research/instantiate', {
+        member: 'digger',
+        cwd: env.tasksRoot,
+      });
+      assert.equal(ok.status, 201, JSON.stringify(ok.body));
+    });
+  });
+
   it('对不上任何成员位的团队 Agent 会出现在 unmatchedInstances 里，不被藏起来', async () => {
     await env.agentStore.create({
       name: '临时工',

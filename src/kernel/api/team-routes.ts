@@ -5,6 +5,7 @@ import { ACTOR_HUMAN } from '../events/types.js';
 import type { TeamAssetService } from '../teams/service.js';
 import type { AgentRecord } from '../agents/types.js';
 import type { TeamAsset, TeamMemberAsset } from '../teams/types.js';
+import { isFullyQualifiedAbsolutePath } from '../teams/paths.js';
 import { parseOrThrow } from './schemas.js';
 
 /**
@@ -71,7 +72,39 @@ const removeMemberSchema = z.strictObject({
 const instantiateSchema = z.strictObject({
   member: z.string().min(1).max(64),
   name: z.string().min(1).max(100).optional(),
-  cwd: z.string().min(1).max(4096),
+  /**
+   * 实例的会话锚点。原样进 `agents.create`，在 supervisor.ts 的 `path.resolve(input.cwd)`
+   * 处定型并落库——而 **Agent 的 cwd 没有任何更新通道**（K1）。所以一个借了守护进程
+   * 状态才解析得出的路径不是"这次调用错了"，是"这个 Agent 从此每次 resume 都回错地方，
+   * 且不报错"。校验只能在这里，落库之后没有第二次机会。
+   *
+   * ## 为什么是 `isFullyQualifiedAbsolutePath` 而不是 `path.isAbsolute`
+   *
+   * 同类字段有两档判据：`createAgentSchema.cwd`（schemas.ts）用 `path.isAbsolute`，
+   * `startWorkSchema.cwd` 用这个更严的。这里取严的那一档，三条理由：
+   *
+   * 1. **弱的那一档挡不住本字段要挡的东西。** Node 在 Windows 上把 `\repo` / `/repo`
+   *    也判为 absolute，但它们仍继承守护进程的**当前驱动器**（paths.ts:4-8）。
+   *    要修的隐患就是"解析基准是守护进程自己的状态"，用 `path.isAbsolute` 等于
+   *    只堵了 `./repo` 这一半，另一半原样漏过去且症状完全相同。
+   * 2. **团队域的其余路径字段全是这一档**：team.yaml / repos.yaml 里的仓库路径
+   *    （teams/store.ts、repos/store.ts）都按完整绝对路径收。实例化的 cwd 通常就是
+   *    其中某个仓库目录，同一条路径写在 yaml 里被拒、走 REST 却被收，是自相矛盾。
+   * 3. GUI 的前置校验（gui/src/teams/team-actions.ts 的 `isAbsoluteCwd`）也是这一档，
+   *    内核不该比自己的闸门还松——那样"闸门放行的都合法"就不再成立。
+   *
+   * `createAgentSchema.cwd` 仍是弱档，是它自己的历史，不是本字段该向下看齐的理由；
+   * 要统一也是把那边收严，别把这边放松。
+   */
+  cwd: z
+    .string()
+    .min(1)
+    .max(4096)
+    .refine(
+      (value) => isFullyQualifiedAbsolutePath(value),
+      'cwd 必须是完整绝对路径（Windows 请写驱动器或 UNC）——它是这个实例的会话锚点，' +
+        '相对路径会按守护进程的目录解析后永久落库，之后每次 resume 都回错地方且不报错',
+    ),
   projectId: z.string().min(1).max(128).nullish(),
   actor: z.string().min(1).max(200).optional(),
   autoStart: z.boolean().optional(),

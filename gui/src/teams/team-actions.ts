@@ -218,13 +218,16 @@ const WINDOWS_DEVICE_NAMESPACE = /^[\\/]{2}\.[\\/]/;
 /**
  * 实例化的工作目录是否是**完整绝对路径**。
  *
- * ## 为什么这条必须由 GUI 自己守
+ * ## 为什么 GUI 这一侧还要再守一遍
  *
- * `instantiateSchema.cwd`（team-routes.ts:74）只有 `min(1).max(4096)`，**没有**
- * 绝对路径 refine——而同一份 schemas.ts 里 `createAgentSchema.cwd`（:108-113）与
- * `startWorkSchema.cwd`（:313-321）都有。这条不一致的后果是：相对路径会按
- * **守护进程自己的 cwd** 解析后永久写进 Agent 记录，之后每次 resume 都回错地方
- * 且不报错。内核这一侧不拦，GUI 就是最后一道闸。
+ * 内核 `instantiateSchema.cwd`（team-routes.ts）已经按
+ * `isFullyQualifiedAbsolutePath` 收严了——曾经它只有 `min(1).max(4096)`，
+ * 相对路径会按**守护进程自己的 cwd** 解析后永久写进 Agent 记录（cwd 无更新通道），
+ * 之后每次 resume 都回错地方且不报错。那个洞已经补上，所以这里不再是最后一道闸。
+ *
+ * 留着是因为它守的是另一件事：**在提交前就把话说清楚**。表单里敲了个相对路径，
+ * 就地标红比"提交 → 400 → 从错误详情里反推是哪个字段"快一整轮；判据两边一致时，
+ * 前置校验放行的必然被内核收下，不会出现"GUI 说行、内核说不行"的错位。
  *
  * ## 为什么取并集而不是照抄 paths.ts
  *
