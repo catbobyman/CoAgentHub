@@ -17,11 +17,13 @@ import type { KernelEvent } from '../../../src/kernel/events/types.js';
 import { isTaskDetailRefreshEvent } from '../store/task-refresh.js';
 import {
   conversationSpaceRef,
+  groupTimelineItems,
+  toolNameIndex,
   roomOpenInput,
   roomSubscriptionId,
   showsTaskAnchors,
 } from './room-logic.js';
-import { EventCard } from './cards.js';
+import { EventCard, ToolGroupCard } from './cards.js';
 import { TaskMetaBar } from './TaskMetaBar.js';
 import { Composer } from './Composer.js';
 import styles from './room.module.css';
@@ -74,6 +76,12 @@ export function TimelineRoom({ target, api, hub, onSelect }: RoomMountProps) {
     setPinned(true);
   }
 
+  // ---- 时间流分组：连续的 agent.tool.* 折成一张聚合卡（28 号票三档 3C） ----
+  const items = useMemo(() => groupTimelineItems(events), [events]);
+  // 全流工具名索引：一对 invoked/result 常被中间的业务事件拆进相邻两组
+  // （ack_task 的状态迁移就是典型），跨组的 result 靠它认回自己的名字
+  const toolNames = useMemo(() => toolNameIndex(events), [events]);
+
   // ---- TaskMetaBar 的事件驱动刷新：介入/迁移/提交事件到达即重新 GET 详情 ----
   const statusVersion = useMemo(() => {
     if (target.kind !== 'task') return 0;
@@ -112,16 +120,20 @@ export function TimelineRoom({ target, api, hub, onSelect }: RoomMountProps) {
           <p className={styles.empty}>{t('room.timeline.empty')}</p>
         ) : (
           <div className={styles.timeline}>
-            {events.map((event) => (
-              <EventCard
-                key={event.seq}
-                event={event}
-                events={events}
-                api={api}
-                onNavigate={onSelect}
-                showTaskAnchors={showTaskAnchors}
-              />
-            ))}
+            {items.map((item) =>
+              item.kind === 'tools' ? (
+                <ToolGroupCard key={`tools:${item.seq}`} events={item.events} nameIndex={toolNames} />
+              ) : (
+                <EventCard
+                  key={item.seq}
+                  event={item.event}
+                  events={events}
+                  api={api}
+                  onNavigate={onSelect}
+                  showTaskAnchors={showTaskAnchors}
+                />
+              ),
+            )}
           </div>
         )}
         {!pinned ? (
@@ -131,7 +143,8 @@ export function TimelineRoom({ target, api, hub, onSelect }: RoomMountProps) {
         ) : null}
       </div>
 
-      <Composer target={target} api={api} disabled={!connected} />
+      {/* events 只给引用菜单的「引用事件」档当候选源（读，不写） */}
+      <Composer target={target} api={api} disabled={!connected} events={events} />
     </div>
   );
 }

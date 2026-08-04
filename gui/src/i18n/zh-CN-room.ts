@@ -193,6 +193,9 @@ export const zhRoom = {
   // 一律原样展示不翻译；名字拿不到的情形见下一条
   'room.tools.unknownName': '（工具名未知）',
   'room.tools.failed': '{count} 次失败',
+  // 单行的失败标记（折叠头上的 failed 是计数，这里是这一条本身失败了）
+  'room.tools.failedTag': '失败',
+  'room.tools.listLabel': '工具调用记录',
   // result 事件不带工具名，要靠 toolUseId 回查 invoked；invoked 落在补收窗口外
   // 就永远查不到——如实说明，不猜
   'room.tools.orphanNote': '有 {count} 条结果的调用记录不在本次补收窗口内，工具名无从得知。',

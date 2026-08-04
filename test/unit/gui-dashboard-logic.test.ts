@@ -31,8 +31,16 @@ import {
   isDecisionNotification,
   isInboxRefreshEvent,
   isLimitReached,
+  isManagerMissing,
+  isProjectArchived,
   isProjectDetailRefreshEvent,
   isQuotaRefreshEvent,
+  RUNNING_TASK_STATUSES,
+  agentIndex,
+  mergeRunningTasks,
+  resolveAssignee,
+  runningTasksPath,
+  teamTopology,
   isWindowTruncated,
   isWorkspaceStatusRefreshEvent,
   projectActivityVersion,
@@ -52,7 +60,8 @@ import { isQuotaRefreshEvent as inspectorIsQuotaRefreshEvent } from '../../gui/s
 import { isInboxRefreshEvent as inboxIsInboxRefreshEvent } from '../../gui/src/inbox/inbox-logic.js';
 import { t } from '../../gui/src/i18n/index.js';
 import { PROJECT_STATUSES } from '../../src/kernel/projects/state-machine.js';
-import { AGENT_STATES } from '../../src/kernel/agents/types.js';
+import { TASK_STATUSES } from '../../src/kernel/tasks/state-machine.js';
+import { AGENT_ROLES, AGENT_STATES } from '../../src/kernel/agents/types.js';
 import { PLAN_NODE_MARKS } from '../../src/kernel/observers/plan.js';
 
 // ---------------------------------------------------------------------------
@@ -569,5 +578,236 @@ describe('eventSummaryText', () => {
   it('空串/非字符串不算数；一个都没有返回 null', () => {
     assert.equal(eventSummaryText({ payload: { message: '   ', title: 42 } }), null);
     assert.equal(eventSummaryText({ payload: {} }), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3C：工作台「执行中」泳道（两态合并 + 执行者 join）
+// ---------------------------------------------------------------------------
+
+describe('执行中泳道的两态合并', () => {
+  it('两个状态都是状态机的合法取值（GUI 不自造状态字符串）', () => {
+    for (const status of RUNNING_TASK_STATUSES) {
+      assert.ok(
+        (TASK_STATUSES as readonly string[]).includes(status),
+        `${status} 不在 TASK_STATUSES 里`,
+      );
+    }
+    // REST 的 status 只收单值，泳道必须是两次请求——元组长度是这条事实的编译期哨兵
+    assert.equal(RUNNING_TASK_STATUSES.length, 2);
+  });
+
+  it('取数路径逐态独立、带 desc 与 limit（status 只收单值）', () => {
+    assert.equal(
+      runningTasksPath('in_progress', 50),
+      '/api/tasks?status=in_progress&order=desc&limit=50',
+    );
+    assert.equal(runningTasksPath('assigned', 1), '/api/tasks?status=assigned&order=desc&limit=1');
+  });
+
+  it('合并后按 updatedAt 降序（最近活动在前）', () => {
+    const merged = mergeRunningTasks(
+      [
+        { id: 't1', updatedAt: '2026-08-04T10:00:00Z' },
+        { id: 't2', updatedAt: '2026-08-04T08:00:00Z' },
+      ],
+      [
+        { id: 't3', updatedAt: '2026-08-04T12:00:00Z' },
+        { id: 't4', updatedAt: '2026-08-04T09:00:00Z' },
+      ],
+    );
+    assert.deepEqual(
+      merged.map((task) => task.id),
+      ['t3', 't1', 't4', 't2'],
+    );
+  });
+
+  it('同一条任务出现在两份结果里只算一行（两次请求之间迁了态）', () => {
+    const merged = mergeRunningTasks(
+      [{ id: 't1', updatedAt: '2026-08-04T10:00:00Z' }],
+      [{ id: 't1', updatedAt: '2026-08-04T09:00:00Z' }],
+    );
+    assert.deepEqual(
+      merged.map((task) => task.id),
+      ['t1'],
+    );
+  });
+
+  it('时间相同按 id 降序（排序稳定，不会每次重拉都换一个次序）', () => {
+    const merged = mergeRunningTasks([
+      { id: 'a', updatedAt: '2026-08-04T10:00:00Z' },
+      { id: 'c', updatedAt: '2026-08-04T10:00:00Z' },
+      { id: 'b', updatedAt: '2026-08-04T10:00:00Z' },
+    ]);
+    assert.deepEqual(
+      merged.map((task) => task.id),
+      ['c', 'b', 'a'],
+    );
+  });
+
+  it('时间戳解析不了的排最后，但绝不丢行', () => {
+    const merged = mergeRunningTasks([
+      { id: 'bad', updatedAt: 'not-a-date' },
+      { id: 'ok', updatedAt: '2026-08-04T10:00:00Z' },
+    ]);
+    assert.deepEqual(
+      merged.map((task) => task.id),
+      ['ok', 'bad'],
+    );
+  });
+
+  it('空输入不炸', () => {
+    assert.deepEqual(mergeRunningTasks([], []), []);
+  });
+});
+
+describe('执行者 join（TaskRecord 只有 assigneeAgentId）', () => {
+  const agents = [
+    { id: 'agent-1', name: 'Alice', vendor: 'claude-code' },
+    { id: 'agent-2', name: 'Bob', vendor: 'codex' },
+  ];
+  const index = agentIndex(agents);
+
+  it('join 得到时给名字与厂商', () => {
+    assert.deepEqual(resolveAssignee(index, 'agent-2'), { name: 'Bob', vendor: 'codex' });
+  });
+
+  it('join 不到时显示 id 兜底（不显示空——空会被读成"这活没人接"）', () => {
+    assert.deepEqual(resolveAssignee(index, 'agent-404'), { name: 'agent-404', vendor: null });
+  });
+
+  it('名册整个拉失败（索引为空）时每一行都落到 id 兜底', () => {
+    const empty = agentIndex<{ id: string; name: string; vendor: string }>([]);
+    assert.deepEqual(resolveAssignee(empty, 'agent-1'), { name: 'agent-1', vendor: null });
+  });
+
+  it('真的没指派返回 null（与 join 不到是两件事）', () => {
+    assert.equal(resolveAssignee(index, null), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3C：归档只读判定
+// ---------------------------------------------------------------------------
+
+describe('项目归档判定', () => {
+  it('只有 archived 算归档；其余状态一律不算', () => {
+    assert.equal(isProjectArchived('archived'), true);
+    for (const status of PROJECT_STATUSES.filter((s) => s !== 'archived')) {
+      assert.equal(isProjectArchived(status), false, status);
+    }
+  });
+
+  it('认不出的线上值不算归档（不猜）', () => {
+    assert.equal(isProjectArchived('nope'), false);
+    assert.equal(isProjectArchived(''), false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3C：组织拓扑（Manager / Leader / Worker 三层）
+// ---------------------------------------------------------------------------
+
+describe('Manager 缺位判定', () => {
+  it('404 是"未创建"这条正常分支，不是取数故障', () => {
+    assert.equal(isManagerMissing({ code: 'not_found' }), true);
+  });
+
+  it('别的错误仍然是错误（不许一律吞成"未创建"）', () => {
+    assert.equal(isManagerMissing({ code: 'internal' }), false);
+    assert.equal(isManagerMissing({ code: 'unauthorized' }), false);
+    assert.equal(isManagerMissing(null), false);
+    assert.equal(isManagerMissing(undefined), false);
+  });
+});
+
+describe('团队组织拓扑分层', () => {
+  const agent = (
+    id: string,
+    role: string,
+    teamId: string | null,
+    state = 'active',
+  ): { id: string; name: string; role: string; teamId: string | null; state: string } => ({
+    id,
+    name: id,
+    role,
+    teamId,
+    state,
+  });
+
+  it('组内按 role 分成 Leader / Worker 两层', () => {
+    const groups = teamTopology([
+      agent('w1', 'worker', 'alpha'),
+      agent('l1', 'leader', 'alpha'),
+      agent('w2', 'worker', 'alpha'),
+    ]);
+    assert.equal(groups.length, 1);
+    assert.deepEqual(groups[0]!.leaders.map((a) => a.id), ['l1']);
+    assert.deepEqual(groups[0]!.workers.map((a) => a.id), ['w1', 'w2']);
+    assert.deepEqual(groups[0]!.otherRoles, []);
+  });
+
+  it('没有 Leader 的团队照样成组（视图层据此说"还没有 Leader"）', () => {
+    const groups = teamTopology([agent('w1', 'worker', 'alpha')]);
+    assert.deepEqual(groups[0]!.leaders, []);
+    assert.equal(groups[0]!.workers.length, 1);
+  });
+
+  it('未归队的成员单独一组且垫底（teamId 为 null）', () => {
+    const groups = teamTopology([
+      agent('loose', 'worker', null),
+      agent('l1', 'leader', 'alpha'),
+    ]);
+    assert.deepEqual(groups.map((g) => g.teamId), ['alpha', null]);
+    assert.deepEqual(groups[1]!.workers.map((a) => a.id), ['loose']);
+  });
+
+  it('role 认不出的成员按 role 值单列，不塞进 Worker 层', () => {
+    const groups = teamTopology([
+      agent('m1', 'manager', 'alpha'),
+      agent('x1', 'reviewer', 'alpha'),
+      agent('w1', 'worker', 'alpha'),
+    ]);
+    assert.deepEqual(groups[0]!.workers.map((a) => a.id), ['w1']);
+    assert.deepEqual(
+      groups[0]!.otherRoles.map((bucket) => bucket.role),
+      ['manager', 'reviewer'],
+    );
+  });
+
+  it('层内排序沿用 sortAgentsForWork：active 在前，error 排在 disabled 前', () => {
+    const groups = teamTopology([
+      agent('d', 'worker', 'alpha', 'disabled'),
+      agent('e', 'worker', 'alpha', 'error'),
+      agent('a', 'worker', 'alpha', 'active'),
+      agent('s', 'worker', 'alpha', 'sleeping'),
+    ]);
+    assert.deepEqual(groups[0]!.workers.map((a) => a.id), ['a', 's', 'e', 'd']);
+  });
+
+  it('一个 Agent 都没有时不产生任何组（空项目）', () => {
+    assert.deepEqual(teamTopology([]), []);
+  });
+
+  it('每个成员恰好出现一次（三层加起来不丢不重）', () => {
+    const input = [
+      agent('l1', 'leader', 'alpha'),
+      agent('w1', 'worker', 'alpha'),
+      agent('m1', 'manager', 'beta'),
+      agent('loose', 'worker', null),
+    ];
+    const seen = teamTopology(input).flatMap((group) => [
+      ...group.leaders,
+      ...group.workers,
+      ...group.otherRoles.flatMap((bucket) => bucket.agents),
+    ]);
+    assert.deepEqual(
+      seen.map((a) => a.id).sort(),
+      input.map((a) => a.id).sort(),
+    );
+  });
+
+  it('内核三个角色里，leader/worker 是拓扑显式认得的两个（manager 走单例端点）', () => {
+    assert.deepEqual([...AGENT_ROLES], ['manager', 'leader', 'worker']);
   });
 });

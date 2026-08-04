@@ -33,7 +33,12 @@ import {
 export const SHELL_TAIL_SUBSCRIPTION_ID = 'shell:tail';
 
 /** 树列表的展示上限：导航树不是穷举视图，翻页/计数一律回列表页（后续票）。 */
-const LIST_LIMIT = 200;
+/**
+ * 三份清单各拉多少条。**导出**：它同时是全局搜索的天花板（搜的就是这三份
+ * 清单，窗口外的对象搜不到），搜索层要按它给用户写明能力边界——
+ * 镜像一份常量就等于多一处"改了这边忘了那边"的分叉点（3C 复核时收拢）。
+ */
+export const LIST_LIMIT = 200;
 const REFRESH_THROTTLE_MS = 1500;
 
 /** 会触发左树/状态行刷新的事件域；其余域（agent.* 高频流等）外壳不消费。 */

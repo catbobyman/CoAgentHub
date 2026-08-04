@@ -20,7 +20,7 @@ import type { SelectedObject } from '../shell/routing.js';
 import { errorText } from '../api/error-text.js';
 import { Dialog } from '../shell/Dialog.js';
 import { useT, formatDateTime, formatNumber, type MessageKey } from '../i18n/index.js';
-import { asTaskStatus, taskStatusMessageKey, taskStatusTone } from '../store/task-status.js';
+import { asTaskStatus, taskStatusMessageKey } from '../store/task-status.js';
 import {
   agentStateMessageKey,
   agentStateTone,
@@ -29,11 +29,11 @@ import {
   eventCount,
   CHANNEL_ACTIVITY_TYPES,
   channelActivityVersion,
-  groupAgentsByTeam,
   isAgentsRefreshEvent,
   isDagRefreshEvent,
   isInboxRefreshEvent,
   isLimitReached,
+  isProjectArchived,
   isProjectDetailRefreshEvent,
   isQuotaRefreshEvent,
   projectActivityVersion,
@@ -61,10 +61,12 @@ import {
   InboxItemRows,
   QuotaPoolRows,
   SectionStatus,
+  TaskStatusBadge,
   ToneBadge,
   type QuotaPool,
 } from './bits.js';
 import { ProjectDag } from './ProjectDag.js';
+import { TeamTopologyView } from './TeamTopology.js';
 import { RepoListView } from './RepoPages.js';
 import type { DashboardMountProps } from './types.js';
 import styles from './dashboard.module.css';
@@ -139,16 +141,8 @@ function ProjectStatusBadge(props: { status: string }) {
   );
 }
 
-function TaskStatusBadge(props: { status: string }) {
-  const t = useT();
-  const status = asTaskStatus(props.status);
-  return (
-    <ToneBadge
-      tone={status !== null ? taskStatusTone(status) : 'neutral'}
-      label={status !== null ? t(taskStatusMessageKey(status)) : props.status}
-    />
-  );
-}
+// 任务状态徽章已上移 bits.tsx（工作台「执行中」泳道要用同一枚，两处各写一份
+// 就是同一条展示规则的两个说法）。
 
 function AgentRows(props: {
   agents: readonly AgentItem[];
@@ -489,6 +483,13 @@ function ProjectCockpit(props: {
           detailVersion={detailVersion}
         />
       ) : null}
+      {/* 归档只读横幅（28 号票三档 3C）：archived 是终态，allowedProjectTriggers 返回
+          空数组（零出边）且 isProjectOpenForWork 为 false（不能派新活）——两条事实都
+          写进文案。**只做横幅**，不禁用任何控件：动作条的按钮矩阵已按 archived 全灰，
+          再加一层禁用就是同一条规则的第二个说法 */}
+      {project !== null && isProjectArchived(project.status) ? (
+        <p className={styles.archivedBanner}>{t('dashboard.project.archivedBanner')}</p>
+      ) : null}
       <SectionStatus
         loading={detail.loading}
         errorMessage={detail.error?.message ?? null}
@@ -614,36 +615,17 @@ function ProjectCockpit(props: {
       {/* ---- 任务 ---- */}
       {tab === 'tasks' ? <TasksTab projectId={projectId} api={api} version={detailVersion} onSelect={props.onSelect} /> : null}
 
-      {/* ---- 团队 ---- */}
+      {/* ---- 团队 = 组织拓扑（28 号票三档 3C：分组列表升三层拓扑，
+             Manager 层取 /api/manager，Leader/Worker 从已有 agents 的 role 分） ---- */}
       {tab === 'team' ? (
-        <section className={styles.section} aria-label={t('dashboard.project.tab.team')}>
-          <SectionStatus
-            loading={agents.loading}
-            errorMessage={agents.error?.message ?? null}
-            empty={workingAgents !== null && workingAgents.length === 0}
-            emptyKey="dashboard.team.empty"
-          />
-          {workingAgents !== null && workingAgents.length > 0
-            ? groupAgentsByTeam(workingAgents).map((group) => (
-                <div key={group.teamId ?? ''} className={styles.dagBlock}>
-                  <h3 className={styles.sectionTitle}>
-                    {group.teamId ?? t('dashboard.team.none')}
-                    {group.teamId !== null ? (
-                      <button
-                        type="button"
-                        className={styles.inlineButton}
-                        onClick={() => props.onSelect({ kind: 'team', name: group.teamId! })}
-                      >
-                        {t('dashboard.team.openChannel')}
-                      </button>
-                    ) : null}
-                    <span className={styles.count}>{formatNumber(group.agents.length)}</span>
-                  </h3>
-                  <AgentRows agents={group.agents} onSelect={props.onSelect} />
-                </div>
-              ))
-            : null}
-        </section>
+        <TeamTopologyView
+          api={api}
+          agents={workingAgents}
+          agentsLoading={agents.loading}
+          agentsError={agents.error?.message ?? null}
+          version={agentsVersion}
+          onSelect={props.onSelect}
+        />
       ) : null}
 
       {/* ---- 仓库 ---- */}

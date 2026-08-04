@@ -88,10 +88,9 @@ export const zhDashboard = {
   'dashboard.tasks.assignee': '执行者：{name}',
   'dashboard.tasks.noAssignee': '未指派',
 
-  // ---- 团队标签页 ----
-  'dashboard.team.none': '未挂团队',
+  // ---- 团队标签页（3C 起是三层拓扑；分组列表时代的 none/empty 两键随之退役，
+  //      空态与未归队改用 dashboard.topology.empty / .unteamed） ----
   'dashboard.team.openChannel': '进入频道',
-  'dashboard.team.empty': '本项目暂无 Agent',
 
   // ---- 仓库（清单页 / 项目标签页 / 详情页共用） ----
   'dashboard.repos.hint': '选择一个仓库查看详情。',

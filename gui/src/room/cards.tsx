@@ -27,6 +27,7 @@ import type {
 import type { ApiClient } from '../api/contract.js';
 import { errorText } from '../api/error-text.js';
 import {
+  TOOL_PREVIEW_LIMIT,
   cardVariant,
   channelModeOf,
   inboxDecisionRequest,
@@ -34,7 +35,10 @@ import {
   materializedTaskIdOf,
   reassignOutcome,
   taskAnchorOf,
+  toolGroupSummary,
+  truncateText,
   type ChannelMode,
+  type ToolCallRow,
 } from './room-logic.js';
 import styles from './room.module.css';
 
@@ -210,6 +214,98 @@ function PayloadPre({ payload }: { payload: Record<string, unknown> }) {
     <pre className={styles.pre} aria-label={t('room.timeline.payloadLabel')}>
       {JSON.stringify(payload, null, 2)}
     </pre>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 工具调用聚合卡（28 号票三档 3C）
+//
+// 连续的 agent.tool.* 折成一张卡（room-logic.groupTimelineItems 断组，
+// toolGroupSummary 配对）。折叠是默认态：一个真回合几十次调用，全铺开会把
+// 派单/提交/验收这些业务事件挤出屏幕。
+//
+// 展开态是 **per-card** 的：原型用了单一全局 toolOpen，同页多张卡会一起开合——
+// 那是原型的缺陷，这里每张卡各自持有自己的 open。
+// ---------------------------------------------------------------------------
+
+function ToolCallLine({ row }: { row: ToolCallRow }) {
+  const t = useT();
+  return (
+    <li className={styles.toolRow}>
+      <span className={styles.toolRowHead}>
+        {/* 工具名原样直显：三家厂商语义不同（真工具名 / 条目类型 / function 名），翻译即伪造 */}
+        <span className={row.name === null ? styles.toolNameUnknown : styles.toolName}>
+          {row.name ?? t('room.tools.unknownName')}
+        </span>
+        {row.state === 'error' ? (
+          <span className={BADGE_CLASS.danger}>{t('room.tools.failedTag')}</span>
+        ) : null}
+      </span>
+      {row.inputSummary !== null ? (
+        <span className={styles.toolInput}>{row.inputSummary}</span>
+      ) : null}
+      {row.preview !== null ? (
+        <span className={styles.toolPreview}>{truncateText(row.preview, TOOL_PREVIEW_LIMIT)}</span>
+      ) : null}
+    </li>
+  );
+}
+
+export function ToolGroupCard({
+  events,
+  nameIndex,
+}: {
+  events: readonly KernelEvent[];
+  /** 全流工具名索引：跨组的 result 靠它认回自己的工具名（见 room-logic.toolNameIndex） */
+  nameIndex?: ReadonlyMap<string, string>;
+}) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const summary = toolGroupSummary(events, nameIndex);
+  const first = events[0];
+  if (first === undefined) return null;
+
+  const range = t('room.tools.range', {
+    from: formatTime(new Date(summary.fromTs)),
+    to: formatTime(new Date(summary.toTs)),
+  });
+
+  return (
+    <CardFrame
+      event={first}
+      tone="neutral"
+      title={
+        <>
+          {t('room.tools.title', { count: summary.count })}
+          <span className={BADGE_CLASS.neutral}>{range}</span>
+          {/* 失败数为 0 时整条不渲染：kimi 的 stdout 上没有成败位（isError 恒 false），
+              codex 只认 status/exit_code——「0 次失败」在那些厂商上是无信息的噪声 */}
+          {summary.failedCount > 0 ? (
+            <span className={BADGE_CLASS.danger}>
+              {t('room.tools.failed', { count: summary.failedCount })}
+            </span>
+          ) : null}
+        </>
+      }
+    >
+      {summary.orphanCount > 0 ? (
+        <p className={styles.detailLine}>
+          {t('room.tools.orphanNote', { count: summary.orphanCount })}
+        </p>
+      ) : null}
+      <div className={styles.cardActions}>
+        <button type="button" className={styles.button} aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? t('room.tools.collapse') : t('room.tools.expand')}
+        </button>
+      </div>
+      {open ? (
+        <ul className={styles.toolList} aria-label={t('room.tools.listLabel')}>
+          {summary.rows.map((row) => (
+            <ToolCallLine key={row.seq} row={row} />
+          ))}
+        </ul>
+      ) : null}
+    </CardFrame>
   );
 }
 

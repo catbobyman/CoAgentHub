@@ -17,7 +17,9 @@ import {
   PROJECT_STATUSES,
   type ProjectStatus,
 } from '../../../src/kernel/projects/state-machine.js';
-import { AGENT_STATES, type AgentState } from '../../../src/kernel/agents/types.js';
+import { AGENT_STATES, type AgentRole, type AgentState } from '../../../src/kernel/agents/types.js';
+// tasks/state-machine：只依赖 shared/errors，浏览器安全（store/task-status 已在用同一条链）
+import type { TaskStatus } from '../../../src/kernel/tasks/state-machine.js';
 import { PLAN_NODE_MARKS, type PlanNodeMark } from '../../../src/kernel/observers/plan.js';
 // teams/events：零 import 的常量表，浏览器安全
 import { TEAM_EVENT_TYPES } from '../../../src/kernel/teams/events.js';
@@ -303,6 +305,18 @@ export function projectStatusMessageKey(status: ProjectStatus): MessageKey {
   return `dashboard.projectStatus.${status}`;
 }
 
+/**
+ * 「这个项目已归档」的唯一判据（28 号票三档 3C 的只读横幅）。
+ *
+ * 归档在内核里是终态：`allowedProjectTriggers('archived')` 返回空数组（零出边），
+ * `isProjectOpenForWork('archived')` 为 false（不能往里派新活）。GUI 不抄这两条
+ * 规则，只把状态归一后与终态比对——`'archived'` 是 ProjectStatus 的成员，
+ * 状态机哪天改名，这行直接编译不过。
+ */
+export function isProjectArchived(status: string): boolean {
+  return asProjectStatus(status) === 'archived';
+}
+
 export function asAgentState(value: string): AgentState | null {
   return (AGENT_STATES as readonly string[]).includes(value) ? (value as AgentState) : null;
 }
@@ -522,6 +536,133 @@ export function groupAgentsByTeam<T extends { teamId: string | null }>(
     .map(([teamId, members]) => ({ teamId, agents: members }));
   if (loose.length > 0) groups.push({ teamId: null, agents: loose });
   return groups;
+}
+
+// ---------------------------------------------------------------------------
+// 3C：工作台「执行中」泳道（两态合并 + 执行者 join）
+// ---------------------------------------------------------------------------
+
+/**
+ * 泳道要看的两个任务状态。
+ *
+ * **元组不是数组**：`GET /api/tasks` 的 `status` 只收单值（listTasksQuerySchema:369），
+ * 所以泳道是两次请求前端合并，视图层按 [0]/[1] 各挂一个 hook——hook 不能进循环，
+ * 而定长元组让"哪天加进第三个状态"变成编译错误而不是静默漏掉一态。
+ */
+export const RUNNING_TASK_STATUSES: readonly [TaskStatus, TaskStatus] = ['in_progress', 'assigned'];
+
+/** 单态清单的取数路径（keyset，desc = 最近活动在前）。 */
+export function runningTasksPath(status: TaskStatus, limit: number): string {
+  return `/api/tasks?status=${encodeURIComponent(status)}&order=desc&limit=${limit}`;
+}
+
+/**
+ * 两条单值 status 请求的结果合并。
+ *
+ * 去重按 id（一个任务同一时刻只可能在一个状态里，但两次请求之间任务可能从
+ * assigned 迁到 in_progress，于是同一条会在两份结果里各出现一次——去重不做的话
+ * 泳道会把它显示成两行）。排序按 updatedAt 降序；同一毫秒按 id 降序保证稳定。
+ */
+export function mergeRunningTasks<T extends { id: string; updatedAt: string }>(
+  ...lists: ReadonlyArray<readonly T[]>
+): T[] {
+  const byId = new Map<string, T>();
+  for (const list of lists) {
+    for (const task of list) {
+      if (!byId.has(task.id)) byId.set(task.id, task);
+    }
+  }
+  return [...byId.values()].sort((a, b) => {
+    const diff = ts(b.updatedAt) - ts(a.updatedAt);
+    return diff !== 0 ? diff : b.id.localeCompare(a.id);
+  });
+}
+
+/** id → 记录的索引（join 的既有先例：inspector/TaskInspector 的 agents Map）。 */
+export function agentIndex<T extends { id: string }>(agents: readonly T[]): Map<string, T> {
+  return new Map(agents.map((agent) => [agent.id, agent] as const));
+}
+
+/** 执行者的展示投影（vendor 为 null = join 不到，只能显示 id）。 */
+export interface AgentBrief {
+  name: string;
+  vendor: string | null;
+}
+
+/**
+ * TaskRecord 只有 assigneeAgentId，名字与厂商必须 join `/api/agents`。
+ *
+ * 两条边界各有说法：**没指派**返回 null（调用侧显示「未指派」）；
+ * **join 不到**（Agent 已删、或 agents 快照这一轮拉失败）显示 id 兜底——
+ * 显示空会让人以为这活没人接，而它其实正在跑。
+ */
+export function resolveAssignee<T extends { id: string; name: string; vendor: string }>(
+  index: ReadonlyMap<string, T>,
+  assigneeAgentId: string | null,
+): AgentBrief | null {
+  if (assigneeAgentId === null) return null;
+  const found = index.get(assigneeAgentId);
+  if (found === undefined) return { name: assigneeAgentId, vendor: null };
+  return { name: found.name, vendor: found.vendor };
+}
+
+// ---------------------------------------------------------------------------
+// 3C：Agent Teams 组织拓扑（Manager / Leader / Worker 三层）
+// ---------------------------------------------------------------------------
+
+/** `GET /api/manager` 在 Manager 不在位时返 404（agent-routes.ts:52-56）——预期分支，不是故障。 */
+export function isManagerMissing(error: { code: string } | null | undefined): boolean {
+  return error !== undefined && error !== null && error.code === 'not_found';
+}
+
+const LEADER_ROLE: AgentRole = 'leader';
+const WORKER_ROLE: AgentRole = 'worker';
+
+export interface TeamTopologyGroup<T> {
+  /** null = 未归队 */
+  teamId: string | null;
+  leaders: T[];
+  workers: T[];
+  /**
+   * role 既不是 leader 也不是 worker 的成员，按 role 值分桶。
+   * 标题原样直显线上值——同 asTaskStatus 一族的纪律：认不出不猜，更不塞进
+   * Worker 层假装它是个 Worker。
+   */
+  otherRoles: Array<{ role: string; agents: T[] }>;
+}
+
+/**
+ * 项目 Agents → 团队内的两层拓扑（分组沿用 groupAgentsByTeam，不另起一套）。
+ *
+ * Manager 层**不在这里**：Manager 是 Workspace 单例（`GET /api/manager`），
+ * 内核里与团队/Leader 之间没有归属外键，那条边是编排约定而不是查出来的数据。
+ * 视图层必须把这句话显示出来（dashboard.topology.managerNote）。
+ */
+export function teamTopology<
+  T extends { teamId: string | null; role: string; state: string; name: string },
+>(agents: readonly T[]): Array<TeamTopologyGroup<T>> {
+  return groupAgentsByTeam(agents).map((group) => {
+    const leaders: T[] = [];
+    const workers: T[] = [];
+    const others = new Map<string, T[]>();
+    for (const agent of group.agents) {
+      if (agent.role === LEADER_ROLE) leaders.push(agent);
+      else if (agent.role === WORKER_ROLE) workers.push(agent);
+      else {
+        const bucket = others.get(agent.role);
+        if (bucket === undefined) others.set(agent.role, [agent]);
+        else bucket.push(agent);
+      }
+    }
+    return {
+      teamId: group.teamId,
+      leaders: sortAgentsForWork(leaders),
+      workers: sortAgentsForWork(workers),
+      otherRoles: [...others.entries()]
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([role, members]) => ({ role, agents: sortAgentsForWork(members) })),
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------

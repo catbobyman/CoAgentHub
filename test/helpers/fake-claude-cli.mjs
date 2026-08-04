@@ -167,12 +167,17 @@ async function connectKernelTools(clientName) {
   const client = new Client({ name: clientName, version: '0.0.0' });
   await client.connect(new StreamableHTTPClientTransport(new URL(url)));
   const call = async (name, args) => {
+    // 工具名照真 CLI 的 MCP 命名（mcp__<server>__<tool>），内核只当字符串透传
+    const toolUseId = `toolu_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+    emit(assistantToolUse(toolUseId, `mcp__coagenthub__${name}`, args ?? {}));
     const result = await client.callTool({ name, arguments: args });
     const body = (result.content ?? [])
       .filter((b) => b.type === 'text')
       .map((b) => b.text)
       .join('\n');
-    return { isError: result.isError === true, text: body };
+    const isError = result.isError === true;
+    emit(userToolResult(toolUseId, body, isError));
+    return { isError, text: body };
   };
   return { client, call };
 }
@@ -686,6 +691,48 @@ function assistantText(text) {
   return {
     type: 'assistant',
     message: { role: 'assistant', content: [{ type: 'text', text }] },
+    parent_tool_use_id: null,
+    session_id: sessionId,
+    uuid: randomUUID(),
+  };
+}
+
+/**
+ * 工具调用块（真 Claude Code 调工具时必然输出的两块，见
+ * src/kernel/adapters/claude-code/normalize.ts:218-236 的解析）。
+ *
+ * 此前这个假 CLI **真的**经 MCP 调了工具，却只 emit 一条"成功"文本——
+ * 于是内核归一化不出 agent.tool.* 事件，整条工具事件链在假环境里是空的。
+ * 28 号票三档 3C 的内核改动（工具事件挂 taskId）要在冒烟里验，就必须先把
+ * 这层模拟补全：调了什么工具、成没成功，照真 CLI 的格式说出来。
+ */
+function assistantToolUse(toolUseId, name, input) {
+  return {
+    type: 'assistant',
+    message: {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: toolUseId, name, input }],
+    },
+    parent_tool_use_id: null,
+    session_id: sessionId,
+    uuid: randomUUID(),
+  };
+}
+
+function userToolResult(toolUseId, text, isError) {
+  return {
+    type: 'user',
+    message: {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: toolUseId,
+          is_error: isError,
+          content: [{ type: 'text', text }],
+        },
+      ],
+    },
     parent_tool_use_id: null,
     session_id: sessionId,
     uuid: randomUUID(),

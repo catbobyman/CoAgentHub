@@ -8,7 +8,12 @@ import type { ApiClient } from '../api/contract.js';
 import { errorText } from '../api/error-text.js';
 import type { SelectedObject } from '../shell/routing.js';
 import { useT, formatDateTime, formatNumber, type MessageKey } from '../i18n/index.js';
-import type { TaskStatusTone } from '../store/task-status.js';
+import {
+  asTaskStatus,
+  taskStatusMessageKey,
+  taskStatusTone,
+  type TaskStatusTone,
+} from '../store/task-status.js';
 import {
   eventSummaryText,
   severityMessageKey,
@@ -34,6 +39,43 @@ export function toneBadgeClass(tone: TaskStatusTone): string {
 /** 语义徽章：label 已由调用方经 t() 或原样文本备好。 */
 export function ToneBadge(props: { tone: TaskStatusTone; label: string }) {
   return <span className={toneBadgeClass(props.tone)}>{props.label}</span>;
+}
+
+/** 任务状态徽章：认得出走文案键，认不出原样直显线上值（映射唯一真相在 store/task-status）。 */
+export function TaskStatusBadge(props: { status: string }) {
+  const t = useT();
+  const status = asTaskStatus(props.status);
+  return (
+    <ToneBadge
+      tone={status !== null ? taskStatusTone(status) : 'neutral'}
+      label={status !== null ? t(taskStatusMessageKey(status)) : props.status}
+    />
+  );
+}
+
+/** 语义色调 → 状态点的类（拓扑节点用；tone 语义仍在 logic 层）。 */
+const TONE_DOT_CLASS: Record<TaskStatusTone, string> = {
+  neutral: '',
+  accent: styles.toneDotAccent ?? '',
+  warn: styles.toneDotWarn ?? '',
+  ok: styles.toneDotOk ?? '',
+  danger: styles.toneDotDanger ?? '',
+};
+
+/**
+ * 状态点：拓扑节点上不摆整枚徽章（节点要小），但状态不能只靠颜色说话——
+ * 颜色之外还有 aria-label / title 承载同一句话（色觉障碍与鼠标悬停各一条路）。
+ */
+export function ToneDot(props: { tone: TaskStatusTone; label: string }) {
+  const extra = TONE_DOT_CLASS[props.tone];
+  return (
+    <span
+      className={extra === '' ? (styles.toneDot ?? '') : `${styles.toneDot} ${extra}`}
+      role="img"
+      aria-label={props.label}
+      title={props.label}
+    />
+  );
 }
 
 /** 加载/错误/空态三连（快照有旧值时错误并排展示，由调用方决定）。 */

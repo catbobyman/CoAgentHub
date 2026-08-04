@@ -16,6 +16,8 @@ export const zhSearch = {
   'search.loading': '正在加载可搜索的对象…',
   // 天花板要如实说：外壳按 200 条窗口拉清单，窗口外的搜不到
   'search.truncated': '只搜得到最近 {limit} 个对象；更早的请去对应资源页翻。',
+  // 团队是另拉的一路：它挂了不该拖垮其余三类，所以单独说而不是整层报错
+  'search.teamsError': '团队清单没加载出来（{message}），项目 / 任务 / 会话仍可搜。',
   'search.group.projects': '项目',
   'search.group.tasks': '任务',
   'search.group.conversations': '会话',

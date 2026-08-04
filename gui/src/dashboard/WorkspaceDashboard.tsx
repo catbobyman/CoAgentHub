@@ -41,6 +41,7 @@ import {
   ToneBadge,
   type QuotaPool,
 } from './bits.js';
+import { RunningLane } from './RunningLane.js';
 import type { DashboardMountProps } from './types.js';
 import styles from './dashboard.module.css';
 
@@ -153,6 +154,16 @@ export function WorkspaceDashboard(props: DashboardMountProps) {
       <p className={styles.pageSubtitle}>{t('dashboard.workspace.subtitle')}</p>
 
       <div className={styles.sections}>
+        {/* ---- 执行中（28 号票三档 3C）：in_progress + assigned 两次取数前端合并，
+               执行者 join /api/agents；显示「最近活动」而不是"已运行时长"，
+               理由与不做进度条的理由都在 RunningLane 的头注释里 ---- */}
+        <RunningLane
+          api={api}
+          tasksVersion={statusVersion}
+          agentsVersion={agentsVersion}
+          onSelect={props.onSelect}
+        />
+
         {/* ---- 跨项目状态 ---- */}
         <section
           className={`${styles.section} ${styles.sectionWide}`}

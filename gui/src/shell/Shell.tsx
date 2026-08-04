@@ -37,6 +37,19 @@ export function Shell(props: ShellProps) {
   // 全局搜索浮层（3C）：同款承载理由；它不是 SelectedObject，关掉就没了
   const [searchOpen, setSearchOpen] = useState(false);
 
+  // Cmd/Ctrl+K 开搜索（浮层内部自带 Escape 关与上下键选择）。
+  // 挂 document 而不是某个元素：焦点在任何一栏里都要能唤起
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key.toLowerCase() === 'k' && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+
   // 地址栏 hash → 选中态（手改地址/前进后退）
   useEffect(() => {
     const onHashChange = (): void => {
@@ -132,6 +145,7 @@ export function Shell(props: ShellProps) {
           <button
             type="button"
             className={styles.iconButton}
+            aria-label={t('search.open')}
             onClick={() => setSearchOpen(true)}
           >
             {t('search.open')}
@@ -140,6 +154,7 @@ export function Shell(props: ShellProps) {
             type="button"
             className={styles.iconButton}
             aria-pressed={inspectorOpen}
+            aria-label={inspectorOpen ? t('shell.inspector.collapse') : t('shell.inspector.expand')}
             onClick={() => setInspectorOpen((open) => !open)}
           >
             {inspectorOpen ? t('shell.inspector.collapse') : t('shell.inspector.expand')}

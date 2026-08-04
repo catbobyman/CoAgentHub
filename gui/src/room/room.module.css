@@ -205,6 +205,49 @@
   font-size: 11px;
 }
 
+/* composer 的引用菜单复用同一形态：向上弹（composer 贴屏底，向下会出界）、
+   条目是中性色（.menuItem 的红是 TaskMetaBar 撤单/急停那两项的语义） */
+
+.menuUp {
+  top: auto;
+  bottom: calc(100% + 6px);
+  right: auto;
+  left: 0;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.menuItemPlain {
+  color: var(--cah-text);
+}
+
+.menuOptions {
+  display: grid;
+  margin: 0 0 4px 8px;
+  padding-left: 6px;
+  border-left: 1px solid var(--cah-line);
+}
+
+.menuOption {
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--cah-radius-xs);
+  background: transparent;
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  font-family: inherit;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.menuOption:hover {
+  background: var(--cah-surface-hover);
+  color: var(--cah-text);
+}
+
 /* ---- 行内对话框（改派 / 撤单 / 急停确认） ---- */
 
 .dialog {
@@ -467,6 +510,59 @@
   margin-top: 6px;
   color: var(--cah-text-muted);
   font-size: 12.5px;
+}
+
+/* ---- 工具调用聚合卡（28 号票三档 3C） ---- */
+
+.toolList {
+  display: grid;
+  gap: 6px;
+  margin: 9px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.toolRow {
+  display: grid;
+  gap: 3px;
+  padding: 6px 9px;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-soft);
+}
+
+.toolRowHead {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.toolName {
+  color: var(--cah-text);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.toolNameUnknown {
+  color: var(--cah-text-faint);
+  font-size: 12.5px;
+  font-style: italic;
+}
+
+.toolInput {
+  color: var(--cah-text-muted);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.toolPreview {
+  color: var(--cah-text-faint);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ---- composer ---- */

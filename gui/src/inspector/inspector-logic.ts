@@ -196,13 +196,22 @@ export function isFilesRefreshEvent(type: string): boolean {
   );
 }
 
-// ---- 执行者工具事件订阅（主脑复核修正） ------------------------------------
+// ---- 执行者工具事件订阅（3A 补的刷新铃；3C 后理由已变，见下） ---------------
 
 /**
- * 工具事件**不挂 taskId**（agents/events.ts 的 toKernelEventInput 只挂
- * agentId/teamId/projectId）——按 taskId 过滤的主订阅永远收不到
- * `agent.tool.result`，上面两个判据里它形同虚设。修法：按执行者 agentId
- * 单开一路订阅（types 收窄到 tool.result），版本号与主订阅相加当合并铃。
+ * 按执行者 agentId 单开一路工具事件订阅（types 收窄到 tool.result），
+ * 版本号与主订阅相加当合并铃。
+ *
+ * ## 这条订阅的理由 3C 之后变了，但它仍然必须在
+ *
+ * 3A 加它时的理由是「工具事件根本不挂 taskId，按 taskId 过滤的主订阅永远
+ * 收不到」。3C 的内核改动（agents/events.ts 的 toKernelEventInput 收当前回合
+ * 上下文）已经让**新产生的**工具事件带上 taskId，那句话对新事件不再成立。
+ *
+ * 仍然保留的原因是**改动不追溯**：3C 之前落库的工具事件永远没有 taskId，
+ * 主订阅对它们依旧是瞎的。老任务的检查器要能刷新，就得留着这一路。
+ * 两路的版本号相加，同一条事件被两路都收到时只是多加一次——版本号只用来
+ * 触发重拉，不参与去重，多一次重拉无害。
  */
 export function inspectorToolsSubscriptionId(taskId: string): string {
   return `inspector:tools:${taskId}`;
