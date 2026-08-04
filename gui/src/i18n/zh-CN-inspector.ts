@@ -6,9 +6,9 @@
  * 事件/记录文本）按原样展示，不进本目录。
  */
 export const zhInspector = {
-  // ---- 非 task 对象的轻占位（团队/会话/项目检查器归后续票） ----------------
+  // ---- 仍无检查器的对象（资源详情页与设置——那些页面本身就是全部信息） ----
   'inspector.placeholder.workspace': '选中一个任务后，这里显示它的状态、参与者与执行现场。',
-  'inspector.placeholder.other': '该对象的检查器由后续票交付（团队 / 会话 / 项目检查器不在 16 号票），此处为占位。',
+  'inspector.placeholder.other': '这个对象的信息在主视图里已经全部展开，右栏不再重复一份。',
 
   // ---- 状态区 -------------------------------------------------------------
   'inspector.status.title': '状态',
@@ -97,6 +97,70 @@ export const zhInspector = {
   'inspector.files.desc.deliverables': '交付物',
   'inspector.files.desc.workspace': '工作区',
   'inspector.files.desc.worktree': '执行现场说明',
+
+  // ===========================================================================
+  // 3B：会话 / 频道 / 项目三个检查器（各自独立组件，与上面 task 的七区并列）
+  // ===========================================================================
+
+  // ---- 会话检查器 ----------------------------------------------------------
+  'inspector.conversation.title': '会话',
+  'inspector.conversation.loading': '正在加载会话…',
+  'inspector.conversation.loadError': '会话加载失败：{message}',
+  'inspector.conversation.titleLabel': '标题',
+  'inspector.conversation.createdBy': '发起人',
+  'inspector.conversation.createdAt': '创建于',
+  'inspector.conversation.updatedAt': '更新于',
+  // conversation.status 在 v1 恒为 open（内核没有任何关闭路径），显示它等于给
+  // 一格永远不变的假信息——真正会变的是它那个协作空间的 active/frozen
+  'inspector.conversation.spaceStatus': '线程状态',
+  'inspector.conversation.spaceStatusHint': '取自这条会话的协作空间；冻结后不再接收发言。',
+  'inspector.conversation.linksTitle': '关联对象',
+  'inspector.conversation.linksEmpty': '暂无关联',
+  'inspector.conversation.link.project': '项目',
+  'inspector.conversation.link.task': '任务',
+  'inspector.conversation.link.team': '团队',
+  'inspector.conversation.link.agent': 'Agent',
+  'inspector.conversation.membersTitle': '参与者',
+  'inspector.conversation.membersEmpty': '暂无参与者',
+  // 检查器零控制按钮：成员增删在协作空间详情页（一档已建的连线）
+  'inspector.conversation.manageMembers': '去协作空间管理成员',
+
+  // ---- 频道（团队）检查器 --------------------------------------------------
+  'inspector.team.title': '团队',
+  'inspector.team.loading': '正在加载团队…',
+  'inspector.team.loadError': '团队加载失败：{message}',
+  'inspector.team.openDetail': '查看团队详情',
+  'inspector.team.membersTitle': '编制',
+  'inspector.team.membersEmpty': '暂无成员',
+  'inspector.team.memberCount': '{count} 名成员',
+  // 成员位是槽、instances 才是活人（room-logic.ts 的 @ 候选同款判据）
+  'inspector.team.instanceCount': '{count} 个实例',
+  'inspector.team.noInstance': '未实例化',
+  'inspector.team.scopeTitle': '管辖范围',
+  'inspector.team.scopeEmpty': '未声明管辖仓库',
+  'inspector.team.repoExists': '路径在',
+  'inspector.team.repoMissing': '路径不在了',
+  'inspector.team.unmatchedTitle': '不在编制内的实例',
+
+  // ---- 项目检查器 ----------------------------------------------------------
+  'inspector.project.title': '项目',
+  'inspector.project.loading': '正在加载项目…',
+  'inspector.project.loadError': '项目加载失败：{message}',
+  'inspector.project.statusLabel': '状态',
+  'inspector.project.goal': '目标',
+  'inspector.project.noGoal': '（未填）',
+  'inspector.project.leader': 'Leader',
+  'inspector.project.noLeader': '（未指定）',
+  'inspector.project.strict': 'DAG 执法',
+  'inspector.project.strictOn': '严格（依赖未就绪不许派）',
+  'inspector.project.strictOff': '宽松',
+  'inspector.project.planPath': '计划文件',
+  'inspector.project.noPlan': '（无）',
+  'inspector.project.tasksTitle': '任务概况',
+  'inspector.project.tasksEmpty': '暂无任务',
+  'inspector.project.conversations': '关联会话 {count} 条',
+  'inspector.project.createdAt': '创建于',
+  'inspector.project.updatedAt': '更新于',
 
   // ---- 厂商池区（GET /api/quota/pools 快照；quota 事件到达即重拉） ----------
   'inspector.quota.title': '厂商池',

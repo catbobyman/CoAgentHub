@@ -232,6 +232,8 @@ describe('gui 对象路由 hash 编解码', () => {
       { kind: 'task-file', id: 'tsk_1', path: 'progress/01-开工.md' },
       { kind: 'conversation', id: 'conv_1' },
       { kind: 'team', name: 'fullstack-团队' },
+      // 3B：团队详情页与频道时间流分开寻址，两个 kind 不许互相解码成对方
+      { kind: 'team-detail', name: 'fullstack-团队' },
       { kind: 'agent', id: 'agt_worker-1' },
       { kind: 'repo', name: 'main-repo' },
       { kind: 'space', id: 'spc_0abc' },
@@ -252,6 +254,7 @@ describe('gui 对象路由 hash 编解码', () => {
     assert.equal(decodeHash('#/task-diff/tsk_1'), null);
     assert.equal(decodeHash('#/task-diff/tsk_1/'), null);
     assert.equal(decodeHash('#/task-file/tsk_1'), null);
+    assert.equal(decodeHash('#/team-detail/'), null);
     assert.equal(decodeHash('#/agent/'), null);
     assert.equal(decodeHash('#/repo/'), null);
     assert.equal(decodeHash('#/space/'), null);

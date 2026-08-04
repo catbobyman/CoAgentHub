@@ -79,7 +79,16 @@ export function Shell(props: ShellProps) {
           data.sources.conversations.find((c) => c.id === selected.id)?.title ?? selected.id
         );
       case 'team':
+      case 'team-detail':
         return selected.name;
+      // 三个资源详情页此前没有标题分支，顶栏一直落空（3B 顺手补的既有账）。
+      // 树数据里没有这三类的名字投影，用地址本体兜底——比空标题诚实。
+      case 'agent':
+        return selected.id;
+      case 'repo':
+        return selected.name;
+      case 'space':
+        return selected.id;
     }
   }, [selected, data.sources, t]);
 

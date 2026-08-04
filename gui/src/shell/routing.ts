@@ -29,7 +29,14 @@ export type SelectedObject =
   /** 任务目录文件预览（3A）：path 是任务目录内的相对路径（如 plan.md、progress/01.md） */
   | { kind: 'task-file'; id: string; path: string }
   | { kind: 'conversation'; id: string }
+  /** 团队频道时间流（人声三档投递在这里；26 号票） */
   | { kind: 'team'; name: string }
+  /**
+   * 团队资源详情页（28 号票三档 3B）：编制、实例、管辖仓库与团队管理三件事。
+   * 与 `team`（频道时间流）分开寻址——清单点进来看的是"这个团队是什么"，
+   * 频道看的是"这个团队在说什么"，两件事不该共用一个地址。
+   */
+  | { kind: 'team-detail'; name: string }
   /** Agent 资源详情页（17 号票；入口在资源库 Agents 清单） */
   | { kind: 'agent'; id: string }
   /** Repository 资源详情页（17 号票；入口在资源库 Repos 清单） */
@@ -63,6 +70,8 @@ export function encodeHash(selected: SelectedObject): string {
       return `#/conversation/${encodeURIComponent(selected.id)}`;
     case 'team':
       return `#/team/${encodeURIComponent(selected.name)}`;
+    case 'team-detail':
+      return `#/team-detail/${encodeURIComponent(selected.name)}`;
     case 'agent':
       return `#/agent/${encodeURIComponent(selected.id)}`;
     case 'repo':
@@ -112,6 +121,8 @@ export function decodeHash(hash: string): SelectedObject | null {
       return rest !== undefined && rest !== '' ? { kind: 'conversation', id: rest } : null;
     case 'team':
       return rest !== undefined && rest !== '' ? { kind: 'team', name: rest } : null;
+    case 'team-detail':
+      return rest !== undefined && rest !== '' ? { kind: 'team-detail', name: rest } : null;
     case 'agent':
       return rest !== undefined && rest !== '' ? { kind: 'agent', id: rest } : null;
     case 'repo':

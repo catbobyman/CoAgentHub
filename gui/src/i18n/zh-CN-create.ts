@@ -19,10 +19,29 @@ export const zhCreate = {
   'create.mode.direct': '直接指定 Agent',
   'create.mode.managerNote': '先创建 Manager 会话并直接进入会话房间；需求明确后才物化任务。',
   'create.mode.directNote': '跳过 Manager 澄清，创建任务并直接派给选定的执行者。',
-  'create.mode.managerMissing':
-    '当前 Workspace 还没有 Manager，这个模式暂时用不了——先在终端运行 `coagent manager init`，回来刷新本页即可。',
+  // 3B 前这句写死「先在终端运行 coagent manager init」；初始化按钮进 GUI 后改口
+  'create.mode.managerMissing': '当前 Workspace 还没有 Manager，这个模式暂时用不了。',
   'create.mode.statusLoading': '正在确认 Manager 是否在位…',
   'create.mode.statusError': '读取内核状态失败，无法确认 Manager 是否在位：{message}',
+
+  // ---- Manager 初始化（3B；POST /api/manager 幂等，已存在则原样返回不改字段）----
+  'create.manager.initButton': '初始化 Manager',
+  'create.manager.initTitle': '初始化 Manager',
+  'create.manager.initSubmit': '创建 Manager',
+  'create.manager.cancel': '取消',
+  // Workspace 单例 + 幂等语义：建完再想换厂商/目录，调同一个端点不生效也不报错
+  'create.manager.singletonNote':
+    'Manager 是 Workspace 单例。厂商与工作目录一旦定下就改不了——换它们等于换会话作用域，之前的对话历史会看不见。',
+  'create.manager.nameLabel': '名称',
+  'create.manager.vendorLabel': '厂商',
+  'create.manager.cwdLabel': '工作目录',
+  'create.manager.cwdHint': '必须是完整绝对路径（Windows 要带盘符）。',
+  'create.manager.cwdAbsolute': '工作目录必须是完整绝对路径。',
+  'create.manager.autoStart': '创建后立即拉起进程',
+  'create.manager.defaultsLoading': '正在读取默认值…',
+  'create.manager.pending': '正在创建…',
+  'create.manager.done': 'Manager 已就位，现在可以用它规划工作了。',
+  'create.manager.existed': 'Manager 本来就在位，没有改动任何配置。',
 
   // ---- 需求输入 ----
   'create.request.label': '描述新工作',

@@ -22,6 +22,24 @@ export const zhSpaces = {
   'spaces.list.noMore': '已经列到底了。',
   'spaces.list.subjectOf': '锚定 {subject}',
 
+  // ---- 新建空间（3B；POST /api/spaces。人建的恒为会话空间——内核不收 kind） ----
+  'spaces.create.button': '新建空间',
+  'spaces.create.title': '新建协作空间',
+  'spaces.create.submit': '创建并进入',
+  'spaces.create.cancel': '取消',
+  'spaces.create.titleLabel': '空间名称',
+  'spaces.create.titleHint': '人建的空间恒为会话空间——它会连同一条会话线程一起诞生。',
+  'spaces.create.membersLabel': '初始成员（可选）',
+  'spaces.create.membersHint': '你自己会自动加入。Agent 与团队也可以之后在详情页再加。',
+  'spaces.create.candidatesLoading': '正在加载候选…',
+  'spaces.create.candidatesError': '候选加载失败：{message}',
+  'spaces.create.agentsGroup': 'Agents',
+  'spaces.create.teamsGroup': '团队',
+  'spaces.create.noCandidates': '暂无可选的 Agent 或团队。',
+  // 内核只有 freeze 没有删除，建之前说清楚
+  'spaces.create.irreversibleNote': '空间建好后只能冻结、不能删除。',
+  'spaces.create.pending': '正在创建…',
+
   // ---- 过滤器 ----
   'spaces.filter.kind': '类型',
   'spaces.filter.status': '状态',

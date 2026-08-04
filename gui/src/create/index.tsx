@@ -9,7 +9,11 @@
  *   直接模式 `{request, agent, direct:true, requiresHumanAcceptance, title?}` →
  *   onSelect 进 `{kind:'task', id: res.task.id}`（task 为 null 按错误处理，不硬跳）。
  *   Manager 未创建（/api/status 的 manager.present !== true）时 Manager 模式
- *   禁用并给理由文案（裁决 2：不藏不装，不做一键初始化）。
+ *   禁用并给理由文案（裁决 2：不藏不装）。**3B 起理由旁边有「初始化 Manager」
+ *   按钮**（一档写的"不做一键初始化"到期解除）：弹窗预填 GET /api/manager 404
+ *   时 details.defaults 的 name/vendor/cwd，人确认后 `POST /api/manager`。
+ *   刻意不做一键盲建——Manager 是 Workspace 单例，vendor/cwd 定了就改不了
+ *   （端点幂等：再调传不同值不生效也不报错），换它们等于换会话作用域。
  * - ProjectCreateDialog：新建项目弹窗（shell/Dialog 原语承载）。
  *   `POST /api/projects {name, goal?, activate:true}` → 成功后 onSelect 进
  *   `{kind:'project', id}` 并 onClose。原型的「仓库目录」「执行策略」两字段

@@ -65,12 +65,7 @@ export const zhShell = {
   'shell.main.settingsPlaceholder': '设置页由后续票交付，此处为占位。',
   'shell.main.libraryPlaceholder': '{section} 资源页由后续票交付，此处为占位。',
 
-  // Teams 资源入口的最小清单（团队频道时间流的唯一可达入口，深做归后续票）
-  'shell.teams.hint': '选择一个团队进入其频道时间流。',
-  'shell.teams.empty': '暂无团队',
-  'shell.teams.loadError': '团队列表加载失败：{message}',
-  'shell.teams.brokenTitle': '损坏的团队资产（{count} 个）',
-  'shell.teams.brokenItem': '{name}（{code}）：{message}',
+  // Teams 的最小清单 3B 已迁出成 ../teams 两级页，`shell.teams.*` 五键随之退役
 
   // 检查器（本波只有占位内容，折叠控制归外壳）
   'shell.inspector.collapse': '折叠检查器',
