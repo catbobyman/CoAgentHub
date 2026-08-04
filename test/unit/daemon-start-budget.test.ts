@@ -10,13 +10,20 @@ import { loadConfig } from '../../src/shared/config.js';
 import { CoagentError } from '../../src/shared/errors.js';
 import { removeTempDir } from '../helpers/tmpdir.js';
 
+/** 慢探测的服务端固定延迟：这一段必须能在启动阶段拿到的预算里被扣掉。 */
+const SLOW_PROBE_MS = 150;
+/** ensureDaemon 的总预算。 */
+const TOTAL_BUDGET_MS = 800;
+
 it('ensureDaemon 的慢探测与自动启动共享同一份绝对时限', async () => {
   const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-start-budget-'));
   const config = loadConfig({ env: { COAGENTHUB_HOME: dataRoot } });
   const preload = path.join(dataRoot, 'slow-daemon-start.cjs');
+  // 受控子进程要“活着但永远不健康”，且活过整份总预算：它一旦在预算内先退出，
+  // startDaemon 报的就是启动失败而非就绪超时，本用例的观测点也就没了。
   fs.writeFileSync(
     preload,
-    'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400); process.exit(42);\n',
+    'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 900); process.exit(42);\n',
     'utf8',
   );
 
@@ -25,7 +32,7 @@ it('ensureDaemon 的慢探测与自动启动共享同一份绝对时限', async 
     setTimeout(() => {
       response.statusCode = 503;
       response.end('{}');
-    }, 300);
+    }, SLOW_PROBE_MS);
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -50,19 +57,32 @@ it('ensureDaemon 的慢探测与自动启动共享同一份绝对时限', async 
   const oldDataRoot = process.env.COAGENTHUB_HOME;
   process.env.NODE_OPTIONS = `--require=${preload}`;
   process.env.COAGENTHUB_HOME = dataRoot;
-  const startedAt = Date.now();
   try {
-    await assert.rejects(
-      ensureDaemon(config, { autoStart: true, timeoutMs: 500 }),
-      (error: unknown) => {
-        assert.ok(error instanceof CoagentError);
-        assert.equal(error.code, 'timeout');
-        return true;
-      },
+    // 不测挂钟耗时：负载一挤，几百毫秒量级的上界就会假红。改测被测代码**实际下发**
+    // 的启动预算（startDaemon 超时错误里的 budgetMs）——它只会随负载单调变小，
+    // 上界断言因而恒成立，而“自动启动重新拿一整份预算”的漏算仍会被它当场打死。
+    const error = await ensureDaemon(config, {
+      autoStart: true,
+      timeoutMs: TOTAL_BUDGET_MS,
+    }).then(
+      () => null,
+      (caught: unknown) => caught,
     );
-    const elapsedMs = Date.now() - startedAt;
-    assert.ok(elapsedMs >= 400, `慢探测应计入总预算，实得 ${elapsedMs}ms`);
-    assert.ok(elapsedMs < 650, `自动启动不得重新获得整份预算，实得 ${elapsedMs}ms`);
+    assert.ok(error instanceof CoagentError, `应报 CoagentError，实得 ${String(error)}`);
+    assert.equal(error.code, 'timeout');
+
+    // budgetMs 只有 startDaemon 的就绪超时才带：它在场即证明慢探测之后确实进了自动启动，
+    // 而不是在探测阶段就收口——原来那条 `elapsedMs >= 400` 下界断言管的就是这件事。
+    const budgetMs = error.details?.budgetMs;
+    assert.equal(
+      typeof budgetMs,
+      'number',
+      `超时应来自自动启动阶段（带 budgetMs），实得 ${JSON.stringify(error.details)}`,
+    );
+    assert.ok(
+      (budgetMs as number) <= TOTAL_BUDGET_MS - SLOW_PROBE_MS,
+      `慢探测的 ${SLOW_PROBE_MS}ms 应从总预算里扣掉，自动启动实得 ${String(budgetMs)}ms`,
+    );
   } finally {
     if (oldNodeOptions === undefined) delete process.env.NODE_OPTIONS;
     else process.env.NODE_OPTIONS = oldNodeOptions;
@@ -73,8 +93,8 @@ it('ensureDaemon 的慢探测与自动启动共享同一份绝对时限', async 
     await new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
     });
-    // 红阶段可能已经拉起受控子进程；给它完成 400ms preload 后再清测试目录。
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    // 受控子进程仍持有日志文件句柄；等它跑完 900ms preload 退出后再清测试目录。
+    await new Promise((resolve) => setTimeout(resolve, 1000));
     removeTempDir(dataRoot);
   }
 });

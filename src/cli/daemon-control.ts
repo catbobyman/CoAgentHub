@@ -284,10 +284,13 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonSt
   }
 
   fs.closeSync(logFd);
+  // budgetMs 是本次启动**实际**拿到的预算，未必等于 timeoutMs——上层传下 deadlineAt 时
+  // 它就是扣掉探测等前序阶段之后的剩余量。报出来才回答得了"为什么只等了这么短"。
+  const budgetMs = deadline - startedAt;
   throw new CoagentError(
     'timeout',
-    `等待守护进程就绪超时（${Math.round((deadline - startedAt) / 1000)} 秒）。请查看日志：${config.paths.daemonLogFile}`,
-    { details: { logFile: config.paths.daemonLogFile } },
+    `等待守护进程就绪超时（${Math.round(budgetMs / 1000)} 秒）。请查看日志：${config.paths.daemonLogFile}`,
+    { details: { budgetMs, deadlineAt: deadline, logFile: config.paths.daemonLogFile } },
   );
 }
 
