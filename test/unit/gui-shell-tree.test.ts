@@ -223,6 +223,7 @@ describe('gui 对象路由 hash 编解码', () => {
     const cases: SelectedObject[] = [
       { kind: 'workspace' },
       { kind: 'inbox' },
+      { kind: 'new-work' },
       { kind: 'project', id: 'prj_1' },
       { kind: 'task', id: 'tsk_1' },
       { kind: 'conversation', id: 'conv_1' },

@@ -80,4 +80,9 @@ export const zhShell = {
   'shell.context.inbox': '收件箱',
   'shell.context.settings': '设置',
   'shell.context.library': '资源库 · {section}',
+
+  // 创建入口（28 号票一档：左树主按钮 + 项目区新建）
+  'shell.newWork.button': '新建工作',
+  'shell.context.newWork': '新建工作',
+  'shell.projects.create': '新建项目',
 } as const;

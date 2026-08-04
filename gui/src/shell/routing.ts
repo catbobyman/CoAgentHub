@@ -14,6 +14,11 @@ export type SelectedObject =
   /** Workspace 根节点选中态 = 工作台入口（裁决：不设显式「工作台」导航项） */
   | { kind: 'workspace' }
   | { kind: 'inbox' }
+  /**
+   * 新建工作页（28 号票）。唯一的"动作"伪对象：它不是领域对象，但原型与
+   * 28 号票裁决 1 都把它定为整页路由——弹窗装不下双模式+选人+review 档。
+   */
+  | { kind: 'new-work' }
   | { kind: 'project'; id: string }
   | { kind: 'task'; id: string }
   | { kind: 'conversation'; id: string }
@@ -34,6 +39,8 @@ export function encodeHash(selected: SelectedObject): string {
       return '#/';
     case 'inbox':
       return '#/inbox';
+    case 'new-work':
+      return '#/new-work';
     case 'project':
       return `#/project/${encodeURIComponent(selected.id)}`;
     case 'task':
@@ -65,6 +72,8 @@ export function decodeHash(hash: string): SelectedObject | null {
   switch (head) {
     case 'inbox':
       return { kind: 'inbox' };
+    case 'new-work':
+      return { kind: 'new-work' };
     case 'settings':
       return { kind: 'settings' };
     case 'project':

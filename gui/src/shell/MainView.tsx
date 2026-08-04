@@ -22,6 +22,7 @@ import {
   WorkspaceDashboard,
 } from '../dashboard/index.js';
 import { InboxView } from '../inbox/index.js';
+import { NewWorkPage } from '../create/index.js';
 import { SpaceDetail, SpacesLibrary } from '../spaces/index.js';
 import { useT, type MessageKey } from '../i18n/index.js';
 import type { LibrarySection, SelectedObject } from './routing.js';
@@ -150,6 +151,8 @@ export function MainView(props: MainViewProps) {
       );
     case 'inbox':
       return <InboxView api={props.api} hub={props.hub} onSelect={props.onSelect} />;
+    case 'new-work':
+      return <NewWorkPage api={props.api} onSelect={props.onSelect} />;
     case 'agent':
       return (
         <AgentDetail
@@ -209,6 +212,7 @@ export function MainView(props: MainViewProps) {
           target={{ kind: 'task', id: selected.id }}
           api={props.api}
           hub={props.hub}
+          onSelect={props.onSelect}
         />
       );
     case 'conversation':
@@ -218,6 +222,7 @@ export function MainView(props: MainViewProps) {
           target={{ kind: 'conversation', id: selected.id }}
           api={props.api}
           hub={props.hub}
+          onSelect={props.onSelect}
         />
       );
     case 'team':
@@ -227,6 +232,7 @@ export function MainView(props: MainViewProps) {
           target={{ kind: 'team', name: selected.name }}
           api={props.api}
           hub={props.hub}
+          onSelect={props.onSelect}
         />
       );
   }

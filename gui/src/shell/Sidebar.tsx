@@ -54,6 +54,8 @@ export interface SidebarProps {
   kernel: KernelDaemonSummary | null;
   api: ApiClient;
   refreshKernel: () => void;
+  /** 打开新建项目弹窗（28 号票；弹窗由 Shell 承载，左树只发信号） */
+  onCreateProject: () => void;
 }
 
 export function Sidebar(props: SidebarProps) {
@@ -93,6 +95,15 @@ export function Sidebar(props: SidebarProps) {
 
       <button
         type="button"
+        className={styles.newWorkButton}
+        aria-current={props.selected.kind === 'new-work' ? 'page' : undefined}
+        onClick={() => props.onSelect({ kind: 'new-work' })}
+      >
+        {t('shell.newWork.button')}
+      </button>
+
+      <button
+        type="button"
         className={styles.workspaceRoot}
         aria-current={props.selected.kind === 'workspace' ? 'page' : undefined}
         onClick={() => props.onSelect({ kind: 'workspace' })}
@@ -112,7 +123,20 @@ export function Sidebar(props: SidebarProps) {
 
       {props.tree.map((section) => (
         <nav key={section.id} className={styles.navGroup} aria-label={t(section.labelKey)}>
-          <span className={styles.navLabel}>{t(section.labelKey)}</span>
+          <span className={styles.navLabel}>
+            {t(section.labelKey)}
+            {section.id === 'projects' ? (
+              <button
+                type="button"
+                className={styles.navLabelAction}
+                aria-label={t('shell.projects.create')}
+                title={t('shell.projects.create')}
+                onClick={props.onCreateProject}
+              >
+                ＋
+              </button>
+            ) : null}
+          </span>
           {section.nodes.length === 0 ? (
             <span className={styles.navEmpty}>
               {props.loading ? t('shell.tree.loading') : t('shell.tree.empty')}

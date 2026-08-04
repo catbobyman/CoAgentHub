@@ -9,6 +9,7 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import type { ApiClient, TimelineHub } from '../api/contract.js';
+import { ProjectCreateDialog } from '../create/index.js';
 import { useT } from '../i18n/index.js';
 import { Inspector } from '../inspector/Inspector.js';
 import { ConnectionBanner } from './ConnectionBanner.js';
@@ -30,6 +31,8 @@ export function Shell(props: ShellProps) {
     () => decodeHash(location.hash) ?? { kind: 'workspace' },
   );
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  // 新建项目弹窗（28 号票）：左树发信号，Shell 承载——弹窗要盖过三栏，不属于任何一栏
+  const [projectDialogOpen, setProjectDialogOpen] = useState(false);
 
   // 地址栏 hash → 选中态（手改地址/前进后退）
   useEffect(() => {
@@ -58,6 +61,8 @@ export function Shell(props: ShellProps) {
         return t('shell.workspace.title');
       case 'inbox':
         return t('shell.context.inbox');
+      case 'new-work':
+        return t('shell.context.newWork');
       case 'settings':
         return t('shell.context.settings');
       case 'library':
@@ -86,6 +91,13 @@ export function Shell(props: ShellProps) {
         kernel={data.kernel}
         api={props.api}
         refreshKernel={data.refreshKernel}
+        onCreateProject={() => setProjectDialogOpen(true)}
+      />
+      <ProjectCreateDialog
+        api={props.api}
+        open={projectDialogOpen}
+        onClose={() => setProjectDialogOpen(false)}
+        onSelect={select}
       />
       <div className={styles.stage}>
         <header className={styles.contextbar}>

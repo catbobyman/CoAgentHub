@@ -169,4 +169,16 @@ export const zhRoom = {
   'room.composer.receiptUndelivered': '未送达 {name}：{reason}',
   'room.composer.receiptInterrupt': '已请求打断当前回合',
   'room.composer.receiptMode': '档位：{mode}',
+
+  // ---- 28 号票（键由主脑钉死，impl-28-assign / impl-28-nav 只消费不新增） ----
+  // 派单（unassigned → assigned；内核触发器 assign_task）
+  'room.metabar.assign': '派单',
+  'room.metabar.assignDialogTitle': '派单',
+  'room.metabar.assignPick': '执行者',
+  'room.metabar.assignRequired': '请选择执行者。',
+  // 时间流卡片导航（物化卡 / 任务锚点）
+  'room.materialized.open': '进任务房间',
+  'room.anchor.openTask': '打开任务 {id}',
+  // 会话房间 → 它的协作空间详情页（成员管理在那边，27 号票）
+  'room.conversation.openSpace': '协作空间',
 } as const;

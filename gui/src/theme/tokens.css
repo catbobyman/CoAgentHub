@@ -55,6 +55,9 @@
   --cah-shadow-float: 0 14px 36px light-dark(rgb(23 23 22 / 0.08), rgb(0 0 0 / 0.22));
   --cah-shadow-modal: 0 16px 38px light-dark(rgb(23 23 22 / 0.16), rgb(0 0 0 / 0.42));
 
+  /* 模态遮罩（28 号票 Dialog 原语；此前全是行内面板，没有真浮层） */
+  --cah-scrim: light-dark(rgb(23 23 22 / 0.35), rgb(0 0 0 / 0.55));
+
   /* 字体 */
   --cah-font-sans: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }

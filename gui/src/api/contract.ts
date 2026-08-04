@@ -60,4 +60,11 @@ export interface RoomMountProps {
   target: RoomTarget;
   api: ApiClient;
   hub: TimelineHub;
+  /**
+   * 对象导航（28 号票裁决 6）。房间层把它递给需要跳转的少数几处——
+   * 物化事件卡进新任务房间、事件卡的任务锚点、会话房间进它的协作空间。
+   * 类型即 shell/routing 的 SelectedObject；不引全局 router context，
+   * 卡片保持纯组件可单测（导航是可选 prop，不传即纯展示）。
+   */
+  onSelect: (selected: import('../shell/routing.js').SelectedObject) => void;
 }
