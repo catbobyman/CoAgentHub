@@ -21,6 +21,13 @@ export type SelectedObject =
   | { kind: 'new-work' }
   | { kind: 'project'; id: string }
   | { kind: 'task'; id: string }
+  /**
+   * 任务房间的 diff 子模式（28 号票三档 3A）：查看某执行现场的代码变更。
+   * file 缺省时视图落到第一个变更文件（原型 DiffPreview 的回落规则）。
+   */
+  | { kind: 'task-diff'; id: string; repo: string; file?: string }
+  /** 任务目录文件预览（3A）：path 是任务目录内的相对路径（如 plan.md、progress/01.md） */
+  | { kind: 'task-file'; id: string; path: string }
   | { kind: 'conversation'; id: string }
   | { kind: 'team'; name: string }
   /** Agent 资源详情页（17 号票；入口在资源库 Agents 清单） */
@@ -45,6 +52,13 @@ export function encodeHash(selected: SelectedObject): string {
       return `#/project/${encodeURIComponent(selected.id)}`;
     case 'task':
       return `#/task/${encodeURIComponent(selected.id)}`;
+    case 'task-diff':
+      // file 含路径分隔符，encodeURIComponent 会把 / 编成 %2F，保持单段
+      return selected.file !== undefined
+        ? `#/task-diff/${encodeURIComponent(selected.id)}/${encodeURIComponent(selected.repo)}/${encodeURIComponent(selected.file)}`
+        : `#/task-diff/${encodeURIComponent(selected.id)}/${encodeURIComponent(selected.repo)}`;
+    case 'task-file':
+      return `#/task-file/${encodeURIComponent(selected.id)}/${encodeURIComponent(selected.path)}`;
     case 'conversation':
       return `#/conversation/${encodeURIComponent(selected.id)}`;
     case 'team':
@@ -80,6 +94,20 @@ export function decodeHash(hash: string): SelectedObject | null {
       return rest !== undefined && rest !== '' ? { kind: 'project', id: rest } : null;
     case 'task':
       return rest !== undefined && rest !== '' ? { kind: 'task', id: rest } : null;
+    case 'task-diff': {
+      if (rest === undefined || rest === '') return null;
+      const repo = segments[2] !== undefined ? decodeURIComponent(segments[2]) : '';
+      if (repo === '') return null;
+      const file = segments[3] !== undefined ? decodeURIComponent(segments[3]) : '';
+      return file !== ''
+        ? { kind: 'task-diff', id: rest, repo, file }
+        : { kind: 'task-diff', id: rest, repo };
+    }
+    case 'task-file': {
+      if (rest === undefined || rest === '') return null;
+      const filePath = segments[2] !== undefined ? decodeURIComponent(segments[2]) : '';
+      return filePath !== '' ? { kind: 'task-file', id: rest, path: filePath } : null;
+    }
     case 'conversation':
       return rest !== undefined && rest !== '' ? { kind: 'conversation', id: rest } : null;
     case 'team':

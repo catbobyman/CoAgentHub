@@ -226,6 +226,10 @@ describe('gui 对象路由 hash 编解码', () => {
       { kind: 'new-work' },
       { kind: 'project', id: 'prj_1' },
       { kind: 'task', id: 'tsk_1' },
+      // 3A 子模式：file 路径含 /，编码后必须单段往返（encodeURIComponent 把 / 编成 %2F）
+      { kind: 'task-diff', id: 'tsk_1', repo: 'main-repo' },
+      { kind: 'task-diff', id: 'tsk_1', repo: 'main-repo', file: 'src/shared/paths.ts' },
+      { kind: 'task-file', id: 'tsk_1', path: 'progress/01-开工.md' },
       { kind: 'conversation', id: 'conv_1' },
       { kind: 'team', name: 'fullstack-团队' },
       { kind: 'agent', id: 'agt_worker-1' },
@@ -244,6 +248,10 @@ describe('gui 对象路由 hash 编解码', () => {
     assert.equal(decodeHash('#/nonsense'), null);
     assert.equal(decodeHash('#/library/notasection'), null);
     assert.equal(decodeHash('#/task/'), null);
+    // 3A 子模式缺段即认不出：diff 少 repo、文件预览少 path 都不是合法地址
+    assert.equal(decodeHash('#/task-diff/tsk_1'), null);
+    assert.equal(decodeHash('#/task-diff/tsk_1/'), null);
+    assert.equal(decodeHash('#/task-file/tsk_1'), null);
     assert.equal(decodeHash('#/agent/'), null);
     assert.equal(decodeHash('#/repo/'), null);
     assert.equal(decodeHash('#/space/'), null);

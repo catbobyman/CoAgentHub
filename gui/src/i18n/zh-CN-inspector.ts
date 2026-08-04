@@ -43,7 +43,7 @@ export const zhInspector = {
   // ---- 执行现场区（Worktrees，从事件还原的台账投影） -----------------------
   'inspector.worktrees.title': 'Worktrees',
   'inspector.worktrees.empty': '本任务无 worktree',
-  'inspector.worktrees.derivedNote': '台账由本任务的 worktree 事件还原（无独立查询面）。',
+  'inspector.worktrees.derivedNote': '台账由本任务的 worktree 事件还原。',
   'inspector.worktrees.state.active': '活跃',
   'inspector.worktrees.state.kept': '已保留',
   'inspector.worktrees.state.archived': '已归档',
@@ -57,6 +57,47 @@ export const zhInspector = {
   'inspector.worktrees.cleanupError': '失败原因：{error}',
   'inspector.worktrees.problemsTitle': '移交健康警告：',
 
+  // ---- 上下文区（3A：任务规格/执行计划/验收方式/结果文档 的在场与确认态） ----
+  'inspector.context.title': '上下文',
+  'inspector.context.loading': '正在加载上下文…',
+  'inspector.context.spec': '任务规格',
+  'inspector.context.provided': '已提供',
+  'inspector.context.missing': '未提供',
+  'inspector.context.plan': '执行计划',
+  'inspector.context.planPresent': '已产出',
+  'inspector.context.planMissing': '未产出',
+  'inspector.context.acceptance': '验收方式',
+  'inspector.context.acceptanceHuman': '人工验收',
+  'inspector.context.acceptanceAuto': '自动验收',
+  'inspector.context.result': '结果文档',
+  'inspector.context.resultMissing': '未产出',
+
+  // ---- 变更区（3A：GET /api/tasks/:id/worktrees + 各现场 diff 清单） --------
+  'inspector.changes.title': '变更',
+  'inspector.changes.loading': '正在加载变更…',
+  'inspector.changes.loadError': '变更加载失败：{message}',
+  'inspector.changes.empty': '暂无代码变更',
+  'inspector.changes.noWorktree': '本任务无执行现场，不产生代码变更',
+  'inspector.changes.unavailable': '执行现场已不在（{state}），变更不可查',
+  'inspector.changes.binary': '二进制',
+  'inspector.changes.open': '查看 {file} 的变更',
+
+  // ---- 文件区（3A：GET /api/tasks/:id/files，任务目录协议投影） -------------
+  'inspector.files.title': '文件',
+  'inspector.files.loading': '正在加载文件清单…',
+  'inspector.files.loadError': '文件清单加载失败：{message}',
+  'inspector.files.missing': '未创建',
+  'inspector.files.count': '{count} 项',
+  'inspector.files.open': '打开 {name}',
+  'inspector.files.desc.spec': '任务规格',
+  'inspector.files.desc.plan': '执行计划',
+  'inspector.files.desc.input': '输入材料',
+  'inspector.files.desc.progress': '进度记录',
+  'inspector.files.desc.result': '结果文档',
+  'inspector.files.desc.deliverables': '交付物',
+  'inspector.files.desc.workspace': '工作区',
+  'inspector.files.desc.worktree': '执行现场说明',
+
   // ---- 厂商池区（GET /api/quota/pools 快照；quota 事件到达即重拉） ----------
   'inspector.quota.title': '厂商池',
   'inspector.quota.loading': '正在加载厂商池…',
@@ -67,5 +108,6 @@ export const zhInspector = {
   'inspector.quota.inFlight': '在飞 {inFlight} / {max}',
   'inspector.quota.pending': '排队 {pending}',
   'inspector.quota.resetAt': '预计恢复：{time}',
-  'inspector.quota.resetUnknown': '恢复时间未知，需人工解冻（入口在 CLI）',
+  // 二档后解冻入口已进 GUI（工作台/驾驶舱的厂商池行）；检查器零控制按钮，只指路
+  'inspector.quota.resetUnknown': '恢复时间未知，需人工解冻（入口在工作台或项目驾驶舱的厂商池行）',
 } as const;

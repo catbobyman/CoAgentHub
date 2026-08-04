@@ -122,7 +122,15 @@ const WORKTREE_STATE_TONE: Record<WorktreeLedgerRow['state'], string> = {
 // 组件
 // ---------------------------------------------------------------------------
 
-export function TaskInspector(props: { taskId: string; api: ApiClient; hub: TimelineHub }) {
+export function TaskInspector(props: {
+  taskId: string;
+  api: ApiClient;
+  hub: TimelineHub;
+  /** 当前选中态（含 diff/文件预览子模式）：Changes/Files 条目据此点亮 aria-current（3A） */
+  selected: import('./Inspector.js').TaskScopedSelection;
+  /** 条目导航唯一通道（3A）：Changes → task-diff，Files → task-file */
+  onSelect: (selected: import('../shell/routing.js').SelectedObject) => void;
+}) {
   const t = useT();
   const { taskId, api, hub } = props;
   const subscriptionId = inspectorSubscriptionId(taskId);

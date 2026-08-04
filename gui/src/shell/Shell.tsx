@@ -70,6 +70,9 @@ export function Shell(props: ShellProps) {
       case 'project':
         return data.sources.projects.find((p) => p.id === selected.id)?.name ?? selected.id;
       case 'task':
+      // diff / 文件预览是任务房间的子模式，顶栏标题跟随任务本体
+      case 'task-diff':
+      case 'task-file':
         return data.sources.tasks.find((task) => task.id === selected.id)?.title ?? selected.id;
       case 'conversation':
         return (
@@ -125,7 +128,7 @@ export function Shell(props: ShellProps) {
           </main>
           {inspectorOpen ? (
             <aside className={styles.inspector} aria-label={t('shell.inspector.label')}>
-              <Inspector selected={selected} api={props.api} hub={props.hub} />
+              <Inspector selected={selected} api={props.api} hub={props.hub} onSelect={select} />
             </aside>
           ) : null}
         </div>

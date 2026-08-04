@@ -23,6 +23,7 @@ import {
 } from '../dashboard/index.js';
 import { InboxView } from '../inbox/index.js';
 import { NewWorkPage } from '../create/index.js';
+import { TaskDiffView, TaskFileView } from '../diff/index.js';
 import { SpaceDetail, SpacesLibrary } from '../spaces/index.js';
 import { useT, type MessageKey } from '../i18n/index.js';
 import type { LibrarySection, SelectedObject } from './routing.js';
@@ -210,6 +211,30 @@ export function MainView(props: MainViewProps) {
         <TimelineRoom
           key={`task:${selected.id}`}
           target={{ kind: 'task', id: selected.id }}
+          api={props.api}
+          hub={props.hub}
+          onSelect={props.onSelect}
+        />
+      );
+    case 'task-diff':
+      return (
+        <TaskDiffView
+          // key 不含 file：同一现场内切文件不重挂，保住已拉取的变更清单
+          key={`task-diff:${selected.id}:${selected.repo}`}
+          taskId={selected.id}
+          repo={selected.repo}
+          file={selected.file}
+          api={props.api}
+          hub={props.hub}
+          onSelect={props.onSelect}
+        />
+      );
+    case 'task-file':
+      return (
+        <TaskFileView
+          key={`task-file:${selected.id}:${selected.path}`}
+          taskId={selected.id}
+          path={selected.path}
           api={props.api}
           hub={props.hub}
           onSelect={props.onSelect}

@@ -17,6 +17,7 @@ import { zhDashboard } from './zh-CN-dashboard.js';
 import { zhInbox } from './zh-CN-inbox.js';
 import { zhSpaces } from './zh-CN-spaces.js';
 import { zhCreate } from './zh-CN-create.js';
+import { zhDiff } from './zh-CN-diff.js';
 
 // 目录分片（base / shell / room / inspector / dashboard / inbox / spaces）只为
 // 并行开发的文件所有权，键空间是一个整体。键重名会在这里被静默后者覆盖——所以
@@ -31,6 +32,7 @@ const zhAll = {
   ...zhInbox,
   ...zhSpaces,
   ...zhCreate,
+  ...zhDiff,
 } as const;
 
 export type MessageKey = keyof typeof zhAll;
