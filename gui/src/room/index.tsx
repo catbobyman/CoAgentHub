@@ -15,7 +15,12 @@ import { useT } from '../i18n/index.js';
 import type { RoomMountProps } from '../api/contract.js';
 import type { KernelEvent } from '../../../src/kernel/events/types.js';
 import { isTaskDetailRefreshEvent } from '../store/task-refresh.js';
-import { roomOpenInput, roomSubscriptionId } from './room-logic.js';
+import {
+  conversationSpaceRef,
+  roomOpenInput,
+  roomSubscriptionId,
+  showsTaskAnchors,
+} from './room-logic.js';
 import { EventCard } from './cards.js';
 import { TaskMetaBar } from './TaskMetaBar.js';
 import { Composer } from './Composer.js';
@@ -26,9 +31,10 @@ const NO_EVENTS: readonly KernelEvent[] = [];
 /** 距底多少像素内仍算"钉在底部"（自动滚不打架的经验值）。 */
 const PIN_THRESHOLD_PX = 48;
 
-export function TimelineRoom({ target, api, hub }: RoomMountProps) {
+export function TimelineRoom({ target, api, hub, onSelect }: RoomMountProps) {
   const t = useT();
   const subscriptionId = roomSubscriptionId(target);
+  const showTaskAnchors = showsTaskAnchors(target);
 
   useEffect(() => {
     hub.open(roomOpenInput(target));
@@ -84,6 +90,20 @@ export function TimelineRoom({ target, api, hub }: RoomMountProps) {
         <TaskMetaBar taskId={target.id} api={api} statusVersion={statusVersion} />
       ) : null}
 
+      {/* 会话 → 它的协作空间（27 号票的成员管理在那边，这里补的只是那条路）。
+          ref 传 conversation:<id>，/api/spaces/:ref 认锚定对象引用，内核零改动 */}
+      {target.kind === 'conversation' ? (
+        <div className={styles.roomNavBar}>
+          <button
+            type="button"
+            className={styles.navChip}
+            onClick={() => onSelect({ kind: 'space', id: conversationSpaceRef(target.id) })}
+          >
+            {t('room.conversation.openSpace')}
+          </button>
+        </div>
+      ) : null}
+
       <div className={styles.scroll} ref={scrollRef} onScroll={onScroll} aria-label={t('room.timeline.label')}>
         {backfillRemaining > 0 ? (
           <div className={styles.backfillPill}>{t('ws.backfilling', { count: backfillRemaining })}</div>
@@ -93,7 +113,14 @@ export function TimelineRoom({ target, api, hub }: RoomMountProps) {
         ) : (
           <div className={styles.timeline}>
             {events.map((event) => (
-              <EventCard key={event.seq} event={event} events={events} api={api} />
+              <EventCard
+                key={event.seq}
+                event={event}
+                events={events}
+                api={api}
+                onNavigate={onSelect}
+                showTaskAnchors={showTaskAnchors}
+              />
             ))}
           </div>
         )}

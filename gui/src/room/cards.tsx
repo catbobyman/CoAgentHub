@@ -11,6 +11,7 @@ import { useT, formatTime } from '../i18n/index.js';
 import type { MessageKey } from '../i18n/index.js';
 import type { KernelEvent } from '../../../src/kernel/events/types.js';
 import { agentIdOfActor, isHumanActor } from '../../../src/kernel/events/types.js';
+import type { SelectedObject } from '../shell/routing.js';
 import {
   TASK_TRIGGERS,
   transitionLabel,
@@ -30,7 +31,9 @@ import {
   channelModeOf,
   inboxDecisionRequest,
   isItemResolved,
+  materializedTaskIdOf,
   reassignOutcome,
+  taskAnchorOf,
   type ChannelMode,
 } from './room-logic.js';
 import styles from './room.module.css';
@@ -176,6 +179,8 @@ function CardFrame(props: {
   event: KernelEvent;
   tone: Tone;
   title: ReactNode;
+  /** 时间流导航（28 号票裁决 6）：物化卡按钮 / 任务锚点 chip，EventCard 统一计算 */
+  nav?: ReactNode;
   children?: ReactNode;
 }) {
   const t = useT();
@@ -192,6 +197,7 @@ function CardFrame(props: {
           {formatTime(new Date(event.ts))} · {actorLabel} · {event.type}
         </div>
         {props.children}
+        {props.nav}
       </div>
     </article>
   );
@@ -363,11 +369,45 @@ export function EventCard(props: {
   /** 同订阅的完整事件列表：改派收口 / 待办 resolved 的跨事件读法要用 */
   events: readonly KernelEvent[];
   api: ApiClient;
+  /**
+   * 对象导航（28 号票裁决 6）：不传即纯展示——物化卡按钮与任务锚点 chip
+   * 都不渲染，卡片保持可脱离外壳单测。
+   */
+  onNavigate?: (selected: SelectedObject) => void;
+  /** 只有团队频道房间为 true（room-logic.showsTaskAnchors）；任务房间跳自己没有意义 */
+  showTaskAnchors?: boolean;
 }) {
   const t = useT();
-  const { event, events, api } = props;
+  const { event, events, api, onNavigate } = props;
   const shape = classifyEvent(event);
   const payload = event.payload;
+
+  // ---- 时间流导航（物化卡优先于锚点 chip：同一张卡不给两个同目的入口）----
+  const materializedTaskId = materializedTaskIdOf(event);
+  const anchorTaskId =
+    props.showTaskAnchors === true && materializedTaskId === null ? taskAnchorOf(event) : null;
+  const nav =
+    onNavigate === undefined ? null : materializedTaskId !== null ? (
+      <div className={styles.cardActions}>
+        <button
+          type="button"
+          className={`${styles.button} ${styles.buttonPrimary}`}
+          onClick={() => onNavigate({ kind: 'task', id: materializedTaskId })}
+        >
+          {t('room.materialized.open')}
+        </button>
+      </div>
+    ) : anchorTaskId !== null ? (
+      <div className={styles.cardActions}>
+        <button
+          type="button"
+          className={styles.navChip}
+          onClick={() => onNavigate({ kind: 'task', id: anchorTaskId })}
+        >
+          {t('room.anchor.openTask', { id: anchorTaskId })}
+        </button>
+      </div>
+    ) : null;
 
   // ---- 监督事件族 --------------------------------------------------------
   if (shape.kind === 'supervision') {
@@ -380,7 +420,7 @@ export function EventCard(props: {
         </span>
       ) : null;
     return (
-      <CardFrame event={event} tone={SUPERVISION_TONE[shape.variant]} title={<>{t(SUPERVISION_TITLE[shape.variant])}{deliveredBadge}</>}>
+      <CardFrame event={event} nav={nav} tone={SUPERVISION_TONE[shape.variant]} title={<>{t(SUPERVISION_TITLE[shape.variant])}{deliveredBadge}</>}>
         {str(payload['title']) !== undefined ? <p className={styles.detailLine}>{str(payload['title'])}</p> : null}
         {str(payload['detail']) !== undefined ? <p className={styles.detailLine}>{str(payload['detail'])}</p> : null}
         {str(payload['title']) === undefined && str(payload['detail']) === undefined ? (
@@ -394,7 +434,7 @@ export function EventCard(props: {
   if (shape.kind === 'worktree') {
     return (
       <CardFrame
-        event={event}
+        event={event} nav={nav}
         tone={WORKTREE_TONE[shape.variant]}
         title={
           <>
@@ -422,7 +462,7 @@ export function EventCard(props: {
     if (shape.variant === 'human_message' || shape.variant === 'human_interrupt') {
       return (
         <CardFrame
-          event={event}
+          event={event} nav={nav}
           tone={tone}
           title={
             <>
@@ -446,7 +486,7 @@ export function EventCard(props: {
       const from = str(payload['from']);
       const to = str(payload['to']);
       return (
-        <CardFrame event={event} tone={tone} title={t('room.intervention.status_changed', { label })}>
+        <CardFrame event={event} nav={nav} tone={tone} title={t('room.intervention.status_changed', { label })}>
           {from !== undefined && to !== undefined ? (
             <p className={styles.detailLine}>{t('room.intervention.transition', { from, to })}</p>
           ) : null}
@@ -466,7 +506,7 @@ export function EventCard(props: {
           <span className={BADGE_CLASS.ok}>{t('room.intervention.reassignCompleted')}</span>
         );
       return (
-        <CardFrame event={event} tone={tone} title={<>{t('room.intervention.reassigned')}{outcomeBadge}</>}>
+        <CardFrame event={event} nav={nav} tone={tone} title={<>{t('room.intervention.reassigned')}{outcomeBadge}</>}>
           <PayloadPre payload={payload} />
         </CardFrame>
       );
@@ -477,7 +517,7 @@ export function EventCard(props: {
       const stoppedCount = Array.isArray(payload['stoppedAgentIds']) ? payload['stoppedAgentIds'].length : 0;
       const failures = Array.isArray(payload['failures']) ? payload['failures'] : [];
       return (
-        <CardFrame event={event} tone={tone} title={t('room.intervention.emergency_stop')}>
+        <CardFrame event={event} nav={nav} tone={tone} title={t('room.intervention.emergency_stop')}>
           <p className={styles.detailLine}>
             {t('room.intervention.emergencySummary', {
               paused: pausedCount,
@@ -492,7 +532,7 @@ export function EventCard(props: {
 
     const notified = payload['notified'];
     return (
-      <CardFrame event={event} tone={tone} title={t(INTERVENTION_TITLE[shape.variant])}>
+      <CardFrame event={event} nav={nav} tone={tone} title={t(INTERVENTION_TITLE[shape.variant])}>
         {typeof notified === 'boolean' ? (
           <p className={styles.detailLine}>
             {notified ? t('room.intervention.notified') : t('room.intervention.notNotified')}
@@ -513,7 +553,7 @@ export function EventCard(props: {
     const tool = str(payload['toolName']);
     return (
       <CardFrame
-        event={event}
+        event={event} nav={nav}
         tone={APPROVAL_TONE[shape.outcome]}
         title={
           <>
@@ -534,7 +574,7 @@ export function EventCard(props: {
 
   if (variant === 'review_required') {
     return (
-      <CardFrame event={event} tone="warn" title={str(payload['title']) ?? t('room.review.title')}>
+      <CardFrame event={event} nav={nav} tone="warn" title={str(payload['title']) ?? t('room.review.title')}>
         {str(payload['detail']) !== undefined ? <p className={styles.detailLine}>{str(payload['detail'])}</p> : null}
         <DecisionActions itemRef={event.id} api={api} resolved={isItemResolved(events, event.id)} flavor="review" />
       </CardFrame>
@@ -543,7 +583,7 @@ export function EventCard(props: {
 
   if (variant === 'approval_requested') {
     return (
-      <CardFrame event={event} tone="warn" title={str(payload['title']) ?? t('room.approval.requestTitle')}>
+      <CardFrame event={event} nav={nav} tone="warn" title={str(payload['title']) ?? t('room.approval.requestTitle')}>
         {str(payload['detail']) !== undefined ? <pre className={styles.pre}>{str(payload['detail'])}</pre> : null}
         <DecisionActions itemRef={event.id} api={api} resolved={isItemResolved(events, event.id)} flavor="approval" />
       </CardFrame>
@@ -557,7 +597,7 @@ export function EventCard(props: {
     const reason = str(payload['reason']);
     return (
       <CardFrame
-        event={event}
+        event={event} nav={nav}
         tone={kind === 'escalate' ? 'danger' : 'neutral'}
         title={
           <>
@@ -592,7 +632,7 @@ export function EventCard(props: {
           : resolution;
     return (
       <CardFrame
-        event={event}
+        event={event} nav={nav}
         tone={isHumanActor(event.actor) ? 'human' : 'neutral'}
         title={<span className={BADGE_CLASS.accent}>{t(CHANNEL_MODE_BADGE[mode])}</span>}
       >
@@ -608,7 +648,7 @@ export function EventCard(props: {
 
   if (variant === 'conversation_message') {
     return (
-      <CardFrame event={event} tone={isHumanActor(event.actor) ? 'human' : 'neutral'} title={null}>
+      <CardFrame event={event} nav={nav} tone={isHumanActor(event.actor) ? 'human' : 'neutral'} title={null}>
         <div className={styles.bubble}>{str(payload['text']) ?? ''}</div>
       </CardFrame>
     );
@@ -616,7 +656,7 @@ export function EventCard(props: {
 
   if (variant === 'agent_text') {
     return (
-      <CardFrame event={event} tone="neutral" title={null}>
+      <CardFrame event={event} nav={nav} tone="neutral" title={null}>
         <div className={styles.bubble}>{str(payload['text']) ?? ''}</div>
       </CardFrame>
     );
@@ -625,7 +665,7 @@ export function EventCard(props: {
   if (variant === 'agent_thinking') {
     return (
       <CardFrame
-        event={event}
+        event={event} nav={nav}
         tone="neutral"
         title={<span className={BADGE_CLASS.neutral}>{t('room.message.thinkingTag')}</span>}
       >
@@ -646,7 +686,7 @@ export function EventCard(props: {
   const summary = str(payload['summary']);
   const hint = str(payload['hint']);
   return (
-    <CardFrame event={event} tone={GENERIC_TONE[event.type] ?? 'neutral'} title={genericTitle ?? event.type}>
+    <CardFrame event={event} nav={nav} tone={GENERIC_TONE[event.type] ?? 'neutral'} title={genericTitle ?? event.type}>
       {genericDetail !== undefined ? <p className={styles.detailLine}>{genericDetail}</p> : null}
       {summary !== undefined ? <p className={styles.detailLine}>{summary}</p> : null}
       {hint !== undefined ? <p className={styles.detailLine}>{hint}</p> : null}

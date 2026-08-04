@@ -13,6 +13,7 @@ import { useEffect, useState } from 'react';
 import { useT } from '../i18n/index.js';
 import type { ApiClient } from '../api/contract.js';
 import { apiErrorShape, errorText } from '../api/error-text.js';
+import { Dialog } from '../shell/Dialog.js';
 import {
   taskControlButtons,
   taskControlLabel,
@@ -56,6 +57,7 @@ const TONE_BADGE_CLASS: Record<TaskStatusTone, string> = {
 
 /** 全按钮禁用的矩阵：详情未加载/状态认不出时的兜底（宁可禁用，不许误亮）。 */
 const ALL_DISABLED: TaskControlMatrix = {
+  assign: false,
   pause: false,
   resume: false,
   retry: false,
@@ -63,7 +65,9 @@ const ALL_DISABLED: TaskControlMatrix = {
   cancel: false,
 };
 
-type DialogKind = 'reassign' | 'cancel' | 'emergency' | null;
+// assign 走 shell/Dialog 原语（28 号票裁决 5：新对话框用主脑的原语）；
+// 存量三个（reassign/cancel/emergency）保持行内实现，明确不迁移。
+type DialogKind = 'assign' | 'reassign' | 'cancel' | 'emergency' | null;
 
 export function TaskMetaBar(props: { taskId: string; api: ApiClient; statusVersion: number }) {
   const t = useT();
@@ -99,9 +103,9 @@ export function TaskMetaBar(props: { taskId: string; api: ApiClient; statusVersi
     };
   }, [api, taskId, statusVersion]);
 
-  // 改派对话框打开时才拉执行者列表
+  // 改派 / 派单对话框打开时才拉执行者列表（同一份清单，两个对话框共用）
   useEffect(() => {
-    if (dialog !== 'reassign' || agents !== null) return;
+    if ((dialog !== 'reassign' && dialog !== 'assign') || agents !== null) return;
     let cancelled = false;
     void api
       .get<{ agents: AgentListItem[] }>('/api/agents')
@@ -129,6 +133,35 @@ export function TaskMetaBar(props: { taskId: string; api: ApiClient; statusVersi
       label: taskControlLabel(button),
       status: detail?.status ?? '',
     });
+  }
+
+  /**
+   * 派单提交（28 号票一档）：`POST /api/tasks/:id/assign`，body 字段名对齐
+   * 内核 assignTaskSchema（strictObject，assignee 必填）。metaBarRequest 属
+   * room-logic 的既有动作面，本票不动它，请求在这里就地构造。
+   * 成功后关对话框、不做乐观更新——等 task.status.changed 带动 statusVersion 重取。
+   */
+  async function runAssign() {
+    setActionError(null);
+    setActionErrorDetails(null);
+    if (assignee.trim() === '') {
+      setActionError(t('room.metabar.assignRequired'));
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.post<Record<string, unknown>>(
+        `/api/tasks/${encodeURIComponent(taskId)}/assign`,
+        { assignee },
+      );
+      setDialog(null);
+      setNotice(t('room.metabar.actionAccepted'));
+    } catch (requestError) {
+      // 失败原样展示内核错误体（现有 actionError 机制）
+      setActionError(errorText(requestError));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function run(action: 'pause' | 'resume' | 'retry' | 'reassign' | 'cancel' | 'emergency_stop') {
@@ -195,6 +228,20 @@ export function TaskMetaBar(props: { taskId: string; api: ApiClient; statusVersi
         ) : null}
         <span className={styles.metaBarId}>task:{taskId}</span>
         <div className={styles.metaBarActions}>
+          {status === 'unassigned' ? (
+            <button
+              type="button"
+              className={`${styles.button} ${styles.buttonPrimary}`}
+              disabled={busy || !matrix.assign}
+              title={disabledTitle('assign')}
+              onClick={() => {
+                setDialog(dialog === 'assign' ? null : 'assign');
+                setMenuOpen(false);
+              }}
+            >
+              {t('room.metabar.assign')}
+            </button>
+          ) : null}
           {status === 'paused' ? (
             <button
               type="button"
@@ -280,6 +327,49 @@ export function TaskMetaBar(props: { taskId: string; api: ApiClient; statusVersi
           </div>
         </div>
       </section>
+
+      <Dialog
+        open={dialog === 'assign'}
+        title={t('room.metabar.assignDialogTitle')}
+        onClose={() => setDialog(null)}
+      >
+        <div className={styles.dialogRow}>
+          <label>
+            {t('room.metabar.assignPick')}{' '}
+            {agents === null ? (
+              <span>{t('room.metabar.agentsLoading')}</span>
+            ) : (
+              <select
+                className={styles.select}
+                value={assignee}
+                onChange={(input) => setAssignee(input.target.value)}
+              >
+                <option value="" />
+                {agents.map((agent) => (
+                  <option key={agent.id} value={agent.id}>
+                    {agent.name} ({agent.state})
+                  </option>
+                ))}
+              </select>
+            )}
+          </label>
+          <button
+            type="button"
+            className={`${styles.button} ${styles.buttonPrimary}`}
+            disabled={busy}
+            onClick={() => void runAssign()}
+          >
+            {t('room.metabar.confirm')}
+          </button>
+          <button type="button" className={styles.button} onClick={() => setDialog(null)}>
+            {t('room.metabar.cancel')}
+          </button>
+        </div>
+        {/* Dialog 是遮罩浮层，条下方的公共错误行会被压在遮罩后；失败不关框，错误在框内如实展示 */}
+        {dialog === 'assign' && actionError !== null ? (
+          <p className={styles.metaBarError}>{actionError}</p>
+        ) : null}
+      </Dialog>
 
       {dialog === 'reassign' ? (
         <div className={styles.dialog}>

@@ -370,6 +370,54 @@ export function isItemResolved(events: readonly KernelEvent[], targetEventId: st
   );
 }
 
+// ---------------------------------------------------------------------------
+// 时间流导航（28 号票裁决 6：可点的只有物化卡任务 id 与事件卡任务锚点）
+// ---------------------------------------------------------------------------
+
+/** 对话物化成任务的那一刻（tasks/events.ts CONVERSATION_EVENT_TYPES.taskMaterialized）。 */
+export const TASK_MATERIALIZED_EVENT_TYPE = 'conversation.lifecycle.task_materialized';
+
+/**
+ * 事件 → 任务锚点 id。
+ *
+ * 判据以内核发出点为准（tasks/service.ts）：任务域事件的关联任务写在**顶层**
+ * `taskId`（KernelEvent 的关联字段，events/types.ts §7"消息只存一份，按字段
+ * 过滤投影"）；conversation.lifecycle.task_materialized / task_completed 两处
+ * 还会在 payload.taskId 重复一份。顶层优先，payload 兜底——两处都拿不到
+ * （或是异形 payload，如数字/空串）返回 null，卡片就不渲染可点形态。
+ */
+export function taskAnchorOf(event: KernelEvent): string | null {
+  if (typeof event.taskId === 'string' && event.taskId !== '') return event.taskId;
+  const payloadTaskId = event.payload['taskId'];
+  return typeof payloadTaskId === 'string' && payloadTaskId !== '' ? payloadTaskId : null;
+}
+
+/**
+ * 物化事件卡的跳转目标任务 id：只认 task_materialized 这一种类型；
+ * 旧事件缺 id（顶层与 payload 都没有）返回 null——按票面，不渲染按钮。
+ */
+export function materializedTaskIdOf(event: KernelEvent): string | null {
+  if (event.type !== TASK_MATERIALIZED_EVENT_TYPE) return null;
+  return taskAnchorOf(event);
+}
+
+/**
+ * 哪种房间的时间流上给事件卡挂任务锚点 chip：只有团队频道。
+ * 任务房间跳自己没有意义；会话房间的关键时刻由物化卡专属按钮承担（SPEC §5）。
+ */
+export function showsTaskAnchors(target: RoomTarget): boolean {
+  return target.kind === 'team';
+}
+
+/**
+ * 会话 → 它的协作空间详情页的 ref：`/api/spaces/:ref` 接受
+ * `conversation:cnv_…` 作为锚定对象引用（kernel/api/space-routes.ts），
+ * 空间详情页原样透传给内核解析，GUI 不需要先查空间 id。
+ */
+export function conversationSpaceRef(conversationId: string): string {
+  return `conversation:${conversationId}`;
+}
+
 // TaskMetaBar 的任务详情刷新判据与展示层错误还原是房间/检查器共用的规则，
 // 分别上移到 store/task-refresh.ts（isTaskDetailRefreshEvent）与
 // api/error-text.ts（apiErrorShape / errorText），这里不再持有副本。

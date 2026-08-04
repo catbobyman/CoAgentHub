@@ -561,3 +561,36 @@
 .receiptBad {
   color: var(--cah-danger);
 }
+
+/* ---- 时间流导航（28 号票：任务锚点 chip / 会话 → 协作空间入口）---- */
+
+.navChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 10px;
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-pill);
+  background: var(--cah-surface-soft);
+  color: var(--cah-accent);
+  font-size: 12px;
+  font-family: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.navChip:hover {
+  border-color: var(--cah-accent);
+  background: var(--cah-accent-soft);
+}
+
+/* 会话房间时间流上方的入口条（TaskMetaBar 的位置，但只有会话目标才挂） */
+.roomNavBar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--cah-line);
+  background: var(--cah-surface-raised);
+}
