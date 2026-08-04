@@ -23,12 +23,20 @@ async function close(server: http.Server): Promise<void> {
 
 describe('CLI API client', () => {
   it('多个请求共享绝对截止时间，不会给后一个请求重新发一整份预算', async () => {
+    // 单请求上限与截止时间差着一个数量级：全新预算是 5000，剩余预算至多 400。
+    // 断言看的是客户端**实际下发的**预算（错误 details.timeoutMs），不是挂钟耗时——
+    // 前者在负载下只会更小（第一个请求耗得越久，剩余越少），后者会被事件循环延迟顶穿。
+    const requestCapMs = 5_000;
+    const totalBudgetMs = 1_000;
+    const firstResponseDelayMs = 600;
+    const maxRemainingMs = totalBudgetMs - firstResponseDelayMs;
+
     const server = http.createServer((request, response) => {
       if (request.url === '/first') {
         setTimeout(() => {
           response.setHeader('content-type', 'application/json');
           response.end('{"ok":true}');
-        }, 70);
+        }, firstResponseDelayMs);
         return;
       }
       // 第二个请求故意不响应，用它观察实际拿到的是剩余预算还是全新预算。
@@ -48,20 +56,23 @@ describe('CLI API client', () => {
     try {
       const client = createApiClient(state, {
         token: 'test-token',
-        timeoutMs: 200,
-        deadlineAt: Date.now() + 120,
+        timeoutMs: requestCapMs,
+        deadlineAt: Date.now() + totalBudgetMs,
       });
       await client.get('/first');
-      const secondStartedAt = Date.now();
       await assert.rejects(client.get('/second'), (error: unknown) => {
         assert.ok(error instanceof CoagentError);
         assert.equal(error.code, 'timeout');
+        const budget = error.details?.timeoutMs;
+        assert.equal(typeof budget, 'number');
+        assert.ok(
+          (budget as number) <= maxRemainingMs,
+          `第二个请求不得重新获得完整的 ${requestCapMs}ms 请求预算，实得 ${String(budget)}ms`,
+        );
+        // 预算耗尽（负载重时 details.timeoutMs 为 0）同样属于"共享截止时间"的正确结果。
+        assert.ok((budget as number) >= 0);
         return true;
       });
-      assert.ok(
-        Date.now() - secondStartedAt < 140,
-        '第二个请求不得重新获得完整的 200ms 请求预算',
-      );
     } finally {
       await close(server);
     }
