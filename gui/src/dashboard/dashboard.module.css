@@ -420,3 +420,212 @@
   font-weight: 600;
   color: var(--cah-warn);
 }
+
+/* ---- 28 号票二档：Agent 生命周期动作条 + 新建 Agent 表单（只增不改） ---- */
+
+.headerAction {
+  border: 1px solid var(--cah-line);
+  padding: 4px 12px;
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.headerAction:hover {
+  filter: brightness(0.96);
+}
+
+.agentActionBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
+.agentActionButton {
+  border: 1px solid var(--cah-line);
+  padding: 4px 12px;
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.agentActionButton:hover:enabled {
+  background: var(--cah-surface-hover);
+}
+
+.agentActionButton:disabled {
+  color: var(--cah-text-faint);
+  cursor: not-allowed;
+}
+
+.acceptedNote {
+  margin: 4px 0 10px;
+  padding: 6px 8px;
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-ok-soft);
+  color: var(--cah-ok);
+  font-size: 12px;
+}
+
+.formGrid {
+  display: grid;
+  gap: 10px;
+  min-width: 320px;
+}
+
+.formField {
+  display: grid;
+  gap: 4px;
+}
+
+.formLabel {
+  font-size: 12px;
+  color: var(--cah-text-muted);
+}
+
+.formHint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--cah-text-faint);
+  line-height: 1.5;
+}
+
+.formInput {
+  font: inherit;
+  font-size: 13px;
+  color: var(--cah-text);
+  background: var(--cah-surface-input);
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-sm);
+  padding: 6px 8px;
+}
+
+.formCheckboxRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--cah-text);
+  cursor: pointer;
+}
+
+.formActions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 2px;
+}
+
+.formButton {
+  border: 1px solid var(--cah-line);
+  padding: 5px 14px;
+  border-radius: var(--cah-radius-md);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.formButton:disabled {
+  color: var(--cah-text-faint);
+  cursor: not-allowed;
+}
+
+.formButtonPrimary {
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+  border-color: var(--cah-accent-soft);
+}
+
+/* ---- 项目生命周期动作条（28 号票二档；本段只加不改既有类。
+        类名带 project 前缀：上方 Agent 动作条已占用 actionBar/actionButton，
+        同名后写会静默覆盖前者——CSS module 同一文件不隔离类名） ---- */
+
+.projectActionBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 6px 0 10px;
+}
+
+.projectActionButton {
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-sm);
+  background: var(--cah-surface-soft);
+  color: var(--cah-text);
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.projectActionButton:hover:enabled {
+  background: var(--cah-surface-hover);
+}
+
+.projectActionButton:disabled {
+  color: var(--cah-text-faint);
+  cursor: not-allowed;
+}
+
+.projectActionButtonPrimary {
+  border-color: transparent;
+  background: var(--cah-accent-soft);
+  color: var(--cah-accent);
+}
+
+.projectActionNotice {
+  color: var(--cah-text-faint);
+  font-size: 12px;
+}
+
+.projectActionDialogHint {
+  margin: 0 0 10px;
+  color: var(--cah-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.projectActionCheckbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 12px;
+  color: var(--cah-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.projectActionDialogRow {
+  display: flex;
+  gap: 8px;
+}
+
+.projectActionNoteField {
+  display: grid;
+  gap: 4px;
+  margin: 0 0 12px;
+  color: var(--cah-text-muted);
+  font-size: 12px;
+}
+
+.projectActionNoteInput {
+  font: inherit;
+  font-size: 13px;
+  color: var(--cah-text);
+  background: var(--cah-surface-input);
+  border: 1px solid var(--cah-line);
+  border-radius: var(--cah-radius-sm);
+  padding: 6px 8px;
+  min-height: 56px;
+  resize: vertical;
+}

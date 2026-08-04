@@ -200,6 +200,8 @@ export const zhDashboard = {
   'dashboard.project.action.archiveHint': '归档后项目只读，移入左树「已归档」。',
   'dashboard.project.action.confirm': '确认',
   'dashboard.project.action.cancel': '取消',
+  'dashboard.project.actions.label': '项目操作',
+  'dashboard.project.action.noteLabel': '说明（可选，会进事件与项目活动流）',
   // 额度池解冻（显示了冻结却没有出口是自相矛盾——28 号票对照清单第七节）
   'dashboard.quota.unfreeze': '解冻',
   'dashboard.quota.unfreezing': '解冻中…',

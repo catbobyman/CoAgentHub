@@ -305,7 +305,7 @@ export function WorkspaceDashboard(props: DashboardMountProps) {
             emptyKey="dashboard.quota.empty"
           />
           {pools.data !== null && pools.data.pools.length > 0 ? (
-            <QuotaPoolRows pools={pools.data.pools} />
+            <QuotaPoolRows pools={pools.data.pools} api={api} />
           ) : null}
         </section>
       </div>

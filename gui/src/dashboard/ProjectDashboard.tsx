@@ -14,9 +14,11 @@
  * 事件按判据分路触发对应 REST 快照重拉；plan.md 重写 → observer.plan.parsed →
  * 重拉 /dag（events.ts 写明这条事件的用途）。
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { KernelEvent } from '../../../src/kernel/events/types.js';
 import type { SelectedObject } from '../shell/routing.js';
+import { errorText } from '../api/error-text.js';
+import { Dialog } from '../shell/Dialog.js';
 import { useT, formatDateTime, formatNumber, type MessageKey } from '../i18n/index.js';
 import { asTaskStatus, taskStatusMessageKey, taskStatusTone } from '../store/task-status.js';
 import {
@@ -43,6 +45,16 @@ import {
   sortAgentsForWork,
   type InboxItemLite,
 } from './dashboard-logic.js';
+import {
+  ALL_PROJECT_ACTIONS_DISABLED,
+  PROJECT_ACTION_LABEL_KEY,
+  PROJECT_NOTE_MAX,
+  completeProjectPayload,
+  projectActionMatrix,
+  projectActionPath,
+  projectNotePayload,
+  type ProjectActionButton,
+} from './project-actions.js';
 import { useApiGet, useLiveEvents } from './hooks.js';
 import {
   EventRows,
@@ -180,6 +192,226 @@ function AgentStateInline(props: { state: string }) {
 }
 
 // ---------------------------------------------------------------------------
+// 项目生命周期动作条（28 号票二档）
+// ---------------------------------------------------------------------------
+
+/**
+ * 驾驶舱头部动作条：启动/恢复/暂停/完成/归档。
+ *
+ * - 启用矩阵唯一判据是 project-actions.ts 的 projectActionMatrix（内核状态机
+ *   allowedProjectTriggers 的映射，不抄迁移表）；禁用按钮给理由 tooltip；
+ * - 启动/恢复/暂停一个槽位（draft 显「启动」、paused 显「恢复」、其余显「暂停」，
+ *   同 TaskMetaBar 的 pause/resume 互斥槽位做法）；完成/归档是终态动作，
+ *   两步确认走 shell/Dialog 原语（28 号票裁决 5）；
+ * - 无乐观更新：POST 受理后等 WS 事件带动 detailVersion 重拉详情
+ *   （notice 在刷新到达时撤下，同 TaskMetaBar 的收口方式）；busy 禁并发；
+ * - 归档成功后不导航走：人还在页上，页面数据仍可读；左树的「已归档」分区
+ *   由既有树刷新自然更新，这里不做任何额外事。
+ */
+function ProjectActionBar(props: {
+  projectId: string;
+  status: string;
+  api: DashboardMountProps['api'];
+  detailVersion: number;
+}) {
+  const t = useT();
+  const known = asProjectStatus(props.status);
+  const matrix = known !== null ? projectActionMatrix(known) : ALL_PROJECT_ACTIONS_DISABLED;
+  // tooltip 的 status 插值用页面已有的状态中文映射；认不出原样直显线上值
+  const statusLabel = known !== null ? t(projectStatusMessageKey(known)) : props.status;
+
+  const [busy, setBusy] = useState(false);
+  const [dialog, setDialog] = useState<'complete' | 'archive' | null>(null);
+  const [force, setForce] = useState(false);
+  const [note, setNote] = useState('');
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // 事件驱动的详情刷新到达 = 上一个动作已被内核收口，提示可以撤下
+  useEffect(() => {
+    setNotice(null);
+  }, [props.detailVersion]);
+
+  function disabledTitle(button: ProjectActionButton): string | undefined {
+    if (matrix[button]) return undefined;
+    return t('dashboard.project.action.disabledTooltip', {
+      label: t(PROJECT_ACTION_LABEL_KEY[button]),
+      status: statusLabel,
+    });
+  }
+
+  async function run(button: ProjectActionButton): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      // note 只在完成/归档两个确认步动作里收（主脑裁决：直发按钮不塞输入框）
+      await props.api.post<Record<string, unknown>>(
+        projectActionPath(button, props.projectId),
+        button === 'complete'
+          ? completeProjectPayload(force, note)
+          : button === 'archive'
+            ? projectNotePayload(note)
+            : {},
+      );
+      setDialog(null);
+      setForce(false);
+      setNote('');
+      // 不做本地预写：project.status.changed 事件带动 detailVersion 重拉详情
+      setNotice(t('dashboard.project.action.accepted'));
+    } catch (requestError: unknown) {
+      // 失败原样展示内核错误体；对话框开着时错误也在框内渲染（遮罩会挡住条下错误行）
+      setError(errorText(requestError));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openDialog(kind: 'complete' | 'archive'): void {
+    setError(null);
+    setForce(false);
+    setNote('');
+    setDialog(kind);
+  }
+
+  // 启动/恢复/暂停共用一个槽位：draft 显启动、paused 显恢复、其余显暂停
+  const primarySlot: ProjectActionButton =
+    known === 'draft' ? 'activate' : known === 'paused' ? 'resume' : 'pause';
+
+  const errorBlock =
+    error !== null ? (
+      <p className={styles.error}>
+        {t('dashboard.project.action.errorTitle')}
+        {'\n'}
+        {error}
+      </p>
+    ) : null;
+
+  return (
+    <div className={styles.projectActionBar} aria-label={t('dashboard.project.actions.label')}>
+      <button
+        type="button"
+        className={`${styles.projectActionButton} ${styles.projectActionButtonPrimary}`}
+        disabled={busy || !matrix[primarySlot]}
+        title={disabledTitle(primarySlot)}
+        onClick={() => void run(primarySlot)}
+      >
+        {t(PROJECT_ACTION_LABEL_KEY[primarySlot])}
+      </button>
+      <button
+        type="button"
+        className={styles.projectActionButton}
+        disabled={busy || !matrix.complete}
+        title={disabledTitle('complete')}
+        onClick={() => openDialog('complete')}
+      >
+        {t(PROJECT_ACTION_LABEL_KEY.complete)}
+      </button>
+      <button
+        type="button"
+        className={styles.projectActionButton}
+        disabled={busy || !matrix.archive}
+        title={disabledTitle('archive')}
+        onClick={() => openDialog('archive')}
+      >
+        {t(PROJECT_ACTION_LABEL_KEY.archive)}
+      </button>
+      {notice !== null ? <span className={styles.projectActionNotice}>{notice}</span> : null}
+      {dialog === null ? errorBlock : null}
+
+      {/* 完成：终态两步确认 + force 越权门 + 可选说明（completeProjectSchema；
+          "理由"落 projectTransitionSchema.note，进事件与项目活动流——主脑裁决，
+          见 project-actions.ts 的 projectNotePayload） */}
+      <Dialog
+        open={dialog === 'complete'}
+        title={t('dashboard.project.action.completeDialogTitle')}
+        onClose={() => setDialog(null)}
+      >
+        <p className={styles.projectActionDialogHint}>{t('dashboard.project.action.completeHint')}</p>
+        <label className={styles.projectActionCheckbox}>
+          <input
+            type="checkbox"
+            checked={force}
+            disabled={busy}
+            onChange={(event) => setForce(event.target.checked)}
+          />
+          {t('dashboard.project.action.forceLabel')}
+        </label>
+        <label className={styles.projectActionNoteField}>
+          {t('dashboard.project.action.noteLabel')}
+          <textarea
+            className={styles.projectActionNoteInput}
+            value={note}
+            maxLength={PROJECT_NOTE_MAX}
+            disabled={busy}
+            onChange={(event) => setNote(event.target.value)}
+          />
+        </label>
+        {errorBlock}
+        <div className={styles.projectActionDialogRow}>
+          <button
+            type="button"
+            className={`${styles.projectActionButton} ${styles.projectActionButtonPrimary}`}
+            disabled={busy}
+            onClick={() => void run('complete')}
+          >
+            {t('dashboard.project.action.confirm')}
+          </button>
+          <button
+            type="button"
+            className={styles.projectActionButton}
+            disabled={busy}
+            onClick={() => setDialog(null)}
+          >
+            {t('dashboard.project.action.cancel')}
+          </button>
+        </div>
+      </Dialog>
+
+      {/* 归档：终态两步确认（归档后项目从左树活跃区移入「已归档」，由既有树刷新
+          自然发生；成功后不导航走） */}
+      <Dialog
+        open={dialog === 'archive'}
+        title={t('dashboard.project.action.archiveDialogTitle')}
+        onClose={() => setDialog(null)}
+      >
+        <p className={styles.projectActionDialogHint}>{t('dashboard.project.action.archiveHint')}</p>
+        <label className={styles.projectActionNoteField}>
+          {t('dashboard.project.action.noteLabel')}
+          <textarea
+            className={styles.projectActionNoteInput}
+            value={note}
+            maxLength={PROJECT_NOTE_MAX}
+            disabled={busy}
+            onChange={(event) => setNote(event.target.value)}
+          />
+        </label>
+        {errorBlock}
+        <div className={styles.projectActionDialogRow}>
+          <button
+            type="button"
+            className={`${styles.projectActionButton} ${styles.projectActionButtonPrimary}`}
+            disabled={busy}
+            onClick={() => void run('archive')}
+          >
+            {t('dashboard.project.action.confirm')}
+          </button>
+          <button
+            type="button"
+            className={styles.projectActionButton}
+            disabled={busy}
+            onClick={() => setDialog(null)}
+          >
+            {t('dashboard.project.action.cancel')}
+          </button>
+        </div>
+      </Dialog>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 驾驶舱主体（规范项目 id 已解析）
 // ---------------------------------------------------------------------------
 
@@ -249,6 +481,14 @@ function ProjectCockpit(props: {
           </span>
         ) : null}
       </header>
+      {project !== null ? (
+        <ProjectActionBar
+          projectId={projectId}
+          status={project.status}
+          api={api}
+          detailVersion={detailVersion}
+        />
+      ) : null}
       <SectionStatus
         loading={detail.loading}
         errorMessage={detail.error?.message ?? null}
@@ -345,7 +585,7 @@ function ProjectCockpit(props: {
               emptyKey="dashboard.quota.empty"
             />
             {pools.data !== null && pools.data.pools.length > 0 ? (
-              <QuotaPoolRows pools={pools.data.pools} />
+              <QuotaPoolRows pools={pools.data.pools} api={api} />
             ) : null}
           </section>
 

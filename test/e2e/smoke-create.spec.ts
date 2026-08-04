@@ -84,7 +84,9 @@ test('新建工作直派 → 物化卡与空间入口 → 新建项目 → 派�
   });
   expect(conversationId).not.toBe('');
   await page.evaluate((id) => {
-    location.hash = `#/conversation/${id}`;
+    // 根 tsconfig 无 DOM lib：浏览器全局经 globalThis 断言取用（与无刷新标记同一做法）
+    (globalThis as unknown as { location: { hash: string } }).location.hash =
+      `#/conversation/${id}`;
   }, conversationId);
   // 物化卡：进任务房间（SPEC §5 的关键时刻，28 号票裁决 6）
   await expect(page.getByRole('button', { name: '协作空间', exact: true })).toBeVisible();
@@ -93,7 +95,9 @@ test('新建工作直派 → 物化卡与空间入口 → 新建项目 → 派�
 
   // 回会话 → 协作空间详情（ref 走 conversation:<id>，内核解析锚定对象）
   await page.evaluate((id) => {
-    location.hash = `#/conversation/${id}`;
+    // 根 tsconfig 无 DOM lib：浏览器全局经 globalThis 断言取用（与无刷新标记同一做法）
+    (globalThis as unknown as { location: { hash: string } }).location.hash =
+      `#/conversation/${id}`;
   }, conversationId);
   await page.getByRole('button', { name: '协作空间', exact: true }).click();
   await expect(page.getByLabel('成员')).toBeVisible({ timeout: 30_000 });

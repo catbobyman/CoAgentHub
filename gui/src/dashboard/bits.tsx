@@ -2,7 +2,10 @@
  * 驾驶舱系共用的小型展示组件：语义徽章 / 收件箱条目行 / 厂商池行 / 事件行。
  * 只画不算：全部判定逻辑在 dashboard-logic.ts（node:test 直测）。
  */
+import { useState } from 'react';
 import type { KernelEvent } from '../../../src/kernel/events/types.js';
+import type { ApiClient } from '../api/contract.js';
+import { errorText } from '../api/error-text.js';
 import type { SelectedObject } from '../shell/routing.js';
 import { useT, formatDateTime, formatNumber, type MessageKey } from '../i18n/index.js';
 import type { TaskStatusTone } from '../store/task-status.js';
@@ -103,8 +106,13 @@ export interface QuotaPool {
   resetAtEpochSec: number | null;
 }
 
-/** 厂商池清单（预算显示；frozen 醒目）。 */
-export function QuotaPoolRows(props: { pools: readonly QuotaPool[] }) {
+/**
+ * 厂商池清单（预算显示；frozen 醒目）。
+ *
+ * frozen 池带「解冻」出口（28 号票二档：显示了冻结却没有出口是自相矛盾）——
+ * 这是本文件里唯一会发写请求的组件，api 由两个驾驶舱调用点递入。
+ */
+export function QuotaPoolRows(props: { pools: readonly QuotaPool[]; api: ApiClient }) {
   const t = useT();
   return (
     <div className={styles.list}>
@@ -124,6 +132,7 @@ export function QuotaPoolRows(props: { pools: readonly QuotaPool[] }) {
           <span className={styles.rowMeta}>
             {t('dashboard.quota.pending', { pending: formatNumber(pool.pending) })}
           </span>
+          {pool.frozen ? <PoolUnfreezeButton vendor={pool.vendor} api={props.api} /> : null}
           {pool.frozen ? (
             <span className={styles.rowDanger}>
               {pool.resetAtEpochSec !== null
@@ -134,6 +143,52 @@ export function QuotaPoolRows(props: { pools: readonly QuotaPool[] }) {
         </div>
       ))}
     </div>
+  );
+}
+
+/**
+ * frozen 池的解冻按钮：`POST /api/quota/pools/:vendor/unfreeze`（无 body）。
+ *
+ * 成功不做本地预写——quota 事件刷新版本机制（两个驾驶舱都已接 isQuotaRefreshEvent）
+ * 会自动重拉快照，frozen 变假后本按钮随行消失；失败原样展示内核错误体就地渲染。
+ * 内核侧解冻会顺带 resolve 相关收件箱通知（quota/pool.ts 的 unfreeze），GUI 不管。
+ */
+function PoolUnfreezeButton(props: { vendor: string; api: ApiClient }) {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run(): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await props.api.post<Record<string, unknown>>(
+        `/api/quota/pools/${encodeURIComponent(props.vendor)}/unfreeze`,
+      );
+    } catch (requestError: unknown) {
+      setError(errorText(requestError));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className={styles.inlineButton}
+        disabled={busy}
+        onClick={() => void run()}
+      >
+        {busy ? t('dashboard.quota.unfreezing') : t('dashboard.quota.unfreeze')}
+      </button>
+      {error !== null ? (
+        <span className={styles.rowDanger}>
+          {t('dashboard.quota.unfreezeError', { message: error })}
+        </span>
+      ) : null}
+    </>
   );
 }
 
