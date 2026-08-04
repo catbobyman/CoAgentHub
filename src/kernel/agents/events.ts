@@ -131,6 +131,17 @@ const KIND_TO_TYPE: Record<NormalizedEventKind, string> = {
 };
 
 /**
+ * 一个回合的触发上下文（谁让它跑起来的、为哪个任务/会话跑）。
+ *
+ * 由监督者按当前回合传入（supervisor 的 turnCorrelation）。给 null 时行为与
+ * 28 号票三档之前完全一致——不挂任务/会话关联。
+ */
+export interface TurnContext {
+  taskId: string | null;
+  conversationId: string | null;
+}
+
+/**
  * 把一条归一化事件翻译成待写入事件日志的记录。
  *
  * 关联字段（agentId / teamId / projectId）在这里一次性挂上——SPEC §7 的
@@ -139,8 +150,25 @@ const KIND_TO_TYPE: Record<NormalizedEventKind, string> = {
  *
  * `vendor` 一律进 payload：额度冻结是按厂商分池的（SPEC §6），
  * 11 号票要能只凭事件就知道该冻哪个池。
+ *
+ * ## 为什么只有工具事件挂 taskId（28 号票三档 3C）
+ *
+ * 此前**所有** Agent 事件都不挂 taskId，后果是任务房间（订阅按 taskId 精确过滤）
+ * 里一条工具调用都看不到：实测一个真任务产生 42 条工具事件，它的时间流里是 0 条。
+ * 人在 GUI 里问「它现在到底在干什么」，界面答不出来。
+ *
+ * 挂的只有 `tool_use` / `tool_result` 两类，`text` / `thinking` 刻意不挂：
+ * 工具调用是**对世界的改动**（读写文件、跑命令、发消息），属于"这个任务发生了
+ * 什么"的事实；模型的中间文本是内心独白，塞进任务时间流只会把真正的事实淹掉。
+ * 要看全量独白仍走 `GET /api/agents/:ref/logs`（那条按 agentId 投影，不受此影响）。
+ *
+ * 历史事件不追溯——已经落库的工具事件仍然没有 taskId，它们在任务房间里依旧不可见。
  */
-export function toKernelEventInput(agent: AgentRecord, event: NormalizedEvent): AppendEventInput {
+export function toKernelEventInput(
+  agent: AgentRecord,
+  event: NormalizedEvent,
+  turn: TurnContext | null = null,
+): AppendEventInput {
   const base = {
     type: KIND_TO_TYPE[event.kind],
     // Agent 说的话、做的事，actor 就是它自己（SPEC §7：actor = agent:<id>）
@@ -149,6 +177,10 @@ export function toKernelEventInput(agent: AgentRecord, event: NormalizedEvent): 
     teamId: agent.teamId,
     projectId: agent.projectId,
   };
+
+  /** 工具事件专用：把当前回合的任务/会话关联挂上（见本函数头注释）。 */
+  const withTurn = (): Record<string, string | null> =>
+    turn === null ? {} : { taskId: turn.taskId, conversationId: turn.conversationId };
 
   switch (event.kind) {
     case 'session':
@@ -170,6 +202,7 @@ export function toKernelEventInput(agent: AgentRecord, event: NormalizedEvent): 
     case 'tool_use':
       return {
         ...base,
+        ...withTurn(),
         payload: {
           toolUseId: event.toolUseId,
           name: event.name,
@@ -180,6 +213,7 @@ export function toKernelEventInput(agent: AgentRecord, event: NormalizedEvent): 
     case 'tool_result':
       return {
         ...base,
+        ...withTurn(),
         payload: {
           toolUseId: event.toolUseId,
           isError: event.isError,

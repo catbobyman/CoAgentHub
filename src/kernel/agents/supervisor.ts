@@ -1906,7 +1906,12 @@ export class AgentSupervisor {
         await this.store.update(agentId, { resumeAttempts: 0, lastError: null });
       }
 
-      await this.options.eventLog.append(toKernelEventInput(agent, event));
+      // 当前回合的触发上下文（28 号票三档 3C）：工具事件靠它挂上 taskId，
+      // 否则任务房间（按 taskId 精确过滤）永远看不到 Agent 调了什么工具。
+      // 回合正在跑时 running 里必有这一项；取不到就退回"不挂关联"的旧行为。
+      await this.options.eventLog.append(
+        toKernelEventInput(agent, event, this.running.get(agentId)?.turnCorrelation ?? null),
+      );
 
       // 这个 Agent 只要还在出声，回合看门狗的时钟就往后推。
       //

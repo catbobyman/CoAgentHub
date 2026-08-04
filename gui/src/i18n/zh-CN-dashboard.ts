@@ -206,4 +206,35 @@ export const zhDashboard = {
   'dashboard.quota.unfreeze': '解冻',
   'dashboard.quota.unfreezing': '解冻中…',
   'dashboard.quota.unfreezeError': '解冻失败：{message}',
+
+  // ---- 3C：工作台「执行中」泳道 ---------------------------------------------
+  'dashboard.running.title': '正在执行',
+  'dashboard.running.count': '{count} 个任务',
+  'dashboard.running.empty': '当前没有在执行的任务',
+  'dashboard.running.listen': '旁听',
+  // 内核**没有** startedAt/ackedAt：唯一准确的"进入执行时刻"只在事件里，
+  // 每行一次额外请求（工作台十几行就是 N+1）。所以说的是"最近活动"而不是
+  // "已运行时长"——updatedAt 是最近一次状态迁移/附注写入的时刻，不是开工时刻
+  'dashboard.running.lastActive': '最近活动 {time}',
+  'dashboard.running.unassigned': '（未指派）',
+  'dashboard.running.truncated': '这一页装满了（{limit} 个），可能还有更多。',
+
+  // ---- 3C：归档项目的只读横幅 ------------------------------------------------
+  // 判据：archived 的 allowedProjectTriggers 是空数组（终态，零出边），
+  // 且 isProjectOpenForWork 为 false（不能往里派新活）——两条都写进文案
+  'dashboard.project.archivedBanner': '这个项目已归档：不能再改状态，也不能往里派新活。下面的内容只读。',
+
+  // ---- 3C：Agent Teams 组织拓扑 ----------------------------------------------
+  'dashboard.topology.title': '组织拓扑',
+  'dashboard.topology.empty': '这个项目还没有在册的 Agent',
+  'dashboard.topology.manager': 'Manager',
+  'dashboard.topology.managerMissing': '未创建 Manager',
+  // Manager→Leader 之间内核没有归属外键（Manager 是 Workspace 单例），
+  // 这条边是约定不是数据——文案里说清楚，别让人以为是查出来的
+  'dashboard.topology.managerNote': 'Manager 是 Workspace 单例，与下面各层的从属是编排约定。',
+  'dashboard.topology.leaders': 'Leader',
+  'dashboard.topology.workers': 'Worker',
+  'dashboard.topology.noLeader': '这个团队还没有 Leader',
+  'dashboard.topology.unteamed': '未归队',
+  'dashboard.topology.openAgent': '查看 {name}',
 } as const;

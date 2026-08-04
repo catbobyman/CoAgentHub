@@ -10,6 +10,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ApiClient, TimelineHub } from '../api/contract.js';
 import { ProjectCreateDialog } from '../create/index.js';
+import { SearchLayer } from '../search/index.js';
 import { useT } from '../i18n/index.js';
 import { Inspector } from '../inspector/Inspector.js';
 import { ConnectionBanner } from './ConnectionBanner.js';
@@ -33,6 +34,8 @@ export function Shell(props: ShellProps) {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   // 新建项目弹窗（28 号票）：左树发信号，Shell 承载——弹窗要盖过三栏，不属于任何一栏
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
+  // 全局搜索浮层（3C）：同款承载理由；它不是 SelectedObject，关掉就没了
+  const [searchOpen, setSearchOpen] = useState(false);
 
   // 地址栏 hash → 选中态（手改地址/前进后退）
   useEffect(() => {
@@ -111,12 +114,28 @@ export function Shell(props: ShellProps) {
         onClose={() => setProjectDialogOpen(false)}
         onSelect={select}
       />
+      {/* 搜索浮层与弹窗同层：盖过三栏，不属于任何一栏（3C 裁决：搜索是瞬时
+          动作不是对象，不进 routing——理由见 ../search/index.tsx 头注释） */}
+      <SearchLayer
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        sources={data.sources}
+        api={props.api}
+        onSelect={select}
+      />
       <div className={styles.stage}>
         <header className={styles.contextbar}>
           <h1 className={styles.contextTitle}>
             {contextTitle}
             <span className={styles.contextSubtitle}>{t('shell.topbar.subtitle')}</span>
           </h1>
+          <button
+            type="button"
+            className={styles.iconButton}
+            onClick={() => setSearchOpen(true)}
+          >
+            {t('search.open')}
+          </button>
           <button
             type="button"
             className={styles.iconButton}

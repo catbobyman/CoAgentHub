@@ -181,4 +181,39 @@ export const zhRoom = {
   'room.anchor.openTask': '打开任务 {id}',
   // 会话房间 → 它的协作空间详情页（成员管理在那边，27 号票）
   'room.conversation.openSpace': '协作空间',
+
+  // ---- 3C：工具调用聚合卡 ----------------------------------------------------
+  // 内核 3C 起给工具事件挂 taskId，任务流里终于能看到 Agent 在调什么工具；
+  // 但一个真回合能调几十次，逐条一卡会把业务事件淹掉，所以连续的折成一张
+  'room.tools.title': '执行了 {count} 次工具调用',
+  'room.tools.expand': '展开工具记录',
+  'room.tools.collapse': '收起工具记录',
+  'room.tools.range': '{from} – {to}',
+  // 三家厂商的工具名语义不同（claude 给真工具名、codex 给条目类型、kimi 给函数名），
+  // 一律原样展示不翻译；名字拿不到的情形见下一条
+  'room.tools.unknownName': '（工具名未知）',
+  'room.tools.failed': '{count} 次失败',
+  // result 事件不带工具名，要靠 toolUseId 回查 invoked；invoked 落在补收窗口外
+  // 就永远查不到——如实说明，不猜
+  'room.tools.orphanNote': '有 {count} 条结果的调用记录不在本次补收窗口内，工具名无从得知。',
+
+  // ---- 3C：composer 引用菜单 -------------------------------------------------
+  // 原型的四档（文件/变更/事件/@成员）。插入的是**消息正文里的 token**，
+  // 不是新的请求字段——内核的 body schema 是 strictObject，多一个键就 400
+  'room.reference.open': '引用',
+  'room.reference.menuLabel': '引用什么',
+  'room.reference.file': '引用文件',
+  'room.reference.fileHint': '把任务目录里的文件名写进消息',
+  'room.reference.change': '引用变更',
+  'room.reference.changeHint': '把改动过的文件写进消息',
+  'room.reference.event': '引用事件',
+  'room.reference.eventHint': '把时间流里的这一刻写进消息',
+  'room.reference.member': '提及成员',
+  'room.reference.memberHint': '消息仍然发给整个线程，@ 只是点名',
+  'room.reference.loading': '正在加载可引用的对象…',
+  'room.reference.empty': '暂时没有可引用的对象',
+  // token 文本形态（原型：`[类型: 名字] `，结尾带一个空格）
+  'room.reference.tokenFile': '[文件: {name}] ',
+  'room.reference.tokenChange': '[变更: {name}] ',
+  'room.reference.tokenEvent': '[事件: {name}] ',
 } as const;
