@@ -2,8 +2,12 @@
 
 > 状态：定稿，可开工
 > 日期：2026-07-28
-> 决策来源：`wayfinder/` 地图的 13 张关票（每节末尾标注票号，细节与备选方案见对应票）
-> 参照系：AgentTeams（分析报告见 `docs参考/`）
+> 决策来源：前期调研的 13 张关票（每节末尾标注票号）
+>
+> **关于本文中的内部路径引用**：正文与代码注释里出现的 `wayfinder/…`、`.scratch/…`、`docs参考/…`
+> 是决策出处的标注——那是调研笔记、票据、设计裁决与外部参照资料，属于内部开发留痕，
+> **未随本仓库公开**。看到这类路径时，把它读作「这个结论有书面论证，只是不在这个仓库里」，
+> 而不是一个可以点开的链接。结论本身与其理由已尽量写进本文正文。
 
 ---
 
@@ -409,17 +413,19 @@ coagent emergency-stop --all --yes
 
 ## 16. 决策索引
 
+> 票据原文是内部开发留痕，未随本仓库公开；此表保留票号与主题，便于正文各节的「见 0XX 票」定位。
+
 | 主题 | 票 |
 |---|---|
-| CLI 无头驱动调研 | [001](wayfinder/tickets/001-cli-agent-headless-research.md)（[全文](wayfinder/research/cli-agent-headless.md)） |
-| 同类产品先例调研 | [002](wayfinder/tickets/002-prior-art-research.md)（[全文](wayfinder/research/prior-art.md)） |
-| 协调模型 | [003](wayfinder/tickets/003-coordination-model.md) |
-| Agent 生命周期 | [004](wayfinder/tickets/004-agent-lifecycle.md) |
-| 通信与事件总线 | [005](wayfinder/tickets/005-event-bus.md) |
-| 技术栈 | [006](wayfinder/tickets/006-tech-stack.md) |
-| 任务与项目文件协议 | [007](wayfinder/tickets/007-task-file-protocol.md) |
-| 团队模板与场景模型 | [008](wayfinder/tickets/008-team-templates.md) |
-| GUI 原型与路由 | [009](wayfinder/tickets/009-gui-prototype.md) |
-| CLI 命令面 | [010](wayfinder/tickets/010-cli-command-surface.md) |
-| MCP 工具面 | [012](wayfinder/tickets/012-kernel-mcp-toolface.md) |
-| 顶级对象与导航 | [013](wayfinder/tickets/013-top-level-object.md) |
+| CLI 无头驱动调研 | 001 |
+| 同类产品先例调研 | 002 |
+| 协调模型 | 003 |
+| Agent 生命周期 | 004 |
+| 通信与事件总线 | 005 |
+| 技术栈 | 006 |
+| 任务与项目文件协议 | 007 |
+| 团队模板与场景模型 | 008 |
+| GUI 原型与路由 | 009 |
+| CLI 命令面 | 010 |
+| MCP 工具面 | 012 |
+| 顶级对象与导航 | 013 |
